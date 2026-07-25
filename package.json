@@ -19,6 +19,11 @@
   "bin": {
     "malaclaw": "dist/cli.js"
   },
+  "exports": {
+    "./sdk": "./dist/sdk/index.js",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist/",
     "dashboard/dist/client/",
