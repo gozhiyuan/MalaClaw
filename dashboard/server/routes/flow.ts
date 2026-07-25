@@ -2,7 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { loadFlowState, readEvents, logsDir, promptsDir } from "../../../dist/lib/workflow/state.js";
-import { approveFlow, approveAllFlow, cancelFlow, pauseFlow, resumeFlow } from "../../../dist/lib/workflow/engine.js";
+import { approveFlow, approveAllFlow, cancelFlow, pauseFlow, respondToApproval, resumeFlow } from "../../../dist/lib/workflow/engine.js";
 import { resolveWithin } from "../../../dist/lib/workflow/safe-paths.js";
 import { summarizeUsage } from "../../../dist/commands/flow.js";
 import { loadManifest } from "../../../dist/lib/loader.js";
@@ -388,6 +388,23 @@ const routes: FastifyPluginAsync = async (app) => {
       return { name, content: content.slice(-TAIL_BYTES), truncated: content.length > TAIL_BYTES };
     } catch {
       return reply.status(404).send({ error: `no such ${kind} file: ${name}` });
+    }
+  });
+
+  // Typed operator response (MC-5.2). The legacy boolean /approve endpoint
+  // stays for compatibility; this one carries the decision and its reason.
+  app.post("/api/flow/respond", async (req, reply) => {
+    const { dir, approvalId, response } = (req.body ?? {}) as {
+      dir?: string; approvalId?: string; response?: unknown;
+    };
+    const workspaceDir = await resolveFlowWorkspace(requireDir(dir));
+    if (!approvalId) return reply.status(400).send({ error: "approvalId is required" });
+    if (response === undefined) return reply.status(400).send({ error: "response is required" });
+    try {
+      const result = await respondToApproval(workspaceDir, approvalId, response);
+      return { ok: true, state: result.state, response: result.response, artifact: result.artifact };
+    } catch (err) {
+      return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 

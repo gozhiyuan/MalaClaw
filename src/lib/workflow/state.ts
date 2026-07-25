@@ -9,6 +9,11 @@ export const UnitState = z.object({
   attempts: z.number().int().default(0),
   /** Completed revision rounds (max_rounds/stop_when loops). */
   rounds: z.number().int().default(0),
+  /** Extra rounds granted by explicit operator `revise` responses, on top of
+   * the manifest's max_rounds. Kept separate so the round history stays
+   * truthful and one revise grants exactly one more round — never a full
+   * reset of the stage's declared budget. */
+  extraRounds: z.number().int().nonnegative().optional(),
   lastOutcome: StageRunOutcome.optional(),
   lastError: z.string().optional(),
   retryAt: z.string().datetime().optional(),
@@ -19,6 +24,19 @@ export const UnitState = z.object({
   approvalGranted: z.boolean().default(false),
   budgetApproved: z.boolean().default(false),
   skipReason: z.string().optional(),
+  /** Last operator response for this unit, mirrored from the immutable
+   * reviews/responses/<approval-id>.json artifact so the next attempt can
+   * inject it without re-reading the file. */
+  reviewResponse: z.object({
+    approvalId: z.string(),
+    outcome: z.enum(["approve", "reject", "revise"]),
+    feedback: z.string().optional(),
+    choice: z.string().optional(),
+    structured: z.record(z.unknown()).optional(),
+    respondedAt: z.string(),
+    /** Workspace-relative path to the durable response artifact. */
+    artifact: z.string(),
+  }).optional(),
   /** Opaque remote-job handle supplied by a declared adapter. It stays in
    * flow state so a restart never resubmits an already accepted GPU job. */
   remoteJob: z.object({
@@ -40,6 +58,14 @@ export const PendingApproval = z.object({
   stepId: z.string().optional(),
   itemId: z.string().optional(),
   artifacts: z.array(z.string()).default([]),
+  /** The structured question, when the unit declared one. Additive: approvals
+   * written before this field existed still parse. */
+  request: z.object({
+    question: z.string(),
+    choices: z.array(z.string()).optional(),
+    response_schema_ref: z.string().optional(),
+    related_artifacts: z.array(z.string()).default([]),
+  }).optional(),
 });
 export type PendingApproval = z.infer<typeof PendingApproval>;
 

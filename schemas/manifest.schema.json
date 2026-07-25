@@ -396,6 +396,37 @@
                     "type": "boolean",
                     "default": false
                   },
+                  "review": {
+                    "type": "object",
+                    "properties": {
+                      "question": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "choices": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "minItems": 1
+                      },
+                      "response_schema_ref": {
+                        "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                      },
+                      "related_artifacts": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                        },
+                        "default": []
+                      }
+                    },
+                    "required": [
+                      "question"
+                    ],
+                    "additionalProperties": false
+                  },
                   "skippable": {
                     "type": "boolean",
                     "default": false
@@ -615,6 +646,9 @@
                                       "requires_human_approval": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/requires_human_approval"
                                       },
+                                      "review": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/review"
+                                      },
                                       "skippable": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/skippable"
                                       },
@@ -773,6 +807,9 @@
                                 },
                                 "requires_human_approval": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/requires_human_approval"
+                                },
+                                "review": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/review"
                                 },
                                 "skippable": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/skippable"

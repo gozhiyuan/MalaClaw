@@ -540,6 +540,80 @@ Toggles apply to normal stages, foreach stages/steps, and loop groups/children.
 They are configuration-time decisions, not a worker instruction: a model cannot
 silently skip a declared quality gate.
 
+## Typed Human Review
+
+`requires_human_approval: true` pauses a unit for a human. On its own that is a
+bare boolean — the operator sees "stage X needs approval" and has to
+reconstruct the question from the artifacts. Attach a `review:` block to say
+what is actually being asked:
+
+```yaml
+- id: approve_design
+  owner: pm
+  requires_human_approval: true
+  inputs:
+    - reports/design.md
+  review:
+    question: Is the proposed architecture acceptable for implementation?
+    choices: [accept, revise, reject]
+    response_schema_ref: schemas/design-review.schema.json
+    related_artifacts:
+      - reports/risk-register.md
+```
+
+`review` is entirely optional; every existing approval keeps working unchanged.
+`related_artifacts` join the stage's outputs on the pending approval, so the
+reviewer sees everything the question refers to.
+
+### Responding
+
+```bash
+malaclaw flow respond <approval-id> --outcome approve
+malaclaw flow respond <approval-id> --outcome revise --feedback "Add a failure-mode section."
+malaclaw flow respond <approval-id> --file response.json
+```
+
+```json
+{
+  "outcome": "revise",
+  "feedback": "Add an explicit failure-mode section.",
+  "choice": "revise",
+  "structured": { "score": 3 }
+}
+```
+
+| Outcome | Effect |
+| --- | --- |
+| `approve` | Identical to `flow approve`; the unit proceeds. |
+| `revise` | The unit re-runs with the feedback injected into its prompt. Requires `feedback`. |
+| `reject` | The unit fails with a durable reason and a `review_rejected` failure record, instead of looping. |
+
+The response is validated **before** the unit is released: a `choice` outside
+the declared set, a missing choice, a `revise` without feedback, or a
+`structured` payload that violates `response_schema_ref` are all rejected.
+Accepting an off-contract answer would let a reviewer silently bypass the
+question the workflow author asked.
+
+Each response is persisted as an immutable artifact at
+`reviews/responses/<approval-id>.json`, including SHA-256 digests of the
+artifacts that were reviewed, and mirrored onto the unit so the next attempt
+can inject it. Operator feedback is placed **before** validator findings in the
+retry prompt: the human decision is the instruction, findings are secondary.
+
+A `revise` grants **exactly one extra round** on top of the stage's declared
+`max_rounds`, recorded as `extraRounds`. Both budgets must be extended — a
+completed stage has already consumed its round, and `max_rounds` defaults to 1,
+so extending only the retry counter would make the re-run a silent no-op. The
+round history itself stays truthful.
+
+Budget approvals are deliberately excluded from `flow respond`: they authorize
+spend rather than answer a question, and accepting "feedback" for one would
+imply a judgement that was never made. Use `flow approve` for those.
+
+Nothing in the engine or supervisor may write `reviews/responses/`. A human
+decision comes from a human; the supervisor may resume and retry, but it can
+never synthesize or auto-approve a response.
+
 ## Conditional Units (`when`)
 
 Where `enabled: false` is a configuration-time decision, `when` is a *measured*

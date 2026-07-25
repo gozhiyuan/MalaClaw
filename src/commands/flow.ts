@@ -51,6 +51,56 @@ export async function runFlowApprove(approvalId: string): Promise<void> {
   printState(state);
 }
 
+export type FlowRespondOptions = {
+  file?: string;
+  outcome?: string;
+  feedback?: string;
+  choice?: string;
+};
+
+/**
+ * Record a typed operator response against a pending approval.
+ *
+ * `--file` is the primary path because a real answer often carries a
+ * structured payload; the inline flags exist so a simple approve/reject does
+ * not require creating a file first.
+ */
+export async function runFlowRespond(approvalId: string, options: FlowRespondOptions): Promise<void> {
+  const { respondToApproval } = await import("../lib/workflow/engine.js");
+
+  let input: unknown;
+  if (options.file) {
+    const fs = await import("node:fs/promises");
+    const raw = await fs.readFile(options.file, "utf-8").catch(() => {
+      throw new Error(`Cannot read response file: ${options.file}`);
+    });
+    try {
+      input = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`Response file is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } else {
+    if (!options.outcome) {
+      throw new Error("Provide --file <response.json>, or --outcome approve|reject|revise.");
+    }
+    input = {
+      outcome: options.outcome,
+      ...(options.feedback ? { feedback: options.feedback } : {}),
+      ...(options.choice ? { choice: options.choice } : {}),
+    };
+  }
+
+  const { state, response, artifact } = await respondToApproval(process.cwd(), approvalId, input);
+  console.log(`✓ Recorded ${response.outcome} for ${approvalId}`);
+  console.log(`  ${artifact}`);
+  if (response.outcome === "revise") {
+    console.log("  The unit will re-run with your feedback in its prompt.");
+  } else if (response.outcome === "reject") {
+    console.log("  The unit is marked failed. Use `malaclaw flow reopen <stage>` to re-run it after changes.");
+  }
+  printState(state);
+}
+
 export async function runFlowReviewBatch(): Promise<void> {
   const state = await approveAllFlow(process.cwd());
   console.log("✓ Approved all pending review items");
@@ -296,7 +346,13 @@ async function printUsageSummary(workspaceDir: string): Promise<void> {
 function printState(state: {
   status: string;
   units: Record<string, { status: string; attempts: number }>;
-  pendingApprovals: Array<{ id: string; stageId: string; stepId?: string; itemId?: string }>;
+  pendingApprovals: Array<{
+    id: string;
+    stageId: string;
+    stepId?: string;
+    itemId?: string;
+    request?: { question: string; choices?: string[] };
+  }>;
 }): void {
   console.log(`\nFlow status: ${state.status}`);
   for (const [key, unit] of Object.entries(state.units)) {
@@ -306,5 +362,14 @@ function printState(state: {
   for (const approval of state.pendingApprovals) {
     const target = [approval.stageId, approval.stepId, approval.itemId].filter(Boolean).join(" / ");
     console.log(`  ⏸ approval required: ${approval.id} (${target}) — malaclaw flow approve ${approval.id}`);
+    // A review that asked a question should surface the question, and point at
+    // the command that can actually answer it.
+    if (approval.request) {
+      console.log(`     Q: ${approval.request.question}`);
+      if (approval.request.choices?.length) {
+        console.log(`     choices: ${approval.request.choices.join(" | ")}`);
+      }
+      console.log(`     answer: malaclaw flow respond ${approval.id} --outcome <approve|revise|reject>`);
+    }
   }
 }

@@ -12,6 +12,7 @@ import type {
   WorkflowStep,
   WorkflowAction,
   RuntimeFallbackCandidate,
+  HumanReviewRequest,
 } from "../schema.js";
 import {
   appendEvent,
@@ -43,6 +44,14 @@ import {
   isBlocking as isBlockingFinding,
   type ValidatorFinding,
 } from "./validator-types.js";
+import {
+  assertSafeApprovalId,
+  hashReviewedArtifacts,
+  ReviewResponse,
+  reviewResponseFeedback,
+  validateReviewResponse,
+  writeReviewResponse,
+} from "./human-review.js";
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import { acquireFlowLock, releaseFlowLock, FlowLockHeldError } from "./lock.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
@@ -99,6 +108,8 @@ export type WorkUnitSpec = {
   validators: string[];
   validator_commands: WorkflowCommand[];
   requires_human_approval?: boolean;
+  /** Structured question attached to this unit's approval gate. */
+  review?: HumanReviewRequest;
   retry?: { max_attempts: number };
   runtime?: string;
   model?: string;
@@ -678,7 +689,24 @@ async function runUnit(
 
   await checkpointOutputs(workspaceDir, unitKey, spec.outputs);
 
-  let retryFeedback: string[] | undefined = initialFeedback;
+  // A recorded operator response is prompt context for the NEXT attempt. It is
+  // prepended to any validator feedback so the worker sees the human decision
+  // first — that is the instruction it must satisfy, findings are secondary.
+  const pendingReviewFeedback = unit.reviewResponse && unit.reviewResponse.outcome !== "approve"
+    ? reviewResponseFeedback({
+        version: 1,
+        outcome: unit.reviewResponse.outcome,
+        feedback: unit.reviewResponse.feedback,
+        choice: unit.reviewResponse.choice,
+        structured: unit.reviewResponse.structured,
+        reviewed_artifact_hashes: {},
+      })
+    : [];
+
+  let retryFeedback: string[] | undefined =
+    pendingReviewFeedback.length > 0
+      ? [...pendingReviewFeedback, ...(initialFeedback ?? [])]
+      : initialFeedback;
   let backoffs = 0;
 
   while (unit.attempts < maxAttempts) {
@@ -956,7 +984,8 @@ async function runStandardStage(
   const spec = stageToSpec(stage);
   state.units[spec.key] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
   const unit = state.units[spec.key];
-  const maxRounds = stage.max_rounds ?? 1;
+  // An operator `revise` grants one extra round beyond the declared budget.
+  const maxRounds = (stage.max_rounds ?? 1) + (unit.extraRounds ?? 0);
   let lastCurrent: number | undefined;
 
   while (unit.rounds < maxRounds) {
@@ -1068,6 +1097,7 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     validators: stage.validators,
     validator_commands: stage.validator_commands,
     requires_human_approval: stage.requires_human_approval,
+    review: stage.review,
     retry: stage.retry,
     runtime: stage.runtime,
     model: stage.model,
@@ -1140,6 +1170,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     validators: action.validators,
     validator_commands: action.validator_commands,
     requires_human_approval: action.requires_human_approval,
+    review: action.review,
     retry: action.retry,
     runtime: action.runtime,
     model: action.model,
@@ -1299,6 +1330,7 @@ function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): Wo
     validators: step.validators,
     validator_commands: step.validator_commands,
     requires_human_approval: step.requires_human_approval,
+    review: step.review,
     retry: step.retry,
     runtime: step.runtime,
     model: step.model,
@@ -1344,7 +1376,13 @@ function queueApproval(state: FlowState, spec: WorkUnitSpec): void {
     stageId: spec.stageId,
     stepId: spec.stepId,
     itemId: spec.itemId,
-    artifacts: concreteOutputs(spec.outputs),
+    // Related artifacts join the stage outputs so the reviewer sees everything
+    // the question refers to, not just what this unit happened to write.
+    artifacts: [
+      ...concreteOutputs(spec.outputs),
+      ...(spec.review?.related_artifacts ?? []).filter((a: string) => !spec.outputs.includes(a)),
+    ],
+    ...(spec.review ? { request: spec.review } : {}),
   });
 }
 
@@ -1918,6 +1956,123 @@ export async function approveFlow(workspaceDir: string, approvalId: string): Pro
   await appendEvent(workspaceDir, { type: "approval_granted", key: approvalId });
   await saveFlowState(workspaceDir, state);
   return state;
+}
+
+/**
+ * Record a typed operator response against a pending approval.
+ *
+ * This is the richer sibling of `approveFlow`: instead of a bare boolean it
+ * captures what the operator decided and why, validates it against the
+ * question the workflow actually asked, and persists it as an immutable
+ * workspace artifact before releasing the unit.
+ *
+ * Outcomes:
+ *  - `approve` — identical to approveFlow; the unit proceeds.
+ *  - `revise`  — the unit is reset to pending and re-runs with the feedback
+ *                injected into its prompt.
+ *  - `reject`  — the unit fails with a durable reason instead of looping.
+ *
+ * Budget approvals are deliberately excluded: they are a spend authorization,
+ * not a question, and conflating them would let structured "feedback" appear
+ * to justify a budget decision it never addressed.
+ */
+export async function respondToApproval(
+  workspaceDir: string,
+  approvalId: string,
+  input: unknown,
+): Promise<{ state: FlowState; response: ReviewResponse; artifact: string }> {
+  assertSafeApprovalId(approvalId);
+  const state = await loadFlowState(workspaceDir);
+  if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
+
+  const index = state.pendingApprovals.findIndex((a) => a.id === approvalId);
+  if (index === -1) {
+    throw new Error(
+      `Approval "${approvalId}" not found. Pending: ${state.pendingApprovals.map((a) => a.id).join(", ") || "none"}`,
+    );
+  }
+  const approval = state.pendingApprovals[index];
+  if (approval.kind === "budget") {
+    throw new Error(
+      `Approval "${approvalId}" is a budget gate, not a review question. ` +
+      "Use `malaclaw flow approve` to authorize spend.",
+    );
+  }
+
+  const parsed = ReviewResponse.safeParse(input);
+  if (!parsed.success) {
+    throw new Error(`Invalid review response: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+  }
+
+  const problems = await validateReviewResponse(workspaceDir, approval.request, parsed.data);
+  if (problems.length > 0) {
+    throw new Error(`Review response does not satisfy the request:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
+  }
+
+  const response: ReviewResponse = {
+    ...parsed.data,
+    responded_at: parsed.data.responded_at ?? new Date().toISOString(),
+    reviewed_artifact_hashes: Object.keys(parsed.data.reviewed_artifact_hashes).length > 0
+      ? parsed.data.reviewed_artifact_hashes
+      : await hashReviewedArtifacts(workspaceDir, approval.artifacts),
+  };
+
+  const artifact = await writeReviewResponse(workspaceDir, approvalId, response);
+
+  state.pendingApprovals.splice(index, 1);
+  const unitKey = approvalUnitKey(approval);
+  const unit = state.units[unitKey];
+  if (unit) {
+    unit.reviewResponse = {
+      approvalId,
+      outcome: response.outcome,
+      feedback: response.feedback,
+      choice: response.choice,
+      structured: response.structured,
+      respondedAt: response.responded_at!,
+      artifact,
+    };
+
+    if (response.outcome === "approve") {
+      unit.approvalGranted = true;
+    } else if (response.outcome === "revise") {
+      // Release for another attempt. Both budgets have to be extended: the
+      // retry counter, and the ROUND counter — a completed stage has already
+      // consumed its round, so without an extra round the re-run would be a
+      // silent no-op (max_rounds defaults to 1).
+      unit.approvalGranted = true;
+      unit.status = "pending";
+      unit.attempts = 0;
+      unit.extraRounds = (unit.extraRounds ?? 0) + 1;
+      delete unit.lastError;
+    } else {
+      unit.approvalGranted = false;
+      unit.status = "failed";
+      unit.lastError = `operator rejected: ${response.feedback ?? "no reason given"}`;
+      await appendFlowFailure(workspaceDir, {
+        stage: unitKey,
+        failure_class: "operator_state",
+        code: "review_rejected",
+        message: unit.lastError,
+        remediation: "Address the operator's stated reason, then reopen this stage to re-run it.",
+        recoverable: true,
+      });
+    }
+  }
+
+  if (state.pendingApprovals.length === 0 && state.status === "paused_for_approval") {
+    state.status = response.outcome === "reject" ? "failed" : "idle";
+  }
+
+  await appendEvent(workspaceDir, {
+    type: "review_response_recorded",
+    key: approvalId,
+    unit: unitKey,
+    outcome: response.outcome,
+    artifact,
+  });
+  await saveFlowState(workspaceDir, state);
+  return { state, response, artifact };
 }
 
 export async function approveAllFlow(workspaceDir: string): Promise<FlowState> {

@@ -345,6 +345,27 @@ export const WorkflowOutput = z.union([
     .strict(),
 ]);
 
+/**
+ * What a human reviewer is actually being asked.
+ *
+ * Without this, an approval gate is a bare boolean: the operator sees "stage X
+ * needs approval" and has to reconstruct the question from the artifacts. The
+ * request is additive and optional, so every existing approval keeps working
+ * exactly as before.
+ */
+export const HumanReviewRequest = z
+  .object({
+    question: z.string().min(1),
+    /** Constrain the answer to a fixed set. Rejected if the response differs. */
+    choices: z.array(z.string().min(1)).min(1).optional(),
+    /** JSON Schema the structured part of the response must satisfy. */
+    response_schema_ref: workspacePath.optional(),
+    /** Artifacts the reviewer should look at, beyond the stage's outputs. */
+    related_artifacts: z.array(workspacePath).default([]),
+  })
+  .strict();
+export type HumanReviewRequest = z.infer<typeof HumanReviewRequest>;
+
 /** Contract attached to one declared output path. */
 export const OutputContract = z
   .object({
@@ -420,6 +441,9 @@ const workUnitFields = {
   validators: z.array(z.string()).default([]),
   validator_commands: z.array(WorkflowCommand).default([]),
   requires_human_approval: z.boolean().default(false),
+  /** Optional structured question attached to this unit's approval gate.
+   * Only meaningful alongside requires_human_approval / requires_operator_response. */
+  review: HumanReviewRequest.optional(),
   /** Disabled units are retained in the graph/state as `skipped`; they never
    * silently disappear. Only explicit opt-in units may be disabled. */
   skippable: z.boolean().default(false),

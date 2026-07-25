@@ -409,6 +409,23 @@ flow
   });
 
 flow
+  .command("respond <approvalId>")
+  .description("Record a typed operator response (approve|reject|revise) against a review gate")
+  .option("-f, --file <path>", "JSON response file")
+  .option("--outcome <outcome>", "approve | reject | revise")
+  .option("--feedback <text>", "Guidance injected into the next attempt")
+  .option("--choice <value>", "Selected value when the review declared choices")
+  .action(async (approvalId: string, opts: { file?: string; outcome?: string; feedback?: string; choice?: string }) => {
+    const { runFlowRespond } = await import("./commands/flow.js");
+    try {
+      await runFlowRespond(approvalId, opts);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  });
+
+flow
   .command("report")
   .description("List pending approvals for batch review")
   .action(async () => {
