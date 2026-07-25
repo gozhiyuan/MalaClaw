@@ -53,6 +53,25 @@ const builtins: Record<string, ValidatorFn> = {
     return findings;
   },
 
+  async json_parseable(outputs, workspaceDir) {
+    const findings: string[] = [];
+    // ".jsonl" does not end with ".json", so the two validators never overlap.
+    for (const output of concreteOutputs(outputs).filter((o) => o.endsWith(".json"))) {
+      const content = await readIfExists(safeJoin(workspaceDir, output));
+      if (content === null) {
+        findings.push(`json_parseable: "${output}" was not produced`);
+        continue;
+      }
+      try {
+        JSON.parse(content);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        findings.push(`json_parseable: "${output}" is not valid JSON (${detail})`);
+      }
+    }
+    return findings;
+  },
+
   async jsonl_parseable(outputs, workspaceDir) {
     const findings: string[] = [];
     for (const output of concreteOutputs(outputs).filter((o) => o.endsWith(".jsonl"))) {
@@ -74,6 +93,18 @@ const builtins: Record<string, ValidatorFn> = {
     return findings;
   },
 };
+
+/** The single source of truth for which built-in validators exist. Docs and
+ *  tests enumerate this rather than maintaining a parallel hand-written list —
+ *  a documented-but-unimplemented validator is a silently skipped quality gate
+ *  for anyone who copies it out of the docs. */
+export const BUILTIN_VALIDATOR_IDS: readonly string[] = Object.freeze(
+  Object.keys(builtins).sort(),
+);
+
+export function isBuiltinValidator(name: string): boolean {
+  return Object.hasOwn(builtins, name);
+}
 
 function outputLines(value: string): string[] {
   // Node runtime chatter (ExperimentalWarning etc.) is not a finding.
@@ -145,12 +176,15 @@ export async function runValidators(
     findings.push(...(await runValidatorCommand(command, outputs, workspaceDir)));
   }
   for (const name of names) {
-    const fn = builtins[name];
-    if (!fn) {
+    // Own-property check, not `builtins[name]`: a bare index lookup resolves
+    // inherited names like "toString" to an Object.prototype function, which
+    // would then be invoked as a validator and spread character-by-character
+    // into the findings instead of reporting an unknown validator.
+    if (!isBuiltinValidator(name)) {
       findings.push(`unknown validator "${name}" (fail closed)`);
       continue;
     }
-    findings.push(...(await fn(outputs, workspaceDir)));
+    findings.push(...(await builtins[name](outputs, workspaceDir)));
   }
   return { pass: findings.length === 0, findings };
 }

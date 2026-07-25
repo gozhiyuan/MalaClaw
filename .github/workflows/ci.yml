@@ -28,6 +28,12 @@ jobs:
       - name: Type-check
         run: npx tsc --noEmit
 
+      # Fails fast and by name: a change that alters the execution IR for
+      # manifests already in the wild should be unmistakable in the CI UI,
+      # not buried in the full suite. See docs/workflow-ir.md.
+      - name: Verify workflow IR compatibility
+        run: npx vitest run tests/workflow-compatibility.test.ts tests/validators-doc-sync.test.ts
+
       - name: Run tests
         run: npm test
 

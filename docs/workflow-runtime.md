@@ -540,6 +540,45 @@ Toggles apply to normal stages, foreach stages/steps, and loop groups/children.
 They are configuration-time decisions, not a worker instruction: a model cannot
 silently skip a declared quality gate.
 
+## Conditional Units (`when`)
+
+Where `enabled: false` is a configuration-time decision, `when` is a *measured*
+one: run this unit only if a numeric metric in `reports/metrics.json` satisfies
+the expression.
+
+```yaml
+- id: repair_citations
+  owner: citation-repair
+  when: unsupported_claims >= 1
+  inputs:
+    - reports/claim-audit.json
+  outputs:
+    - reports/citation-repairs.json
+```
+
+The grammar is the same as `stop_when`: `<metric> <op> <number>` with
+`>=`, `>`, `<=`, `<`, `==`. A missing file, missing metric, or non-numeric
+value reads as **not met**, so a conditional unit fails closed to "skip".
+
+Evaluation happens in `runUnit()` — the single choke point every unit passes
+through — **before** runtime resolution, required-input checks, or any provider
+spend. An unmet condition records the unit as `skipped` with a durable
+`skipReason` naming the expression and the observed value:
+
+```text
+condition not met: unsupported_claims >= 1 (current: 0)
+```
+
+This applies uniformly to normal stages, foreach steps, loop children, and
+dispatched actions. Foreach steps specifically cannot be gated at expansion
+time, because the metric a conditional step depends on is usually written by an
+earlier step in the same item pipeline — so the condition is re-read per unit,
+immediately before that unit would otherwise start work.
+
+Because an unmet condition skips rather than fails, a conditional unit's
+outputs are not produced. Downstream units that require those artifacts should
+declare them in `optional_inputs`, or be made conditional on the same metric.
+
 ## Smoke/Eval
 
 Use smoke-runtime before expensive demos:

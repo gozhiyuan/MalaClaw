@@ -516,6 +516,12 @@ export const RunLimits = z
 
 export const WorkflowDef = z
   .object({
+    /** Which generation of the execution IR this manifest targets. Additive
+     * field: omitting it means 1, so every pre-existing manifest stays valid.
+     * Deliberately excluded from workflowHash() — see docs/workflow-ir.md.
+     * A change here is a reset-class change, enforced explicitly by the engine
+     * rather than by hash drift. */
+    ir_version: z.number().int().min(1).default(1),
     mode: z.string().optional(),
     artifact_type: z.string().optional(),
     // Artifacts supplied by the user or environment (expected to exist)

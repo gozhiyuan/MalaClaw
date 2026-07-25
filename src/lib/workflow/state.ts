@@ -44,7 +44,11 @@ export const PendingApproval = z.object({
 export type PendingApproval = z.infer<typeof PendingApproval>;
 
 export const FlowState = z.object({
+  /** Schema version of THIS state file. */
   version: z.number().default(1),
+  /** IR generation of the workflow that produced this state. Defaults to 1 so
+   * state files written before the field existed keep loading unchanged. */
+  irVersion: z.number().int().min(1).default(1),
   workflowHash: z.string(),
   status: z.enum([
     "idle",
@@ -107,9 +111,15 @@ function controlPath(workspaceDir: string): string {
 /** Stable hash of the workflow definition so a changed manifest is detected.
  *  run_limits are excluded: they are operational guardrails, and raising a
  *  limit to resume a paused run must not force --reset (which would wipe
- *  completed-unit state). */
+ *  completed-unit state).
+ *
+ *  ir_version is excluded for a different reason: it is an ADDITIVE field, and
+ *  folding it into the hash would change the hash of every manifest that never
+ *  declared it — forcing --reset on every in-flight run purely because the
+ *  engine gained a version marker. IR-version changes are enforced explicitly
+ *  against FlowState.irVersion instead. See docs/workflow-ir.md. */
 export function workflowHash(workflow: WorkflowDef): string {
-  const { run_limits: _runLimits, ...structural } = workflow;
+  const { run_limits: _runLimits, ir_version: _irVersion, ...structural } = workflow;
   return crypto.createHash("sha256").update(JSON.stringify(structural)).digest("hex").slice(0, 16);
 }
 
@@ -119,6 +129,7 @@ export async function initFlowState(workflow: WorkflowDef, workspaceDir: string)
     units[stage.id] = UnitState.parse({});
   }
   const state: FlowState = FlowState.parse({
+    irVersion: workflow.ir_version,
     workflowHash: workflowHash(workflow),
     units,
     updatedAt: new Date().toISOString(),

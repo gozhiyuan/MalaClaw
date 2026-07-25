@@ -76,12 +76,19 @@ This is intentionally inspectable and git-friendly.
 
 ## Validators
 
-Built-in validators include:
+The complete set of built-in validators is:
 
-- `required_output_exists`
-- `non_empty_markdown`
 - `json_parseable`
 - `jsonl_parseable`
+- `non_empty_markdown`
+- `required_output_exists`
+
+`tests/validators-doc-sync.test.ts` asserts this list matches the runtime
+registry exactly, so a validator can never be documented without existing.
+Unknown validator names fail closed — a typo must not silently skip a gate.
+
+`json_parseable` checks `.json` outputs and `jsonl_parseable` checks `.jsonl`
+outputs; both ignore glob and unresolved-template paths.
 
 Stages may also declare external validators:
 

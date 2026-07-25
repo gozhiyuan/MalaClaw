@@ -28,7 +28,7 @@ type FlowResponse = {
   stages: Array<{
     id: string;
     title?: string;
-    type: "standard" | "foreach" | "loop";
+    type: "standard" | "foreach" | "loop" | "action_dispatch";
     owner?: string;
     outputs: Array<{ path: string; exists: boolean }>;
   }>;
@@ -40,6 +40,31 @@ type FlowResponse = {
     rounds: number;
     status?: string;
     current?: number;
+  }>;
+  /** Optional so a flow response from an older server still renders. */
+  dispatches?: Array<{
+    id: string;
+    title?: string;
+    owner?: string;
+    parentId?: string;
+    planPath: string;
+    planExists: boolean;
+    maxActions: number;
+    allowedActions: string[];
+    status?: string;
+    rounds?: number;
+    lastError?: string;
+    reportStatus?: string;
+    reportPath?: string;
+    findings?: string[];
+    executions: Array<{
+      id?: string;
+      tool?: string;
+      status?: string;
+      rationale?: string;
+      findingIds?: string[];
+      reused?: boolean;
+    }>;
   }>;
   usage: { inputTokens: number; outputTokens: number; totalTokens: number; costUsd: number; unitsWithUsage: number };
   usageByUnit: Record<string, { totalTokens: number; costUsd: number }>;
@@ -335,6 +360,89 @@ export function Flow() {
             </Section>
           )}
 
+          {(data!.dispatches ?? []).length > 0 && (
+            <Section title="Action dispatch">
+              {(data!.dispatches ?? []).map((dispatch) => (
+                <details key={dispatch.id} style={{ marginBottom: 8 }}>
+                  <summary style={{ cursor: "pointer", fontSize: 13, display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" }}>
+                    <span style={{ color: "#c9d1d9", fontFamily: "monospace" }}>{dispatch.id}</span>
+                    <span style={{ color: colors[dispatch.status ?? ""] ?? "#8b949e" }}>{dispatch.status ?? "pending"}</span>
+                    {dispatch.parentId && (
+                      <span style={{ color: "#8b949e" }}>in <span style={{ fontFamily: "monospace" }}>{dispatch.parentId}</span></span>
+                    )}
+                    <span style={{ color: "#8b949e" }}>
+                      {dispatch.executions.length} / {dispatch.maxActions} action{dispatch.maxActions === 1 ? "" : "s"}
+                    </span>
+                    {dispatch.reportStatus && (
+                      <span style={{ color: dispatch.reportStatus === "rejected" || dispatch.reportStatus === "invalid_plan" ? "#f85149" : "#8b949e" }}>
+                        {dispatch.reportStatus}
+                      </span>
+                    )}
+                  </summary>
+
+                  <div style={{ padding: "8px 0 0 14px", fontSize: 13, display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ color: "#8b949e" }}>
+                      plan <span style={{ fontFamily: "monospace", color: dispatch.planExists ? "#c9d1d9" : "#8b949e" }}>{dispatch.planPath}</span>
+                      {!dispatch.planExists && <span style={{ color: "#8b949e" }}> (not written yet)</span>}
+                    </div>
+                    {dispatch.allowedActions.length > 0 && (
+                      <div style={{ color: "#8b949e" }}>
+                        allowed <span style={{ fontFamily: "monospace", color: "#c9d1d9" }}>{dispatch.allowedActions.join(", ")}</span>
+                      </div>
+                    )}
+                    {dispatch.reportPath && (
+                      <div style={{ color: "#8b949e" }}>
+                        report <span style={{ fontFamily: "monospace", color: "#c9d1d9" }}>{dispatch.reportPath}</span>
+                      </div>
+                    )}
+                    {(dispatch.findings ?? []).length > 0 && (
+                      <ul style={{ margin: 0, paddingLeft: 18, color: "#f85149" }}>
+                        {dispatch.findings!.map((finding, index) => <li key={index}>{finding}</li>)}
+                      </ul>
+                    )}
+                    {dispatch.lastError && <div style={{ color: "#f85149" }}>{dispatch.lastError}</div>}
+
+                    {dispatch.executions.length === 0 ? (
+                      <div style={{ color: "#8b949e" }}>No actions selected yet.</div>
+                    ) : (
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                        <thead>
+                          <tr style={{ color: "#8b949e", textAlign: "left" }}>
+                            <th style={{ padding: "4px 8px" }}>action</th>
+                            <th style={{ padding: "4px 8px" }}>tool</th>
+                            <th style={{ padding: "4px 8px" }}>status</th>
+                            <th style={{ padding: "4px 8px" }}>findings</th>
+                            <th style={{ padding: "4px 8px" }}>rationale</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {dispatch.executions.map((execution, index) => (
+                            <tr key={`${execution.id ?? index}`} style={{ borderTop: "1px solid #21262d" }}>
+                              <td style={{ padding: "4px 8px", fontFamily: "monospace", color: "#c9d1d9" }}>
+                                {execution.id ?? "—"}
+                                {execution.reused && <span style={{ color: "#8b949e" }}> (reused)</span>}
+                              </td>
+                              <td style={{ padding: "4px 8px", fontFamily: "monospace", color: "#c9d1d9" }}>{execution.tool ?? "—"}</td>
+                              <td style={{ padding: "4px 8px", color: colors[execution.status ?? ""] ?? "#8b949e" }}>{execution.status ?? "—"}</td>
+                              <td style={{ padding: "4px 8px", fontFamily: "monospace", color: "#8b949e" }}>
+                                {(execution.findingIds ?? []).join(", ") || "—"}
+                              </td>
+                              <td style={{ padding: "4px 8px", color: "#8b949e" }}>{execution.rationale ?? "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </details>
+              ))}
+              <p style={{ color: "#8b949e", fontSize: 12, marginBottom: 0 }}>
+                The planner may select only actions declared in the workflow catalog. Rationale is the
+                planner's stated reason for each selection, not model reasoning.
+              </p>
+            </Section>
+          )}
+
           {adaptiveEvents.length > 0 && (
             <Section title="Adaptive action timeline">
               <div style={{ fontSize: 13, display: "flex", flexDirection: "column", gap: 5 }}>
@@ -347,7 +455,7 @@ export function Flow() {
                   </div>
                 ))}
               </div>
-              <p style={{ color: "#8b949e", fontSize: 12, marginBottom: 0 }}>The planner may select only actions declared in the workflow catalog. Open the action-plan and dispatch report in the workspace for findings and rationale.</p>
+              <p style={{ color: "#8b949e", fontSize: 12, marginBottom: 0 }}>Event-level history of plan validation and action execution. See “Action dispatch” above for the selected actions and their findings.</p>
             </Section>
           )}
 

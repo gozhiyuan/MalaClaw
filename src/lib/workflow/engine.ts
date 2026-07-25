@@ -604,6 +604,25 @@ async function runUnit(
     await saveFlowState(workspaceDir, state);
     return "cancelled";
   }
+  // Conditional units are gated HERE, at the single choke point every unit
+  // passes through (standard stage, foreach step, loop child, dispatched
+  // action) and before any runtime resolution or provider spend. Foreach steps
+  // in particular cannot be gated at expansion time: their condition is
+  // usually written by an earlier step in the same item pipeline.
+  if (spec.when) {
+    const evaluation = await evaluateStopCondition(workspaceDir, spec.when);
+    if (!evaluation.met) {
+      await markSkipped(
+        workspaceDir,
+        state,
+        unitKey,
+        `condition not met: ${spec.when} (current: ${evaluation.current ?? "missing"})`,
+      );
+      await saveFlowState(workspaceDir, state);
+      return "succeeded";
+    }
+  }
+
   const maxAttempts = spec.retry?.max_attempts ?? 2;
   const requestedRuntimeId = resolveRuntimeId(spec, workflow, runtime.id);
   const unitRuntime = requestedRuntimeId === runtime.id ? runtime : getWorkerRuntime(requestedRuntimeId);
@@ -1668,7 +1687,7 @@ export async function runFlow(opts: RunFlowOptions): Promise<FlowState> {
     return await runFlowUnlocked(opts);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const failureClass = /workflow definition changed|flow is .*resume|flow state exists but is invalid/i.test(message)
+    const failureClass = /workflow definition changed|workflow IR version|flow is .*resume|flow state exists but is invalid/i.test(message)
       ? "operator_state"
       : /capability mismatch/i.test(message)
         ? "deterministic_contract"
@@ -1715,6 +1734,21 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // must not depend on a manifest-hash change; otherwise a stopped or
   // partially completed run cannot re-execute corrected deterministic stages.
   let state = opts.reset ? null : await loadFlowState(workspaceDir);
+  // An IR-generation change alters what existing unit records MEAN, so it is
+  // reset-class and checked before the structural hash — otherwise the operator
+  // gets the vaguer "definition changed" message for a categorically different
+  // problem. See docs/workflow-ir.md.
+  if (state && state.irVersion !== workflow.ir_version) {
+    if (!opts.reset) {
+      throw new Error(
+        `This flow was started under workflow IR version ${state.irVersion}, but the ` +
+        `manifest now declares ir_version: ${workflow.ir_version}. An IR version change ` +
+        "redefines existing unit records and cannot be migrated. Re-run with reset to " +
+        "start fresh (artifacts are kept; state is reinitialized).",
+      );
+    }
+    state = null;
+  }
   if (state && state.workflowHash !== workflowHash(workflow)) {
     if (!opts.reset) {
       throw new Error(
@@ -1954,6 +1988,16 @@ export async function migrateFlow(workspaceDir: string, workflow: WorkflowDef): 
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   if (state.status === "running") {
     throw new Error("Cannot migrate a running flow. Wait for it to pause or finish first.");
+  }
+  // Migrate is explicitly for backward-compatible manifest updates. An IR
+  // generation change is not one: it redefines what completed unit records
+  // mean, so preserving them would be unsound.
+  if (state.irVersion !== workflow.ir_version) {
+    throw new Error(
+      `Cannot migrate across workflow IR versions (state: ${state.irVersion}, ` +
+      `manifest: ${workflow.ir_version}). An IR version change redefines existing unit ` +
+      "records; start fresh with reset instead.",
+    );
   }
   const nextHash = workflowHash(workflow);
   if (state.workflowHash === nextHash) return state;

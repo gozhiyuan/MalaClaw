@@ -23,6 +23,8 @@ const state = {
     draft: { status: "pending", attempts: 0, rounds: 0, approvalGranted: false },
     quality_loop: { status: "running", attempts: 0, rounds: 1, approvalGranted: false },
     "quality_loop-r1-review": { status: "succeeded", attempts: 1, rounds: 0, approvalGranted: false },
+    dispatch_repairs: { status: "succeeded", attempts: 1, rounds: 0, approvalGranted: false },
+    triage: { status: "pending", attempts: 0, rounds: 0, approvalGranted: false },
   },
   pendingApprovals: [
     { id: "approve-outline-001", stageId: "outline", artifacts: ["outline.md"] },
@@ -60,10 +62,25 @@ beforeAll(async () => {
       "  id: flow-fixture",
       "  name: flow-fixture",
       "workflow:",
+      "  tool_catalog:",
+      "    - id: expand_research",
+      "      owner: researcher",
+      "      outputs: [research/expansion.jsonl]",
+      "    - id: fix_citations",
+      "      owner: editor",
+      "      outputs: [reports/citation-fixes.json]",
       "  stages:",
       "    - id: outline",
       "      owner: pm",
       "      outputs: [outline.md]",
+      // A top-level dispatch stage: it has neither `stages` nor `steps`, so a
+      // naive projection mislabels it "standard".
+      "    - id: triage",
+      "      type: action_dispatch",
+      "      owner: pm",
+      "      plan_path: plans/triage-plan.json",
+      "      outputs: [reports/triage-dispatch.json]",
+      "      max_actions: 3",
       "    - id: quality_loop",
       "      type: loop",
       "      max_rounds: 5",
@@ -72,8 +89,32 @@ beforeAll(async () => {
       "        - id: review",
       "          owner: reviewer",
       "          outputs: [reviews/review.md]",
+      // The common real shape: a dispatch nested inside a quality loop.
+      "        - id: dispatch_repairs",
+      "          type: action_dispatch",
+      "          owner: pm",
+      "          plan_path: plans/repair-plan.json",
+      "          outputs: [reports/action-dispatch.json]",
+      "          max_actions: 4",
+      "          allowed_actions: [expand_research, fix_citations]",
       "",
     ].join("\n"),
+    "utf-8",
+  );
+  // The engine's own dispatch record for the nested stage.
+  await fs.mkdir(path.join(ws, "plans"), { recursive: true });
+  await fs.writeFile(path.join(ws, "plans", "repair-plan.json"), JSON.stringify({ version: 1, actions: [] }), "utf-8");
+  await fs.writeFile(
+    path.join(ws, "reports", "action-dispatch.json"),
+    JSON.stringify({
+      version: 1,
+      status: "completed",
+      plan_path: "plans/repair-plan.json",
+      executions: [
+        { id: "a1", tool: "expand_research", status: "succeeded", rationale: "corpus too thin", finding_ids: ["f1", "f2"] },
+        { id: "a2", tool: "fix_citations", status: "succeeded", rationale: "two unsupported claims", finding_ids: ["f3"], reused: true },
+      ],
+    }),
     "utf-8",
   );
   programWs = await fs.mkdtemp(path.join(os.tmpdir(), "maliang-program-route-"));
@@ -140,6 +181,55 @@ describe("flow routes", () => {
     });
     expect(body.usageByUnit["quality_loop-r1-review"].totalTokens).toBe(500);
     expect(body.stages.find((s: { id: string }) => s.id === "quality_loop").type).toBe("loop");
+  });
+
+  it("GET /api/flow types an action_dispatch stage as action_dispatch, not standard", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/flow?dir=${encodeURIComponent(ws)}` });
+    const body = res.json();
+    const triage = body.stages.find((s: { id: string }) => s.id === "triage");
+    expect(triage.type).toBe("action_dispatch");
+    // Existing kinds must keep their projection.
+    expect(body.stages.find((s: { id: string }) => s.id === "outline").type).toBe("standard");
+    expect(body.stages.find((s: { id: string }) => s.id === "quality_loop").type).toBe("loop");
+  });
+
+  it("GET /api/flow reports dispatch plans and selected actions", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/flow?dir=${encodeURIComponent(ws)}` });
+    const body = res.json();
+
+    const ids = body.dispatches.map((d: { id: string }) => d.id).sort();
+    // Includes the dispatch nested inside quality_loop, not just top-level ones.
+    expect(ids).toEqual(["dispatch_repairs", "triage"]);
+
+    const nested = body.dispatches.find((d: { id: string }) => d.id === "dispatch_repairs");
+    expect(nested).toMatchObject({
+      parentId: "quality_loop",
+      planPath: "plans/repair-plan.json",
+      planExists: true,
+      maxActions: 4,
+      allowedActions: ["expand_research", "fix_citations"],
+      status: "succeeded",
+      reportStatus: "completed",
+      reportPath: "reports/action-dispatch.json",
+    });
+    expect(nested.executions).toEqual([
+      { id: "a1", tool: "expand_research", status: "succeeded", rationale: "corpus too thin", findingIds: ["f1", "f2"] },
+      { id: "a2", tool: "fix_citations", status: "succeeded", rationale: "two unsupported claims", findingIds: ["f3"], reused: true },
+    ]);
+  });
+
+  it("GET /api/flow tolerates a dispatch stage with no plan or report yet", async () => {
+    const res = await app.inject({ method: "GET", url: `/api/flow?dir=${encodeURIComponent(ws)}` });
+    const body = res.json();
+    const triage = body.dispatches.find((d: { id: string }) => d.id === "triage");
+    expect(triage).toMatchObject({
+      planPath: "plans/triage-plan.json",
+      planExists: false,
+      status: "pending",
+      executions: [],
+    });
+    expect(triage.reportStatus).toBeUndefined();
+    expect(triage.parentId).toBeUndefined();
   });
 
   it("GET /api/flow rejects relative dirs", async () => {
