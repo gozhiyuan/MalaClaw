@@ -33,6 +33,11 @@ import { resolveWithin } from "./safe-paths.js";
 import { evaluateStopCondition } from "./stop-condition.js";
 import { renderUnitPrompt } from "./prompt.js";
 import { runValidators } from "./validators.js";
+import {
+  findSchemaContractProblems,
+  validateArtifactSchemas,
+  type SchemaContracts,
+} from "./json-schema-validator.js";
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import { acquireFlowLock, releaseFlowLock, FlowLockHeldError } from "./lock.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
@@ -79,6 +84,9 @@ export type WorkUnitSpec = {
   image_inputs: string[];
   outputs: string[];
   allow_unchanged_outputs: string[];
+  /** JSON Schema contracts keyed by CONCRETE output path (foreach templates
+   *  already resolved), lifted from the manifest's structured `outputs`. */
+  output_contracts?: SchemaContracts;
   tools: string[];
   allowed_tools: string[];
   instructions: string[];
@@ -876,6 +884,10 @@ async function runUnit(
     if (result.outcome === "success") {
       delete unit.retryAt;
       const report = await runValidators(spec.validators, spec.outputs, workspaceDir, spec.validator_commands);
+      // Structured artifact contracts run alongside the named validators and
+      // merge into the same report, so schema errors reach the retry prompt
+      // through the existing feedback path with no special casing.
+      report.findings.push(...(await validateArtifactSchemas(workspaceDir, spec.output_contracts, spec.outputs)));
       report.findings.push(...(await staleAttemptFindings(workspaceDir, spec.outputs, spec.allow_unchanged_outputs, beforeOutputs)));
       report.pass = report.findings.length === 0;
       await appendValidationReport(workspaceDir, unitKey, report.findings, report.pass);
@@ -985,6 +997,48 @@ async function runStandardStage(
   return "succeeded";
 }
 
+/** Every declared output contract in the workflow, including foreach steps,
+ *  loop children, and catalog actions, labeled by the unit that declares it. */
+export function collectOutputContracts(
+  workflow: WorkflowDef,
+): Array<{ unit: string; contracts: SchemaContracts }> {
+  const collected: Array<{ unit: string; contracts: SchemaContracts }> = [];
+  const add = (unit: string, contracts: SchemaContracts | undefined): void => {
+    if (contracts && Object.keys(contracts).length > 0) collected.push({ unit, contracts });
+  };
+
+  const visit = (stage: WorkflowStage, prefix = ""): void => {
+    const label = `${prefix}${stage.id}`;
+    if ("steps" in stage) {
+      for (const step of stage.steps) add(`${label}.${step.id}`, step.output_contracts);
+      return;
+    }
+    if ("stages" in stage) {
+      for (const child of stage.stages) visit(child, `${label}.`);
+      return;
+    }
+    if (stage.type === "action_dispatch") return; // engine-written report
+    add(label, stage.output_contracts);
+  };
+
+  for (const stage of workflow.stages) visit(stage);
+  for (const action of workflow.tool_catalog) add(`tool_catalog.${action.id}`, action.output_contracts);
+  return collected;
+}
+
+/** Re-key output contracts through a path mapper (foreach item templates). */
+function mapContractKeys(
+  contracts: SchemaContracts | undefined,
+  mapPath: (path: string) => string,
+): SchemaContracts | undefined {
+  if (!contracts) return undefined;
+  const mapped: SchemaContracts = {};
+  for (const [declaredPath, contract] of Object.entries(contracts)) {
+    mapped[mapPath(declaredPath)] = contract;
+  }
+  return mapped;
+}
+
 function stageToSpec(stage: StandardStage): WorkUnitSpec {
   return {
     key: stage.id,
@@ -996,6 +1050,7 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     image_inputs: stage.image_inputs,
     outputs: stage.outputs,
     allow_unchanged_outputs: stage.allow_unchanged_outputs,
+    output_contracts: stage.output_contracts,
     tools: stage.tools,
     allowed_tools: stage.allowed_tools,
     instructions: stage.instructions,
@@ -1058,6 +1113,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     image_inputs: action.image_inputs,
     outputs: action.outputs,
     allow_unchanged_outputs: action.allow_unchanged_outputs,
+    output_contracts: action.output_contracts,
     tools: action.tools,
     allowed_tools: action.allowed_tools,
     instructions: [
@@ -1223,6 +1279,9 @@ function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): Wo
     image_inputs: step.image_inputs.map(mapPath),
     outputs: step.outputs.map(mapPath),
     allow_unchanged_outputs: step.allow_unchanged_outputs.map(mapPath),
+    // Contract keys are declared paths, so they need the same {{item}}
+    // resolution as the outputs they describe.
+    output_contracts: mapContractKeys(step.output_contracts, mapPath),
     tools: step.tools,
     allowed_tools: step.allowed_tools,
     instructions: step.instructions,
@@ -1721,6 +1780,17 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
     throw new Error(
       "Stage/runtime capability mismatches (fix the manifest or pick another --runtime):\n" +
       mismatches.map((m) => `  - ${m}`).join("\n"),
+    );
+  }
+
+  // A missing or malformed schema_ref is an authoring error. Catch it here,
+  // before the first worker runs, rather than after an expensive stage finally
+  // produces the artifact the schema was supposed to gate.
+  const schemaProblems = await findSchemaContractProblems(workspaceDir, collectOutputContracts(workflow));
+  if (schemaProblems.length > 0) {
+    throw new Error(
+      "Output schema contract problems (fix schema_ref or the schema file):\n" +
+      schemaProblems.map((problem) => `  - ${problem}`).join("\n"),
     );
   }
 

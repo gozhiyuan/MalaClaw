@@ -320,6 +320,76 @@ export const WorkflowCommand = z
   })
   .strict();
 
+/** An output is either a bare path or a path with a contract attached:
+ *
+ * ```yaml
+ * outputs:
+ *   - draft.md
+ *   - path: reports/scorecard.json
+ *     schema_ref: schemas/scorecard.schema.json
+ * ```
+ *
+ * The object form is normalized away at parse time (see normalizeOutputs), so
+ * every existing consumer keeps seeing `outputs: string[]`. Only the extra
+ * contract information is lifted into a separate, optional field. */
+export const WorkflowOutput = z.union([
+  workspacePath,
+  z
+    .object({
+      path: workspacePath,
+      /** Workspace-relative JSON Schema this artifact must satisfy. */
+      schema_ref: workspacePath.optional(),
+      /** Equivalent to listing this path in allow_unchanged_outputs. */
+      allow_unchanged: z.boolean().optional(),
+    })
+    .strict(),
+]);
+
+/** Contract attached to one declared output path. */
+export const OutputContract = z
+  .object({
+    schema_ref: workspacePath.optional(),
+  })
+  .strict();
+
+type RawOutput = z.infer<typeof WorkflowOutput>;
+
+/**
+ * Flatten `outputs` into plain paths, lifting contracts into `output_contracts`
+ * and folding `allow_unchanged` into the existing `allow_unchanged_outputs`.
+ *
+ * `output_contracts` is omitted entirely when no output declared one, so a
+ * manifest that never uses the object form parses to a byte-identical IR. That
+ * keeps this change additive under the docs/workflow-ir.md policy: no
+ * ir_version bump, and no perturbed workflow hashes for existing runs.
+ */
+function normalizeOutputs<T extends { outputs: RawOutput[]; allow_unchanged_outputs: string[] }>(
+  unit: T,
+): Omit<T, "outputs"> & {
+  outputs: string[];
+  output_contracts?: Record<string, z.infer<typeof OutputContract>>;
+} {
+  const paths: string[] = [];
+  const contracts: Record<string, z.infer<typeof OutputContract>> = {};
+  const allowUnchanged = [...unit.allow_unchanged_outputs];
+
+  for (const output of unit.outputs) {
+    if (typeof output === "string") {
+      paths.push(output);
+      continue;
+    }
+    paths.push(output.path);
+    if (output.schema_ref !== undefined) contracts[output.path] = { schema_ref: output.schema_ref };
+    if (output.allow_unchanged === true && !allowUnchanged.includes(output.path)) {
+      allowUnchanged.push(output.path);
+    }
+  }
+
+  const normalized = { ...unit, outputs: paths, allow_unchanged_outputs: allowUnchanged };
+  if (Object.keys(contracts).length === 0) return normalized;
+  return { ...normalized, output_contracts: contracts };
+}
+
 // Fields shared by normal stages and foreach inner steps.
 const workUnitFields = {
   id: workflowId,
@@ -332,7 +402,7 @@ const workUnitFields = {
   // Binary visual artifacts attached to a multimodal worker as prompt images.
   // Unlike `skills`, these are never decoded and injected into the text prompt.
   image_inputs: z.array(workspacePath).default([]),
-  outputs: z.array(workspacePath).default([]),
+  outputs: z.array(WorkflowOutput).default([]),
   /** Explicit pass-through outputs that are allowed to remain byte-for-byte
    * unchanged when a stage has no new information. Every other concrete
    * output must be refreshed by the current attempt. */
@@ -370,7 +440,7 @@ const workUnitFields = {
 
 // Inner step of a foreach item pipeline. Output paths may use {{item.id}}
 // templates — opaque strings here, resolved by the engine.
-export const WorkflowStep = z.object(workUnitFields).strict();
+export const WorkflowStep = z.object(workUnitFields).strict().transform(normalizeOutputs);
 
 /** A catalog entry is an executable capability, not an arbitrary command the
  * model can invent. The dispatcher only materializes entries declared here. */
@@ -383,7 +453,8 @@ export const WorkflowAction = z
      * later action starts. The approval is attached to this action unit. */
     requires_operator_response: z.boolean().default(false),
   })
-  .strict();
+  .strict()
+  .transform(normalizeOutputs);
 
 export const StandardStage = z
   .object({
@@ -396,7 +467,8 @@ export const StandardStage = z
      * "fail" makes the unmet condition a release gate. */
     on_exhaustion: z.enum(["succeed", "fail"]).default("succeed"),
   })
-  .strict();
+  .strict()
+  .transform(normalizeOutputs);
 
 export const ForeachStage = z
   .object({

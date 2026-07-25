@@ -43,6 +43,12 @@ jobs:
       - name: Validate templates
         run: node dist/cli.js validate
 
+      # The exported JSON Schema is the cross-language SDK contract. If the Zod
+      # IR changed without regenerating it, downstream SDKs would validate
+      # against a stale contract. See docs/workflow-ir.md.
+      - name: Verify exported JSON Schema is current
+        run: npm run schema:check
+
       - name: Install dashboard dependencies
         working-directory: dashboard
         run: npm ci

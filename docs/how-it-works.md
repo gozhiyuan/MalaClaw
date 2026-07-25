@@ -90,6 +90,44 @@ Unknown validator names fail closed — a typo must not silently skip a gate.
 `json_parseable` checks `.json` outputs and `jsonl_parseable` checks `.jsonl`
 outputs; both ignore glob and unresolved-template paths.
 
+## Structured artifact contracts
+
+An output can carry a JSON Schema contract instead of just a path:
+
+```yaml
+outputs:
+  - draft.md
+  - path: reports/scorecard.json
+    schema_ref: schemas/scorecard.schema.json
+```
+
+Both forms may be mixed freely. The object form also accepts
+`allow_unchanged: true`, which is equivalent to listing that path in
+`allow_unchanged_outputs`.
+
+Behavior:
+
+- **Preflight.** Every `schema_ref` must exist, parse, and compile *before* the
+  first worker runs. A typo fails immediately rather than after an expensive
+  stage finally produces the artifact.
+- **After success.** The produced artifact is validated against its schema, and
+  violations become ordinary validator findings — so they flow into the retry
+  prompt through the existing feedback path, naming the exact JSON pointer:
+
+  ```text
+  json_schema: "reports/scorecard.json" /score must be <= 10 [schemas/scorecard.schema.json]
+  ```
+- **Dialects.** draft-07, 2019-09 and 2020-12 are all supported; the dialect is
+  read from the schema's own `$schema`.
+- **Foreach.** Contracts on templated outputs are resolved per item, so
+  `reviews/{{item.id}}.json` is validated for each item separately.
+- `schema_ref` is resolved inside the workspace only; absolute paths and `..`
+  escapes are rejected.
+
+The canonical manifest and workflow JSON Schemas are exported to `schemas/` by
+`npm run schema:export` — that is the cross-language SDK contract. See
+[docs/sdk.md](sdk.md) and [docs/workflow-ir.md](workflow-ir.md).
+
 Stages may also declare external validators:
 
 ```yaml
