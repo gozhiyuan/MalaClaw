@@ -43,6 +43,37 @@ export async function readFlowFailures(workspaceDir: string): Promise<FlowFailur
   return raw.split("\n").filter(Boolean).map((line) => FlowFailure.parse(JSON.parse(line)));
 }
 
+/** Codes that mean the WORKFLOW or ENVIRONMENT is wrong, not the artifact.
+ *  Retrying the worker cannot fix any of these, so they must not be classified
+ *  as an LLM contract failure — that would send the model into a retry loop
+ *  against a broken validator or a typo'd validator name. */
+const AUTHORING_FAILURE_CODES = new Set([
+  "unknown_validator",
+  "validator_failed_to_start",
+  "validator_timeout",
+  "validator_protocol_conflict",
+]);
+
+/**
+ * Classify a validation failure using structured findings when available.
+ *
+ * Prefer this over `validationFailureClass()`: a finding that declares itself
+ * non-retryable is a deterministic contract problem regardless of how its
+ * message happens to read, whereas the string heuristic can only guess.
+ */
+export function validationFailureClassFromItems(
+  runtime: string,
+  items: Array<{ code: string; message: string; retryable: boolean; severity: string }>,
+): FailureClass {
+  const blocking = items.filter((item) => item.severity === "error");
+  if (blocking.length === 0) return validationFailureClass(runtime, items.map((i) => i.message));
+
+  if (blocking.some((item) => AUTHORING_FAILURE_CODES.has(item.code) || !item.retryable)) {
+    return "deterministic_contract";
+  }
+  return validationFailureClass(runtime, blocking.map((item) => item.message));
+}
+
 export function validationFailureClass(runtime: string, findings: string[]): FailureClass {
   const joined = findings.join("\n").toLowerCase();
   const malformed = /(missing|invalid|parse|schema|required_output|not produced|empty|stale_attempt_output|exited with code|timed out|failed to start)/.test(joined);

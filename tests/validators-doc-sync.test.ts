@@ -75,7 +75,7 @@ describe("json_parseable", () => {
     const ws = await workspace({ "reports/scorecard.json": JSON.stringify({ score: 8.5 }) });
     try {
       const report = await runValidators(["json_parseable"], ["reports/scorecard.json"], ws);
-      expect(report).toEqual({ pass: true, findings: [] });
+      expect(report).toEqual({ pass: true, findings: [], items: [] });
     } finally {
       await fs.rm(ws, { recursive: true, force: true });
     }
@@ -107,7 +107,7 @@ describe("json_parseable", () => {
     const ws = await workspace({ "corpus.jsonl": "{}\n", "draft.md": "# hi" });
     try {
       const report = await runValidators(["json_parseable"], ["corpus.jsonl", "draft.md"], ws);
-      expect(report).toEqual({ pass: true, findings: [] });
+      expect(report).toEqual({ pass: true, findings: [], items: [] });
     } finally {
       await fs.rm(ws, { recursive: true, force: true });
     }
@@ -121,7 +121,7 @@ describe("json_parseable", () => {
         ["evidence/section-*.json", "results/{{item.id}}.json"],
         ws,
       );
-      expect(report).toEqual({ pass: true, findings: [] });
+      expect(report).toEqual({ pass: true, findings: [], items: [] });
     } finally {
       await fs.rm(ws, { recursive: true, force: true });
     }

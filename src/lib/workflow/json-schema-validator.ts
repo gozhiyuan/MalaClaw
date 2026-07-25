@@ -4,6 +4,7 @@ import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
 import { resolveWithin } from "./safe-paths.js";
+import { finding, type ValidatorFinding } from "./validator-types.js";
 
 /** Any of the dialect-specific Ajv classes; they share the API we use. */
 type AnyAjv = Ajv | Ajv2019 | Ajv2020;
@@ -112,7 +113,7 @@ export type SchemaContracts = Record<string, { schema_ref?: string }>;
 /**
  * Validate produced artifacts against their declared JSON Schemas.
  *
- * Returns findings in the same `string[]` shape the built-in validators use, so
+ * Returns the same structured finding shape the built-in validators use, so
  * the engine can merge them into one report and the existing retry-prompt
  * machinery surfaces them to the worker with no special casing.
  *
@@ -123,9 +124,9 @@ export async function validateArtifactSchemas(
   workspaceDir: string,
   contracts: SchemaContracts | undefined,
   outputPaths: string[],
-): Promise<string[]> {
+): Promise<ValidatorFinding[]> {
   if (!contracts) return [];
-  const findings: string[] = [];
+  const findings: ValidatorFinding[] = [];
 
   for (const outputPath of outputPaths) {
     // Globs and unresolved templates cannot be validated as a single document.
@@ -137,9 +138,13 @@ export async function validateArtifactSchemas(
     try {
       validate = await loadValidator(workspaceDir, schemaRef);
     } catch (error) {
-      // A broken schema is a workflow-author error, not a worker error. Report
-      // it rather than silently passing the artifact.
-      findings.push(`json_schema: ${error instanceof Error ? error.message : String(error)}`);
+      // A broken schema is a workflow-author error, not a worker error, so it
+      // is non-retryable: no amount of re-running the worker fixes it.
+      findings.push(finding(
+        "json_schema_broken",
+        `json_schema: ${error instanceof Error ? error.message : String(error)}`,
+        { retryable: false, artifact: outputPath, source: schemaRef },
+      ));
       continue;
     }
 
@@ -155,23 +160,31 @@ export async function validateArtifactSchemas(
     try {
       document = JSON.parse(content);
     } catch (error) {
-      findings.push(
+      findings.push(finding(
+        "json_schema_invalid_json",
         `json_schema: "${outputPath}" is not valid JSON ` +
         `(${error instanceof Error ? error.message : String(error)})`,
-      );
+        { artifact: outputPath, source: schemaRef },
+      ));
       continue;
     }
 
     if (validate(document)) continue;
     const errors = validate.errors ?? [];
     for (const error of errors.slice(0, MAX_ERRORS_PER_ARTIFACT)) {
-      findings.push(`json_schema: "${outputPath}" ${describeError(error)} [${schemaRef}]`);
+      findings.push(finding(
+        "json_schema_violation",
+        `json_schema: "${outputPath}" ${describeError(error)} [${schemaRef}]`,
+        { artifact: outputPath, source: schemaRef },
+      ));
     }
     if (errors.length > MAX_ERRORS_PER_ARTIFACT) {
-      findings.push(
+      findings.push(finding(
+        "json_schema_violation",
         `json_schema: "${outputPath}" has ${errors.length - MAX_ERRORS_PER_ARTIFACT} ` +
         "further schema error(s) not shown",
-      );
+        { artifact: outputPath, source: schemaRef },
+      ));
     }
   }
 

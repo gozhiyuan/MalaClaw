@@ -7,6 +7,11 @@ import { runFlow } from "../src/lib/workflow/engine.js";
 import { DryRunRuntime } from "../src/lib/workflow/runtimes/dry-run.js";
 import { readEvents } from "../src/lib/workflow/state.js";
 import { clearSchemaCache, validateArtifactSchemas } from "../src/lib/workflow/json-schema-validator.js";
+import type { ValidatorFinding } from "../src/lib/workflow/validator-types.js";
+
+/** validateArtifactSchemas returns structured findings; most assertions here
+ *  care about the human-readable line. */
+const messages = (items: ValidatorFinding[]): string[] => items.map((item) => item.message);
 
 const tempDirs: string[] = [];
 async function makeWorkspace(files: Record<string, string> = {}): Promise<string> {
@@ -120,11 +125,11 @@ describe("validateArtifactSchemas", () => {
       { "reports/scorecard.json": { schema_ref: "schemas/scorecard.schema.json" } },
       ["reports/scorecard.json"],
     );
-    const joined = findings.join("\n");
+    const joined = messages(findings).join("\n");
     expect(joined).toMatch(/\/score must be <= 10/);
     expect(joined).toMatch(/\/verdict must be equal to one of the allowed values \(allowed: pass, fail\)/);
     // Every finding names the artifact and the schema that rejected it.
-    for (const finding of findings) {
+    for (const finding of messages(findings)) {
       expect(finding).toMatch(/^json_schema: "reports\/scorecard\.json" /);
       expect(finding).toMatch(/\[schemas\/scorecard\.schema\.json\]$/);
     }
@@ -138,7 +143,7 @@ describe("validateArtifactSchemas", () => {
     const findings = await validateArtifactSchemas(
       ws, { "reports/scorecard.json": { schema_ref: "schemas/scorecard.schema.json" } }, ["reports/scorecard.json"],
     );
-    expect(findings.join("\n")).toMatch(/\(root\) must have required property 'verdict'/);
+    expect(messages(findings).join("\n")).toMatch(/\(root\) must have required property 'verdict'/);
   });
 
   it("reports unparseable JSON rather than throwing", async () => {
@@ -149,7 +154,7 @@ describe("validateArtifactSchemas", () => {
     const findings = await validateArtifactSchemas(
       ws, { "reports/scorecard.json": { schema_ref: "schemas/scorecard.schema.json" } }, ["reports/scorecard.json"],
     );
-    expect(findings[0]).toMatch(/is not valid JSON/);
+    expect(findings[0].message).toMatch(/is not valid JSON/);
   });
 
   it("stays silent about a missing artifact, leaving required_output_exists to report it", async () => {
@@ -168,7 +173,7 @@ describe("validateArtifactSchemas", () => {
     const findings = await validateArtifactSchemas(
       ws, { "reports/a.json": { schema_ref: "schemas/bad.schema.json" } }, ["reports/a.json"],
     );
-    expect(findings[0]).toMatch(/schema_ref "schemas\/bad\.schema\.json" is not valid JSON/);
+    expect(findings[0].message).toMatch(/schema_ref "schemas\/bad\.schema\.json" is not valid JSON/);
   });
 
   it.each([
@@ -190,7 +195,7 @@ describe("validateArtifactSchemas", () => {
     const findings = await validateArtifactSchemas(
       ws, { "out.json": { schema_ref: "schemas/d.schema.json" } }, ["out.json"],
     );
-    expect(findings.join("\n")).toMatch(/\/n must be integer/);
+    expect(messages(findings).join("\n")).toMatch(/\/n must be integer/);
   });
 
   it("validates a schema with no $schema declaration", async () => {
@@ -201,7 +206,7 @@ describe("validateArtifactSchemas", () => {
     const findings = await validateArtifactSchemas(
       ws, { "out.json": { schema_ref: "schemas/plain.schema.json" } }, ["out.json"],
     );
-    expect(findings.join("\n")).toMatch(/\/0 must be number/);
+    expect(messages(findings).join("\n")).toMatch(/\/0 must be number/);
   });
 
   it("recompiles after the schema file changes on disk", async () => {
@@ -247,7 +252,7 @@ describe("validateArtifactSchemas", () => {
       ws, { "reports/wide.json": { schema_ref: "schemas/wide.schema.json" } }, ["reports/wide.json"],
     );
     expect(findings.length).toBeLessThanOrEqual(13);
-    expect(findings.at(-1)).toMatch(/further schema error\(s\) not shown/);
+    expect(findings.at(-1)!.message).toMatch(/further schema error\(s\) not shown/);
   });
 });
 

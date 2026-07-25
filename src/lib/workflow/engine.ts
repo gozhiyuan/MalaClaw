@@ -38,13 +38,18 @@ import {
   validateArtifactSchemas,
   type SchemaContracts,
 } from "./json-schema-validator.js";
+import {
+  finding as validatorFinding,
+  isBlocking as isBlockingFinding,
+  type ValidatorFinding,
+} from "./validator-types.js";
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import { acquireFlowLock, releaseFlowLock, FlowLockHeldError } from "./lock.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
 import {
   appendFlowFailure,
   runtimeFailureClass,
-  validationFailureClass,
+  validationFailureClassFromItems,
 } from "./failures.js";
 
 export type RunFlowOptions = {
@@ -433,8 +438,8 @@ async function staleAttemptFindings(
   outputs: string[],
   allowUnchangedOutputs: string[],
   before: Map<string, OutputSnapshot | null>,
-): Promise<string[]> {
-  const findings: string[] = [];
+): Promise<ValidatorFinding[]> {
+  const findings: ValidatorFinding[] = [];
   const after = await outputSnapshots(workspaceDir, outputs);
   const allowed = new Set(allowUnchangedOutputs);
   for (const output of concreteOutputs(outputs)) {
@@ -443,7 +448,11 @@ async function staleAttemptFindings(
     const current = after.get(output) ?? null;
     if (!current) continue; // required_output_exists reports the clearer finding.
     if (previous && previous.size === current.size && previous.mtimeMs === current.mtimeMs && previous.ctimeMs === current.ctimeMs) {
-      findings.push(`stale_attempt_output: "${output}" was not updated by the current attempt`);
+      findings.push(validatorFinding(
+        "stale_attempt_output",
+        `stale_attempt_output: "${output}" was not updated by the current attempt`,
+        { artifact: output, source: "stale_attempt_output" },
+      ));
     }
   }
   return findings;
@@ -884,12 +893,13 @@ async function runUnit(
     if (result.outcome === "success") {
       delete unit.retryAt;
       const report = await runValidators(spec.validators, spec.outputs, workspaceDir, spec.validator_commands);
-      // Structured artifact contracts run alongside the named validators and
-      // merge into the same report, so schema errors reach the retry prompt
-      // through the existing feedback path with no special casing.
-      report.findings.push(...(await validateArtifactSchemas(workspaceDir, spec.output_contracts, spec.outputs)));
-      report.findings.push(...(await staleAttemptFindings(workspaceDir, spec.outputs, spec.allow_unchanged_outputs, beforeOutputs)));
-      report.pass = report.findings.length === 0;
+      // Structured artifact contracts and the freshness check merge into the
+      // same report, so their findings reach the retry prompt through the
+      // existing feedback path with no special casing.
+      report.items.push(...(await validateArtifactSchemas(workspaceDir, spec.output_contracts, spec.outputs)));
+      report.items.push(...(await staleAttemptFindings(workspaceDir, spec.outputs, spec.allow_unchanged_outputs, beforeOutputs)));
+      report.findings = report.items.map((item) => item.message);
+      report.pass = !report.items.some(isBlockingFinding);
       await appendValidationReport(workspaceDir, unitKey, report.findings, report.pass);
       if (report.pass) {
         unit.status = "succeeded";
@@ -901,8 +911,8 @@ async function runUnit(
       unit.lastError = report.findings.join("; ");
       await appendFlowFailure(workspaceDir, {
         stage: unitKey, attempt: unit.attempts,
-        failure_class: validationFailureClass(unitRuntime.id, report.findings),
-        code: report.findings.some((finding) => finding.startsWith("stale_attempt_output")) ? "stale_attempt_output" : "validation_failed",
+        failure_class: validationFailureClassFromItems(unitRuntime.id, report.items),
+        code: report.items.some((item) => item.code === "stale_attempt_output") ? "stale_attempt_output" : "validation_failed",
         message: unit.lastError,
         remediation: "Use the validator findings in the retry prompt and produce fresh, schema-valid outputs for this attempt.",
         recoverable: unit.attempts < maxAttempts,

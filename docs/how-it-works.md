@@ -139,6 +139,40 @@ validator_commands:
 This is how LongWrite adds writing-domain checks without putting them into
 MalaClaw.
 
+### External validator contract
+
+An external validator may speak either of two protocols.
+
+**Legacy — exit code is the verdict.** Exit `0` to pass. On a non-zero exit,
+each stdout/stderr line becomes a finding.
+
+**Structured — final stdout line is JSON.** Everything before it is ignored, so
+a validator can print progress freely:
+
+```json
+{"protocol":1,"pass":false,"findings":[
+  {"code":"missing_evidence_locator",
+   "message":"chapter-2 cites source-17 without an exact locator",
+   "severity":"error","retryable":true,"artifact":"chapters/two.md"}]}
+```
+
+- `severity` is `error` (default), `warning`, or `info`. **Only `error` blocks a
+  stage**; warnings and info still reach the operator and the retry prompt.
+- `retryable: false` marks something re-running the worker cannot fix. The
+  engine classifies those as a deterministic contract failure rather than an
+  LLM contract failure, so the model is not sent into a pointless retry loop.
+
+Both protocols fail closed. A structured response claiming `pass: true` while
+exiting non-zero, or `pass: false` with no error-severity finding, is treated as
+a failure — trusting either would silently skip a real gate.
+
+Validator commands run **before** the built-ins, so a normalizer command can
+materialize a derived artifact that `required_output_exists` then checks.
+
+Findings are also available in structured form on `ValidatorReport.items`
+(`{ code, message, severity, retryable, artifact?, source? }`) while
+`findings[]` keeps carrying the same human-readable lines.
+
 ## Approvals
 
 Approval gates are explicit:
