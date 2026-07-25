@@ -540,6 +540,57 @@ Toggles apply to normal stages, foreach stages/steps, and loop groups/children.
 They are configuration-time decisions, not a worker instruction: a model cannot
 silently skip a declared quality gate.
 
+## Forking a Run
+
+`reopen` and `fork` both restart from a stage, but they are not variants of the
+same thing:
+
+| | `reopen <stage>` | `fork --from <stage>` |
+| --- | --- | --- |
+| Workspace | the same one | a new one |
+| Previous attempt | overwritten | preserved |
+| Use for | "that was wrong, redo it" | "try a different approach and compare" |
+
+```bash
+malaclaw flow fork --from quality_loop --name try-claude --target ../try-claude
+cd ../try-claude && malaclaw flow run --runtime claude-code
+```
+
+The source run is left completely untouched — its state, artifacts and unit
+history are unchanged — so two strategies (a different runtime, a different
+model, a different prompt) can run side by side instead of sequentially
+overwriting each other.
+
+**What a fork carries** is derived from declared contracts, not a directory
+copy: `malaclaw.yaml`, the workflow's `external_inputs`, and the concrete
+outputs of every stage *before* the fork point. Copying the directory wholesale
+would be unbounded and would drag the parent's flow state and logs along with
+it. The fork stage and everything after it start `pending`.
+
+The fork does **not** inherit the parent's recorded token spend; otherwise its
+run limits would fire against work it never performed.
+
+Provenance is explicit rather than inferred from a directory name:
+
+```json
+"branch": {
+  "name": "try-claude",
+  "parent_workspace": "/abs/path/to/original",
+  "parent_workflow_hash": "9f2c…",
+  "forked_from_stage": "quality_loop",
+  "forked_at": "2026-07-25T21:00:00.000Z"
+}
+```
+
+A `checkpoint-index.json` recording which units were complete at the fork point
+is written into the fork, and the event is logged on **both** sides — the
+parent's log shows `flow_fork_created`, so the relationship is visible from
+either workspace.
+
+Forking refuses to run when the flow is running, when the manifest has changed
+since the run started, when the target already contains flow state, or when the
+target is the source itself.
+
 ## Typed Human Review
 
 `requires_human_approval: true` pauses a unit for a human. On its own that is a

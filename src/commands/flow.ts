@@ -51,6 +51,26 @@ export async function runFlowApprove(approvalId: string): Promise<void> {
   printState(state);
 }
 
+export async function runFlowFork(options: { from: string; name: string; target: string }): Promise<void> {
+  const { forkFlow } = await import("../lib/workflow/engine.js");
+  const { loadManifest } = await import("../lib/loader.js");
+  const manifest = await loadManifest(process.cwd());
+  if (!manifest.workflow) throw new Error("This project has no workflow: block to fork.");
+
+  const result = await forkFlow(process.cwd(), manifest.workflow, {
+    fromStage: options.from,
+    name: options.name,
+    target: options.target,
+  });
+
+  console.log(`✓ Forked "${options.name}" from stage ${options.from}`);
+  console.log(`  target: ${result.target}`);
+  console.log(`  carried ${result.carriedArtifacts.length} artifact(s) from completed stages`);
+  console.log(`  reset ${result.resetStages.length} stage(s): ${result.resetStages.join(", ")}`);
+  console.log("\nThe source run is unchanged. Continue the fork with:");
+  console.log(`  cd ${options.target} && malaclaw flow run --runtime <runtime>`);
+}
+
 export type FlowRespondOptions = {
   file?: string;
   outcome?: string;

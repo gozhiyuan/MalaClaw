@@ -26,11 +26,17 @@ import {
   requestFlowControl,
   saveFlowState,
   workflowHash,
+  flowDir,
   UnitState,
-  type FlowState,
+  FlowState,
 } from "./state.js";
 import { expandForeachItems, resolveItemTemplates } from "./foreach.js";
 import { resolveWithin } from "./safe-paths.js";
+import {
+  artifactsToCarry,
+  buildCheckpointIndex,
+  partitionAtStage,
+} from "./checkpoint-index.js";
 import { evaluateStopCondition } from "./stop-condition.js";
 import { renderUnitPrompt } from "./prompt.js";
 import { runValidators } from "./validators.js";
@@ -2291,4 +2297,147 @@ export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef
 
 export async function getFlowStatus(workspaceDir: string): Promise<FlowState | null> {
   return loadFlowState(workspaceDir);
+}
+
+export type ForkOptions = {
+  /** Top-level stage the fork restarts from. */
+  fromStage: string;
+  /** Branch name recorded in the fork's provenance. */
+  name: string;
+  /** Directory to materialize. Must not already contain a flow. */
+  target: string;
+};
+
+export type ForkResult = {
+  target: string;
+  state: FlowState;
+  carriedArtifacts: string[];
+  resetStages: string[];
+};
+
+/**
+ * Fork a run into an independent workspace.
+ *
+ * Fork is NOT reopen. `reopen` resets downstream units in the SAME workspace,
+ * destroying the previous attempt's artifacts to try again. `fork` leaves the
+ * source run completely untouched and materializes a second workspace that
+ * shares history up to the fork point — so two strategies (a different runtime,
+ * a different model, a different prompt) can be compared side by side instead
+ * of sequentially overwriting each other.
+ *
+ * What the fork carries is derived from DECLARED contracts, not a directory
+ * copy: the manifest, the workflow's external inputs, and the concrete outputs
+ * of every preserved stage. Copying the directory wholesale would be unbounded
+ * and would drag the parent's flow state and logs in with it.
+ */
+export async function forkFlow(
+  workspaceDir: string,
+  workflow: WorkflowDef,
+  options: ForkOptions,
+): Promise<ForkResult> {
+  const state = await loadFlowState(workspaceDir);
+  if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
+  if (state.status === "running") {
+    throw new Error("Cannot fork a running flow. Wait for it to pause or finish first.");
+  }
+  if (state.workflowHash !== workflowHash(workflow)) {
+    throw new Error("Workflow definition changed since this flow started; migrate or reset before forking.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(options.name)) {
+    throw new Error(`Branch name "${options.name}" must start alphanumeric and contain only letters, digits, _, - or .`);
+  }
+
+  const partition = partitionAtStage(workflow, options.fromStage);
+  const index = buildCheckpointIndex(workflow, state);
+  const carried = artifactsToCarry(workflow, index, partition);
+
+  const target = path.resolve(workspaceDir, options.target);
+  if (path.resolve(target) === path.resolve(workspaceDir)) {
+    throw new Error("Fork target must be a different directory than the source workspace.");
+  }
+  // Refuse to fork into a directory that already holds a flow: silently
+  // merging two runs' state is unrecoverable.
+  if (await loadFlowState(target).catch(() => null)) {
+    throw new Error(`${target} already contains flow state. Choose an empty target directory.`);
+  }
+
+  await fs.mkdir(target, { recursive: true });
+
+  // The manifest defines the workflow; without it the fork cannot run at all.
+  for (const manifestName of ["malaclaw.yaml", "malaclaw.lock"]) {
+    try {
+      await fs.copyFile(path.join(workspaceDir, manifestName), path.join(target, manifestName));
+    } catch {
+      if (manifestName === "malaclaw.yaml") {
+        throw new Error(`Cannot fork: ${manifestName} not found in ${workspaceDir}.`);
+      }
+    }
+  }
+
+  const copied: string[] = [];
+  for (const artifact of carried) {
+    const from = resolveWithin(workspaceDir, artifact);
+    const to = resolveWithin(target, artifact);
+    try {
+      await fs.mkdir(path.dirname(to), { recursive: true });
+      await fs.copyFile(from, to);
+      copied.push(artifact);
+    } catch {
+      // A declared output that a skipped or templated unit never produced is
+      // expected; the fork simply starts without it.
+    }
+  }
+
+  const forkState: FlowState = FlowState.parse({
+    ...structuredClone(state),
+    status: "idle",
+    pendingApprovals: [],
+    // Telemetry is per-workspace: inheriting the parent's spend would make the
+    // fork's own run limits fire against work it never did.
+    telemetry: { recordedTokens: 0, activeMs: 0 },
+    branch: {
+      name: options.name,
+      parent_workspace: path.resolve(workspaceDir),
+      parent_workflow_hash: state.workflowHash,
+      forked_from_stage: options.fromStage,
+      forked_at: new Date().toISOString(),
+    },
+    updatedAt: new Date().toISOString(),
+  });
+
+  const resetSet = new Set(partition.reset);
+  const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
+  for (const id of partition.reset) {
+    forkState.units[id] = UnitState.parse({});
+    for (const key of Object.keys(forkState.units)) {
+      if (key !== id && belongsTo(key, id)) delete forkState.units[key];
+    }
+    delete forkState.foreachItems[id];
+  }
+  forkState.pendingApprovals = state.pendingApprovals.filter((a) => !resetSet.has(a.stageId));
+
+  await saveFlowState(target, forkState);
+  await fs.writeFile(
+    path.join(flowDir(target), "checkpoint-index.json"),
+    `${JSON.stringify(index, null, 2)}\n`,
+    "utf-8",
+  );
+
+  await appendEvent(target, {
+    type: "flow_forked",
+    branch: options.name,
+    parent_workspace: path.resolve(workspaceDir),
+    from_stage: options.fromStage,
+    carried_artifacts: copied.length,
+    reset_stages: partition.reset,
+  });
+  // Record on the PARENT too, so the source run's own log shows it was forked.
+  await appendEvent(workspaceDir, {
+    type: "flow_fork_created",
+    branch: options.name,
+    target: path.resolve(target),
+    from_stage: options.fromStage,
+  });
+
+  return { target, state: forkState, carriedArtifacts: copied, resetStages: partition.reset };
 }

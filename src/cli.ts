@@ -409,6 +409,22 @@ flow
   });
 
 flow
+  .command("fork")
+  .description("Copy this run into an independent workspace, restarting from a stage")
+  .requiredOption("--from <stageId>", "Top-level stage the fork restarts from")
+  .requiredOption("--name <branch>", "Branch name recorded in the fork's provenance")
+  .requiredOption("--target <dir>", "Directory to materialize (must not contain a flow)")
+  .action(async (opts: { from: string; name: string; target: string }) => {
+    const { runFlowFork } = await import("./commands/flow.js");
+    try {
+      await runFlowFork(opts);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  });
+
+flow
   .command("respond <approvalId>")
   .description("Record a typed operator response (approve|reject|revise) against a review gate")
   .option("-f, --file <path>", "JSON response file")

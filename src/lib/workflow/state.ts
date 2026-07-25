@@ -100,6 +100,16 @@ export const FlowState = z.object({
     })
     .default({ recordedTokens: 0, activeMs: 0 }),
   foreachItems: z.record(z.array(z.string())).default({}),
+  /** Present only in a forked workspace. Records where this run came from, so
+   * a fork's provenance is explicit rather than inferred from a directory
+   * name. Absent on ordinary runs. */
+  branch: z.object({
+    name: z.string().min(1),
+    parent_workspace: z.string().min(1),
+    parent_workflow_hash: z.string().min(1),
+    forked_from_stage: z.string().min(1),
+    forked_at: z.string().datetime(),
+  }).strict().optional(),
   updatedAt: z.string(),
 });
 export type FlowState = z.infer<typeof FlowState>;
