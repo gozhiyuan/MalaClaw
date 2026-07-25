@@ -1,0 +1,57 @@
+import { z } from "zod";
+import { defineModule } from "malaclaw/sdk";
+
+/**
+ * {{Name}} module.
+ *
+ * Modules expand at COMPILE time. `useModule()` runs while you author; the
+ * engine only ever sees ordinary stages. That means:
+ *
+ *  - Build every stage with the provided `ctx`, so ids are namespaced and the
+ *    module can be used twice in one workflow without colliding.
+ *  - Never hard-code a global stage id.
+ *  - Artifact paths are NOT namespaced. If a caller uses this module twice,
+ *    they must configure distinct output paths.
+ *
+ * Usage:
+ *
+ *   import { composeWorkflow, defineWorkflow, useModule } from "malaclaw/sdk";
+ *   import { {{nameCamel}} } from "./{{name}}.module.js";
+ *
+ *   export default defineWorkflow({
+ *     id: "example",
+ *     stages: composeWorkflow(useModule({{nameCamel}}, { as: "{{nameSnake}}" })),
+ *   });
+ */
+export const {{nameCamel}}Config = z.object({
+  /** Persona for this module's stages. Must exist in the project's teams. */
+  owner: z.string().min(1).default("pm"),
+  /** Where this module writes its report. Give each instance its own path. */
+  reportPath: z.string().min(1).default("reports/{{name}}.json"),
+});
+
+export type {{NameCamel}}Config = z.infer<typeof {{nameCamel}}Config>;
+
+export const {{nameCamel}} = defineModule({
+  id: "{{name}}",
+  version: "0.1.0",
+  config: {{nameCamel}}Config,
+
+  // Documentation for callers; the engine derives real requirements from the
+  // expanded stages.
+  inputs: [],
+  outputs: ["reports/{{name}}.json"],
+
+  stages(ctx, config) {
+    return [
+      ctx.script({
+        id: "run",
+        title: "{{Name}}",
+        owner: config.owner,
+        command: ["node", "scripts/{{name}}.mjs", config.reportPath],
+        outputs: [config.reportPath],
+        validators: ["required_output_exists", "json_parseable"],
+      }),
+    ];
+  },
+});

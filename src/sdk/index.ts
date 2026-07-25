@@ -43,6 +43,16 @@ export { foreachStage } from "./builders/foreach.js";
 export { loopStage } from "./builders/loop.js";
 export { actionDispatchStage } from "./builders/action-dispatch.js";
 
+export { defineModule } from "./define-module.js";
+export type { WorkflowModule } from "./define-module.js";
+export { useModule } from "./expand-modules.js";
+export type { UseModuleOptions } from "./expand-modules.js";
+export { createModuleContext, NAMESPACE_SEPARATOR } from "./module-context.js";
+export type { ModuleContext } from "./module-context.js";
+export { composeWorkflow } from "./compose.js";
+export type { StageGroup } from "./compose.js";
+export { subflow } from "./builders/subflow.js";
+
 export { emitManifestYaml, emitWorkflowYaml } from "./emit-yaml.js";
 export type { EmitOptions } from "./emit-yaml.js";
 
