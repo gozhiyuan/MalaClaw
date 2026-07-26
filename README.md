@@ -1,5 +1,13 @@
 # MalaClaw
 
+## Agent skills
+
+For Claude Code, install the `malaclaw-skills` plugin from this repository. For
+Codex, Cursor, and compatible skill clients: `npx skills add gozhiyuan/MalaClaw`.
+The bundled skills cover workflow selection, workflow design, validators, and
+flow operations; they invoke the documented CLI rather than duplicating engine
+logic.
+
 MalaClaw is a workflow and runtime control plane for long-running multi-agent
 projects.
 
@@ -34,6 +42,34 @@ This split matters:
 
 OpenClaw support remains a first-class adapter, but MalaClaw is now broader than
 an OpenClaw installer.
+
+## Why use MalaClaw
+
+MalaClaw sits **above** an agent harness; it does not try to replace the
+judgment, code-editing, or tool-use abilities of Codex, Claude Code, Kimi-style
+swarm harnesses, or a role-oriented framework such as CrewAI. It makes their
+work a bounded, resumable, and inspectable part of a larger project.
+
+| Approach | Best when | Choose MalaClaw when |
+| --- | --- | --- |
+| A direct Codex or Claude Code session | One person is interactively solving a bounded coding or analysis task. | The task has multiple dependent stages, needs a durable restart point, or needs explicit checks before a result is accepted. |
+| A native multi-agent/swarm harness (including Kimi-style swarms) | Fast, open-ended exploration and synthesis inside a single harness session. | Delegated work must fit a declared stage boundary with persisted prompts, logs, artifacts, quotas, cancellation, and review gates. MalaClaw can run the harness as the worker for that stage. |
+| CrewAI or another agent-framework application | You are building an application whose agents, tools, and control loop live in that framework's process. | You need a project-local YAML contract, CLI-harness workers, deterministic scripts, external batch/GPU jobs, and durable file-backed state independent of one framework process. |
+| MalaClaw | A long-running project needs model judgment *and* deterministic operational controls. | Use it for reviewed research programs, release pipelines, migrations, audits, and remote experiments where retries, lineage, approval, and restart behavior matter. |
+
+In practical terms, let a harness decide an intellectual move; let MalaClaw
+decide whether that move is allowed to run, what it may consume or produce, how
+it is validated, and how it resumes after interruption. A workflow can mix
+agentic stages with ordinary scripts and `remote-job` adapters, so the weakest
+link does not become an untracked shell session.
+
+### When not to use it
+
+Do not add MalaClaw just to run one interactive prompt or a short local script.
+Start with Codex, Claude Code, or your usual tool when there is no meaningful
+state, approval, validation, or recovery boundary. Introduce MalaClaw when the
+work becomes a project that another operator must be able to inspect, pause,
+resume, or trust.
 
 ## Feature Highlights
 

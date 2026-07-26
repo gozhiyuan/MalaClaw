@@ -27,6 +27,27 @@ describe("API routes", () => {
     expect(Array.isArray(body)).toBe(true);
   });
 
+  it("GET /api/overview returns a local registry-backed cockpit projection", async () => {
+    const res = await app.inject({ method: "GET", url: "/api/overview" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ version: 1 });
+    expect(Array.isArray(res.json().projects)).toBe(true);
+    expect(Array.isArray(res.json().activeRuns)).toBe(true);
+    expect(Array.isArray(res.json().attentionRuns)).toBe(true);
+  });
+
+  it("GET /api/runs exposes only registered project flow projections", async () => {
+    const res = await app.inject({ method: "GET", url: "/api/runs" });
+    expect(res.statusCode).toBe(200);
+    expect(Array.isArray(res.json())).toBe(true);
+  });
+
+  it("GET /api/reviews returns the registry-backed global inbox", async () => {
+    const res = await app.inject({ method: "GET", url: "/api/reviews" });
+    expect(res.statusCode).toBe(200);
+    expect(Array.isArray(res.json())).toBe(true);
+  });
+
   it("GET /api/teams returns array", async () => {
     const res = await app.inject({ method: "GET", url: "/api/teams" });
     expect(res.statusCode).toBe(200);

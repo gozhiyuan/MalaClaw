@@ -6,7 +6,15 @@ test("dashboard overview loads with navigation tabs", async ({ page }) => {
   await expect(page.locator("nav")).toContainText("Overview");
   await expect(page.locator("nav")).toContainText("Projects");
   await expect(page.locator("nav")).toContainText("Starters");
-  await expect(page.locator("nav")).toContainText("Config");
+  // The plan's information architecture names this destination "Settings";
+  // the route stays /config for compatibility.
+  await expect(page.locator("nav")).toContainText("Settings");
+  await expect(page.locator("nav")).toContainText("Active runs");
+});
+
+test("the retired flow path redirects to the run picker", async ({ page }) => {
+  await page.goto("/flow");
+  await expect(page).toHaveURL(/\/runs$/);
 });
 
 test("navigate to Starters tab", async ({ page }) => {

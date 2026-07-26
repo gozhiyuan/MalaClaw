@@ -1,0 +1,16 @@
+:root[data-theme="light"] {
+  --color-bg-canvas: #f6f8fa;
+  --color-bg-surface: #ffffff;
+  --color-bg-elevated: #f6f8fa;
+  --color-text-primary: #1f2328;
+  --color-text-secondary: #3d444d;
+  --color-text-muted: #656d76;
+  --color-border-subtle: #d0d7de;
+  --color-accent: #0969da;
+  --color-accent-soft: #ddf4ff;
+  --shadow-elevated: 0 8px 30px rgb(31 35 40 / 12%);
+}
+
+@media (prefers-contrast: more) {
+  :root { --color-border-subtle: var(--color-text-secondary); }
+}

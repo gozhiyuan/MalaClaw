@@ -1,0 +1,20 @@
+version: 1
+runtime: codex
+project:
+  id: harness-native-crew
+workflow:
+  runtime_policy:
+    primary: dry-run
+  stages:
+    - id: research_team
+      title: Research and challenge the proposed design
+      owner: research-lead
+      runtime: codex
+      skills: [skills/research-team/SKILL.md]
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - Delegate only to researcher, critic, and synthesizer roles.
+        - Keep all delegation within this one durable stage.
+      outputs:
+        - path: reports/research-synthesis.json
+          schema_ref: schemas/research-synthesis.schema.json

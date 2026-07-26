@@ -28,6 +28,7 @@ describe("malaclaw scaffold", () => {
     expect(source).toMatch(/runtime_policy:\s*\{\s*primary:\s*"dry-run"/s);
     expect(source).toMatch(/id: "repo-report"/);
     expect(source).toMatch(/name: "Repo Report"/);
+    expect(source).toMatch(/packs: \["dev-company"\]/);
     expect(source).toMatch(/from "malaclaw\/sdk"/);
   });
 
@@ -53,6 +54,17 @@ describe("malaclaw scaffold", () => {
     expect(source).toMatch(/MALACLAW_VALIDATOR_OUTPUTS/);
     expect(source).toMatch(/process\.exit\(1\)/);
     expect(source).not.toMatch(/\{\{(name|Name)\}\}/);
+  });
+
+  it("generates a Python module with a bounded workspace protocol", async () => {
+    const dir = await tempDir();
+    const result = await runScaffold("python-module", "spectral-fit", { dir, quiet: true });
+    expect(result.files.map((file) => path.basename(file))).toEqual(["spectral_fit_adapter.py", "README.md"]);
+    const source = await fs.readFile(result.files[0], "utf-8");
+    expect(source).toMatch(/class Request\(BaseModel\)/);
+    expect(source).toMatch(/class Response\(BaseModel\)/);
+    expect(source).toMatch(/artifact_dir must be workspace-relative/);
+    expect(source).toMatch(/model_dump_json/);
   });
 
   it("generated validator passes and fails against real artifacts", async () => {
@@ -114,6 +126,6 @@ describe("malaclaw scaffold", () => {
   });
 
   it("exposes exactly the documented kinds", () => {
-    expect([...SCAFFOLD_KINDS]).toEqual(["workflow", "module", "validator"]);
+    expect([...SCAFFOLD_KINDS]).toEqual(["workflow", "module", "validator", "python-module"]);
   });
 });

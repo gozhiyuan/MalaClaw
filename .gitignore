@@ -19,5 +19,11 @@ dashboard/test-results/
 dashboard/playwright-report/
 *.tsbuildinfo
 
+# Python SDK build and test residue
+python/build/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+
 docs/plans/
 docs/superpowers/

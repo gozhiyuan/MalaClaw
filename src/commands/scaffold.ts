@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import url from "node:url";
 
-export const SCAFFOLD_KINDS = ["workflow", "module", "validator"] as const;
+export const SCAFFOLD_KINDS = ["workflow", "module", "validator", "python-module"] as const;
 export type ScaffoldKind = (typeof SCAFFOLD_KINDS)[number];
 
 export type ScaffoldOptions = {
@@ -63,6 +63,10 @@ const LAYOUT: Record<ScaffoldKind, Array<{ template: string; output: (name: stri
   validator: [
     { template: "validator/validator.mjs.template", output: (name) => `${name}.validator.mjs` },
   ],
+  "python-module": [
+    { template: "python-module/adapter.py.template", output: (name) => `${name.replaceAll("-", "_")}_adapter.py` },
+    { template: "python-module/README.md.template", output: () => "README.md" },
+  ],
 };
 
 const NEXT_STEPS: Record<ScaffoldKind, string[]> = {
@@ -82,6 +86,11 @@ const NEXT_STEPS: Record<ScaffoldKind, string[]> = {
   validator: [
     "Wire it into a stage with validator_commands, then test it standalone:",
     "  MALACLAW_WORKSPACE=. MALACLAW_VALIDATOR_OUTPUTS='[\"plan.md\"]' node <file>",
+  ],
+  "python-module": [
+    "Install the template's Python dependencies in an isolated environment, then:",
+    "  printf '{\"protocol\":1,\"operation\":\"example\"}' | MALACLAW_WORKSPACE=. python <adapter>.py",
+    "Declare every emitted artifact in the calling stage before wiring it into a workflow.",
   ],
 };
 

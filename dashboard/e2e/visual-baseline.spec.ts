@@ -36,7 +36,7 @@ const PAGES = [
   // and no more informative than the layout above the fold.
   { name: "starters", path: "/starters", fullPage: false },
   { name: "config", path: "/config", fullPage: true },
-  { name: "flow", path: "/flow", fullPage: true },
+  { name: "runs", path: "/runs", fullPage: true },
 ] as const;
 
 for (const target of PAGES) {

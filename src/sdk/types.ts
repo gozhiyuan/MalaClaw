@@ -69,6 +69,8 @@ export type WorkflowInput =
     name?: string;
     description?: string;
     runtime?: string;
+    /** Pack ids to emit with the full project manifest, never into the workflow IR. */
+    packs?: readonly string[];
     stages: readonly StageObject[];
     tool_catalog?: readonly StageObject[];
   };

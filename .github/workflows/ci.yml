@@ -25,6 +25,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Install the dependencies, not the package. `manifest_schema_path()`
+      # resolves the schema relative to the source checkout unless a packager
+      # sets MALACLAW_SCHEMA_PATH, so the SDK must be exercised in place.
+      - name: Install Python SDK dependencies
+        run: pip install pytest PyYAML jsonschema pydantic
+
       - name: Type-check
         run: npx tsc --noEmit
 
@@ -36,6 +46,17 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      # MC-8.2's contract is that the TypeScript and Python SDKs emit
+      # structurally identical manifests. `tests/cross-language-sdk.test.ts`
+      # only compares TypeScript against the checked-in fixture, so this pytest
+      # run is the sole check that the fixture still matches what Python emits.
+      # Without it the Python SDK can drift while the TypeScript suite stays green.
+      - name: Test Python SDK cross-language contract
+        working-directory: python
+        run: pytest -q
+        env:
+          PYTHONPATH: .
 
       - name: Build
         run: npm run build

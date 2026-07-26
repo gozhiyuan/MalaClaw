@@ -47,7 +47,7 @@ function collectOwners(stages: readonly StageObject[], into: Set<string>): void 
  * mid-run failure after provider spend.
  */
 export function defineWorkflow(input: WorkflowInput): DefinedWorkflow {
-  const { id, name, description, runtime, stages, tool_catalog, ...workflowFields } = input;
+  const { id, name, description, runtime, packs, stages, tool_catalog, ...workflowFields } = input;
 
   if (stages.length === 0) throw new Error("a workflow needs at least one stage");
 
@@ -80,7 +80,7 @@ export function defineWorkflow(input: WorkflowInput): DefinedWorkflow {
         version: 1,
         runtime: options.runtime ?? runtime,
         project: Object.keys(project).length > 0 ? project : undefined,
-        packs: options.packs ? options.packs.map((packId) => ({ id: packId })) : undefined,
+        packs: (options.packs ?? packs)?.map((packId) => ({ id: packId })),
         workflow: source,
       }));
     },

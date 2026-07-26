@@ -220,8 +220,18 @@ export type FlowEvent = {
 
 export async function appendEvent(workspaceDir: string, event: FlowEvent): Promise<void> {
   await fs.mkdir(flowDir(workspaceDir), { recursive: true });
-  const line = JSON.stringify({ ts: new Date().toISOString(), ...event });
+  const recorded = { ts: new Date().toISOString(), ...event };
+  const line = JSON.stringify(recorded);
   await fs.appendFile(eventsPath(workspaceDir), line + "\n", "utf-8");
+  // Local JSONL is authoritative. The exporter is intentionally asynchronous
+  // and failure-isolated so telemetry can never pause, fail, or leak into a
+  // durable workflow decision.
+  // The trailing catch also covers a failed module resolution: without it a
+  // dynamic-import rejection would surface as an unhandled rejection and abort
+  // the process under `--unhandled-rejections=strict`.
+  void import("./telemetry-export.js")
+    .then(({ exportTelemetryEvent }) => exportTelemetryEvent(recorded))
+    .catch(() => { /* telemetry is best-effort by contract */ });
 }
 
 export async function readEvents(workspaceDir: string): Promise<FlowEvent[]> {

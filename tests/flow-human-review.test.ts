@@ -117,6 +117,27 @@ describe("respondToApproval", () => {
     expect(stored!.reviewed_artifact_hashes["reports/design.md"]).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
+  it("never overwrites a recorded decision when an approval is answered twice", async () => {
+    const ws = await makeWorkspace();
+    const approval = await pauseAtReview(ws, { question: "ok?" });
+
+    // A revise re-raises the same approval id, so the second decision must be
+    // recorded alongside the first rather than replacing it.
+    const first = await respondToApproval(ws, approval.id, { outcome: "revise", feedback: "first pass" });
+    await runFlow({ workflow: reviewWorkflow({ question: "ok?" }), workspaceDir: ws, runtime: new DryRunRuntime() });
+    const reraised = (await loadFlowState(ws))!.pendingApprovals[0];
+    const second = await respondToApproval(ws, reraised.id, { outcome: "approve", feedback: "second pass" });
+
+    expect(second.artifact).not.toBe(first.artifact);
+    const original = JSON.parse(await fs.readFile(path.join(ws, first.artifact), "utf-8"));
+    expect(original).toMatchObject({ outcome: "revise", feedback: "first pass" });
+
+    // Reads resolve to the latest decision while history stays on disk.
+    expect(await readReviewResponse(ws, approval.id)).toMatchObject({ outcome: "approve", feedback: "second pass" });
+    const recorded = (await fs.readdir(path.join(ws, "reviews", "responses"))).filter((name) => name.startsWith(approval.id));
+    expect(recorded).toHaveLength(2);
+  });
+
   it("revise re-runs the unit with the feedback in its prompt", async () => {
     const ws = await makeWorkspace();
     const approval = await pauseAtReview(ws, { question: "ok?" });

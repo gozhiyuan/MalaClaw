@@ -12,7 +12,8 @@
     "build:server": "tsc -p tsconfig.server.json && node scripts/copy-server-build.mjs",
     "build:client": "node scripts/generate-client-extensions.mjs && vite build",
     "preview": "node dist/server/index.js",
-    "test": "node scripts/generate-client-extensions.mjs && vitest run"
+    "test": "node scripts/generate-client-extensions.mjs && vitest run",
+    "pretest": "node scripts/clean-build-output.mjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
@@ -30,6 +31,7 @@
     "yaml": "^2.9.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.12.1",
     "@playwright/test": "^1.58.2",
     "@testing-library/jest-dom": "^6.0.0",
     "@testing-library/react": "^16.0.0",
@@ -38,6 +40,7 @@
     "@types/react-dom": "^19.0.0",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^4.0.0",
+    "axe-core": "^4.12.1",
     "concurrently": "^9.0.0",
     "jsdom": "^25.0.0",
     "tsx": "^4.0.0",

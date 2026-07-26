@@ -341,7 +341,7 @@ program
 
 program
   .command("scaffold <kind> <name>")
-  .description("Generate a starting workflow, module, or validator (kind: workflow|module|validator)")
+  .description("Generate a starting workflow, module, validator, or Python module (kind: workflow|module|validator|python-module)")
   .option("-d, --dir <path>", "Directory to write into (default: cwd)")
   .option("--force", "Overwrite existing files")
   .option("--quiet", "Suppress output")

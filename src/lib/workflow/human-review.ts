@@ -122,25 +122,62 @@ export async function hashReviewedArtifacts(
   return hashes;
 }
 
-/** Persist the response as an immutable workspace artifact. */
+/** Where the nth response to one approval lives; the first keeps the bare name. */
+function reviewResponseRevisionPath(workspaceDir: string, approvalId: string, revision: number): string {
+  return revision === 1
+    ? reviewResponsePath(workspaceDir, approvalId)
+    : path.join(reviewResponsesDir(workspaceDir), `${approvalId}.${revision}.json`);
+}
+
+/**
+ * Persist the response as an immutable workspace artifact.
+ *
+ * A `revise` outcome re-runs the unit and re-raises an approval under the same
+ * id, so the same approval legitimately collects several human decisions. Each
+ * is written under its own revision with the exclusive `wx` flag: a recorded
+ * decision is never overwritten, and the full review history stays auditable
+ * rather than collapsing to whichever answer came last.
+ */
 export async function writeReviewResponse(
   workspaceDir: string,
   approvalId: string,
   response: ReviewResponse,
 ): Promise<string> {
   assertSafeApprovalId(approvalId);
-  const target = reviewResponsePath(workspaceDir, approvalId);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, `${JSON.stringify(response, null, 2)}\n`, "utf-8");
-  return path.relative(workspaceDir, target);
+  await fs.mkdir(reviewResponsesDir(workspaceDir), { recursive: true });
+  for (let revision = 1; revision <= 1000; revision += 1) {
+    const target = reviewResponseRevisionPath(workspaceDir, approvalId, revision);
+    try {
+      await fs.writeFile(target, `${JSON.stringify(response, null, 2)}\n`, { encoding: "utf-8", flag: "wx" });
+      return path.relative(workspaceDir, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  throw new Error(`Refusing to record more than 1000 review responses for ${approvalId}`);
 }
 
+/** The highest revision recorded for an approval, or 0 when there is none. */
+async function latestReviewRevision(workspaceDir: string, approvalId: string): Promise<number> {
+  let latest = 0;
+  for (let revision = 1; revision <= 1000; revision += 1) {
+    try {
+      await fs.access(reviewResponseRevisionPath(workspaceDir, approvalId, revision));
+      latest = revision;
+    } catch { break; }
+  }
+  return latest;
+}
+
+/** Read the most recent decision; earlier revisions remain on disk for audit. */
 export async function readReviewResponse(
   workspaceDir: string,
   approvalId: string,
 ): Promise<ReviewResponse | null> {
   try {
-    const raw = await fs.readFile(reviewResponsePath(workspaceDir, approvalId), "utf-8");
+    const latest = await latestReviewRevision(workspaceDir, approvalId);
+    if (latest === 0) return null;
+    const raw = await fs.readFile(reviewResponseRevisionPath(workspaceDir, approvalId, latest), "utf-8");
     return ReviewResponse.parse(JSON.parse(raw));
   } catch {
     return null;

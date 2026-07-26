@@ -1,0 +1,3 @@
+export function ComputeSummary({ activeRuns, workers }: { activeRuns: number; workers: number }) {
+  return <section className="overview-section compute-summary" aria-labelledby="compute-heading"><div><h2 id="compute-heading">Compute</h2><p>Exact local flow-state counts. Remote capacity and cost require a configured compute adapter.</p></div><dl><div><dt>Active flows</dt><dd>{activeRuns}</dd></div><div><dt>Running workers</dt><dd>{workers}</dd></div></dl><details><summary>CLI parity</summary><code>malaclaw flow status</code><p>Use the CLI for the same local-state inspection outside the browser.</p></details></section>;
+}
