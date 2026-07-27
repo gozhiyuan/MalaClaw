@@ -1,0 +1,62 @@
+import {
+  agentStage,
+  composeWorkflow,
+  defineWorkflow,
+  humanReview,
+  scriptStage,
+} from "malaclaw/sdk";
+
+/**
+ * {{Name}} workflow.
+ *
+ * Compile and inspect before running anything:
+ *
+ *   malaclaw compile {{name}}.workflow.ts --output malaclaw.yaml
+ *   malaclaw validate
+ *   malaclaw flow run --runtime dry-run
+ *
+ * `runtime_policy.primary` is dry-run on purpose: a freshly scaffolded workflow
+ * must never spend model budget until you have read it and chosen a runtime.
+ */
+export default defineWorkflow({
+  id: "{{name}}",
+  name: "{{Name}}",
+  // This starter uses the bundled PM persona, so the generated manifest is
+  // immediately valid before you replace it with your own team or agents.
+  packs: ["dev-company"],
+
+  // Artifacts you provide rather than generate.
+  external_inputs: ["brief.md"],
+
+  runtime_policy: {
+    primary: "dry-run",
+  },
+
+  stages: composeWorkflow(
+    agentStage({
+      id: "plan",
+      owner: "pm",
+      inputs: ["brief.md"],
+      outputs: ["plan.md"],
+      validators: ["required_output_exists", "non_empty_markdown"],
+      instructions: [
+        "Produce a short, concrete plan. State assumptions explicitly.",
+      ],
+    }),
+
+    humanReview({
+      id: "approve_plan",
+      owner: "pm",
+      inputs: ["plan.md"],
+    }),
+
+    scriptStage({
+      id: "build",
+      owner: "pm",
+      command: ["node", "scripts/build.mjs"],
+      inputs: ["plan.md"],
+      outputs: ["build/output.md"],
+      validators: ["required_output_exists"],
+    }),
+  ),
+});

@@ -1,0 +1,35 @@
+"""{{Name}} MalaClaw Python module protocol adapter."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+
+class Request(BaseModel):
+    protocol: int = 1
+    operation: str
+    artifact_dir: str = "artifacts"
+
+
+class Response(BaseModel):
+    protocol: int = 1
+    status: str = "completed"
+    artifacts: list[str] = Field(default_factory=list)
+
+
+def main() -> None:
+    request = Request.model_validate(json.loads(input()))
+    root = Path(os.environ.get("MALACLAW_WORKSPACE", ".")).resolve()
+    output = (root / request.artifact_dir).resolve()
+    if root not in output.parents and output != root:
+        raise ValueError("artifact_dir must be workspace-relative")
+    output.mkdir(parents=True, exist_ok=True)
+    # Write only declared workspace-relative artifacts here.
+    print(Response().model_dump_json())
+
+
+if __name__ == "__main__":
+    main()

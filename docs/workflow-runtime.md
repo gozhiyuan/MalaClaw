@@ -540,6 +540,170 @@ Toggles apply to normal stages, foreach stages/steps, and loop groups/children.
 They are configuration-time decisions, not a worker instruction: a model cannot
 silently skip a declared quality gate.
 
+## Forking a Run
+
+`reopen` and `fork` both restart from a stage, but they are not variants of the
+same thing:
+
+| | `reopen <stage>` | `fork --from <stage>` |
+| --- | --- | --- |
+| Workspace | the same one | a new one |
+| Previous attempt | overwritten | preserved |
+| Use for | "that was wrong, redo it" | "try a different approach and compare" |
+
+```bash
+malaclaw flow fork --from quality_loop --name try-claude --target ../try-claude
+cd ../try-claude && malaclaw flow run --runtime claude-code
+```
+
+The source run is left completely untouched — its state, artifacts and unit
+history are unchanged — so two strategies (a different runtime, a different
+model, a different prompt) can run side by side instead of sequentially
+overwriting each other.
+
+**What a fork carries** is derived from declared contracts, not a directory
+copy: `malaclaw.yaml`, the workflow's `external_inputs`, and the concrete
+outputs of every stage *before* the fork point. Copying the directory wholesale
+would be unbounded and would drag the parent's flow state and logs along with
+it. The fork stage and everything after it start `pending`.
+
+The fork does **not** inherit the parent's recorded token spend; otherwise its
+run limits would fire against work it never performed.
+
+Provenance is explicit rather than inferred from a directory name:
+
+```json
+"branch": {
+  "name": "try-claude",
+  "parent_workspace": "/abs/path/to/original",
+  "parent_workflow_hash": "9f2c…",
+  "forked_from_stage": "quality_loop",
+  "forked_at": "2026-07-25T21:00:00.000Z"
+}
+```
+
+A `checkpoint-index.json` recording which units were complete at the fork point
+is written into the fork, and the event is logged on **both** sides — the
+parent's log shows `flow_fork_created`, so the relationship is visible from
+either workspace.
+
+Forking refuses to run when the flow is running, when the manifest has changed
+since the run started, when the target already contains flow state, or when the
+target is the source itself.
+
+## Typed Human Review
+
+`requires_human_approval: true` pauses a unit for a human. On its own that is a
+bare boolean — the operator sees "stage X needs approval" and has to
+reconstruct the question from the artifacts. Attach a `review:` block to say
+what is actually being asked:
+
+```yaml
+- id: approve_design
+  owner: pm
+  requires_human_approval: true
+  inputs:
+    - reports/design.md
+  review:
+    question: Is the proposed architecture acceptable for implementation?
+    choices: [accept, revise, reject]
+    response_schema_ref: schemas/design-review.schema.json
+    related_artifacts:
+      - reports/risk-register.md
+```
+
+`review` is entirely optional; every existing approval keeps working unchanged.
+`related_artifacts` join the stage's outputs on the pending approval, so the
+reviewer sees everything the question refers to.
+
+### Responding
+
+```bash
+malaclaw flow respond <approval-id> --outcome approve
+malaclaw flow respond <approval-id> --outcome revise --feedback "Add a failure-mode section."
+malaclaw flow respond <approval-id> --file response.json
+```
+
+```json
+{
+  "outcome": "revise",
+  "feedback": "Add an explicit failure-mode section.",
+  "choice": "revise",
+  "structured": { "score": 3 }
+}
+```
+
+| Outcome | Effect |
+| --- | --- |
+| `approve` | Identical to `flow approve`; the unit proceeds. |
+| `revise` | The unit re-runs with the feedback injected into its prompt. Requires `feedback`. |
+| `reject` | The unit fails with a durable reason and a `review_rejected` failure record, instead of looping. |
+
+The response is validated **before** the unit is released: a `choice` outside
+the declared set, a missing choice, a `revise` without feedback, or a
+`structured` payload that violates `response_schema_ref` are all rejected.
+Accepting an off-contract answer would let a reviewer silently bypass the
+question the workflow author asked.
+
+Each response is persisted as an immutable artifact at
+`reviews/responses/<approval-id>.json`, including SHA-256 digests of the
+artifacts that were reviewed, and mirrored onto the unit so the next attempt
+can inject it. Operator feedback is placed **before** validator findings in the
+retry prompt: the human decision is the instruction, findings are secondary.
+
+A `revise` grants **exactly one extra round** on top of the stage's declared
+`max_rounds`, recorded as `extraRounds`. Both budgets must be extended — a
+completed stage has already consumed its round, and `max_rounds` defaults to 1,
+so extending only the retry counter would make the re-run a silent no-op. The
+round history itself stays truthful.
+
+Budget approvals are deliberately excluded from `flow respond`: they authorize
+spend rather than answer a question, and accepting "feedback" for one would
+imply a judgement that was never made. Use `flow approve` for those.
+
+Nothing in the engine or supervisor may write `reviews/responses/`. A human
+decision comes from a human; the supervisor may resume and retry, but it can
+never synthesize or auto-approve a response.
+
+## Conditional Units (`when`)
+
+Where `enabled: false` is a configuration-time decision, `when` is a *measured*
+one: run this unit only if a numeric metric in `reports/metrics.json` satisfies
+the expression.
+
+```yaml
+- id: repair_citations
+  owner: citation-repair
+  when: unsupported_claims >= 1
+  inputs:
+    - reports/claim-audit.json
+  outputs:
+    - reports/citation-repairs.json
+```
+
+The grammar is the same as `stop_when`: `<metric> <op> <number>` with
+`>=`, `>`, `<=`, `<`, `==`. A missing file, missing metric, or non-numeric
+value reads as **not met**, so a conditional unit fails closed to "skip".
+
+Evaluation happens in `runUnit()` — the single choke point every unit passes
+through — **before** runtime resolution, required-input checks, or any provider
+spend. An unmet condition records the unit as `skipped` with a durable
+`skipReason` naming the expression and the observed value:
+
+```text
+condition not met: unsupported_claims >= 1 (current: 0)
+```
+
+This applies uniformly to normal stages, foreach steps, loop children, and
+dispatched actions. Foreach steps specifically cannot be gated at expansion
+time, because the metric a conditional step depends on is usually written by an
+earlier step in the same item pipeline — so the condition is re-read per unit,
+immediately before that unit would otherwise start work.
+
+Because an unmet condition skips rather than fails, a conditional unit's
+outputs are not produced. Downstream units that require those artifacts should
+declare them in `optional_inputs`, or be made conditional on the same metric.
+
 ## Smoke/Eval
 
 Use smoke-runtime before expensive demos:

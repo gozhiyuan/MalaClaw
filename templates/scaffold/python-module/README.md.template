@@ -1,0 +1,5 @@
+# {{Name}} Python module
+
+Read one JSON request from stdin and emit one structured JSON response as the
+final stdout line. Keep writes under `MALACLAW_WORKSPACE` and declare every
+output in the invoking MalaClaw stage.

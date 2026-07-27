@@ -16,6 +16,13 @@ import starterRoutes from "./routes/starters.js";
 import manifestRoutes from "./routes/manifest.js";
 import diffRoutes from "./routes/diff.js";
 import flowRoutes from "./routes/flow.js";
+import overviewRoutes from "./routes/overview.js";
+import runRoutes from "./routes/runs.js";
+import reviewRoutes from "./routes/reviews.js";
+import artifactRoutes from "./routes/artifacts.js";
+import lineageRoutes from "./routes/lineage.js";
+import computeRoutes from "./routes/compute.js";
+import studioRoutes from "./routes/studio.js";
 import { loadDashboardServerExtensions } from "./extensions/index.js";
 import { RuntimeStatusProvider } from "./services/runtime-status.js";
 import { createUsageRoutes } from "./routes/usage.js";
@@ -129,6 +136,13 @@ export async function createServer(opts: { host?: string; port?: number; authTok
   await app.register(manifestRoutes);
   await app.register(diffRoutes);
   await app.register(flowRoutes);
+  await app.register(overviewRoutes);
+  await app.register(runRoutes);
+  await app.register(reviewRoutes);
+  await app.register(artifactRoutes);
+  await app.register(lineageRoutes);
+  await app.register(computeRoutes);
+  await app.register(studioRoutes);
   const dashboardServerExtensions = await loadDashboardServerExtensions({
     loadFlowState,
     logsDir,

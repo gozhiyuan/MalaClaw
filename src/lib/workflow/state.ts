@@ -9,6 +9,11 @@ export const UnitState = z.object({
   attempts: z.number().int().default(0),
   /** Completed revision rounds (max_rounds/stop_when loops). */
   rounds: z.number().int().default(0),
+  /** Extra rounds granted by explicit operator `revise` responses, on top of
+   * the manifest's max_rounds. Kept separate so the round history stays
+   * truthful and one revise grants exactly one more round — never a full
+   * reset of the stage's declared budget. */
+  extraRounds: z.number().int().nonnegative().optional(),
   lastOutcome: StageRunOutcome.optional(),
   lastError: z.string().optional(),
   retryAt: z.string().datetime().optional(),
@@ -19,6 +24,19 @@ export const UnitState = z.object({
   approvalGranted: z.boolean().default(false),
   budgetApproved: z.boolean().default(false),
   skipReason: z.string().optional(),
+  /** Last operator response for this unit, mirrored from the immutable
+   * reviews/responses/<approval-id>.json artifact so the next attempt can
+   * inject it without re-reading the file. */
+  reviewResponse: z.object({
+    approvalId: z.string(),
+    outcome: z.enum(["approve", "reject", "revise"]),
+    feedback: z.string().optional(),
+    choice: z.string().optional(),
+    structured: z.record(z.unknown()).optional(),
+    respondedAt: z.string(),
+    /** Workspace-relative path to the durable response artifact. */
+    artifact: z.string(),
+  }).optional(),
   /** Opaque remote-job handle supplied by a declared adapter. It stays in
    * flow state so a restart never resubmits an already accepted GPU job. */
   remoteJob: z.object({
@@ -40,11 +58,23 @@ export const PendingApproval = z.object({
   stepId: z.string().optional(),
   itemId: z.string().optional(),
   artifacts: z.array(z.string()).default([]),
+  /** The structured question, when the unit declared one. Additive: approvals
+   * written before this field existed still parse. */
+  request: z.object({
+    question: z.string(),
+    choices: z.array(z.string()).optional(),
+    response_schema_ref: z.string().optional(),
+    related_artifacts: z.array(z.string()).default([]),
+  }).optional(),
 });
 export type PendingApproval = z.infer<typeof PendingApproval>;
 
 export const FlowState = z.object({
+  /** Schema version of THIS state file. */
   version: z.number().default(1),
+  /** IR generation of the workflow that produced this state. Defaults to 1 so
+   * state files written before the field existed keep loading unchanged. */
+  irVersion: z.number().int().min(1).default(1),
   workflowHash: z.string(),
   status: z.enum([
     "idle",
@@ -70,6 +100,16 @@ export const FlowState = z.object({
     })
     .default({ recordedTokens: 0, activeMs: 0 }),
   foreachItems: z.record(z.array(z.string())).default({}),
+  /** Present only in a forked workspace. Records where this run came from, so
+   * a fork's provenance is explicit rather than inferred from a directory
+   * name. Absent on ordinary runs. */
+  branch: z.object({
+    name: z.string().min(1),
+    parent_workspace: z.string().min(1),
+    parent_workflow_hash: z.string().min(1),
+    forked_from_stage: z.string().min(1),
+    forked_at: z.string().datetime(),
+  }).strict().optional(),
   updatedAt: z.string(),
 });
 export type FlowState = z.infer<typeof FlowState>;
@@ -107,9 +147,15 @@ function controlPath(workspaceDir: string): string {
 /** Stable hash of the workflow definition so a changed manifest is detected.
  *  run_limits are excluded: they are operational guardrails, and raising a
  *  limit to resume a paused run must not force --reset (which would wipe
- *  completed-unit state). */
+ *  completed-unit state).
+ *
+ *  ir_version is excluded for a different reason: it is an ADDITIVE field, and
+ *  folding it into the hash would change the hash of every manifest that never
+ *  declared it — forcing --reset on every in-flight run purely because the
+ *  engine gained a version marker. IR-version changes are enforced explicitly
+ *  against FlowState.irVersion instead. See docs/workflow-ir.md. */
 export function workflowHash(workflow: WorkflowDef): string {
-  const { run_limits: _runLimits, ...structural } = workflow;
+  const { run_limits: _runLimits, ir_version: _irVersion, ...structural } = workflow;
   return crypto.createHash("sha256").update(JSON.stringify(structural)).digest("hex").slice(0, 16);
 }
 
@@ -119,6 +165,7 @@ export async function initFlowState(workflow: WorkflowDef, workspaceDir: string)
     units[stage.id] = UnitState.parse({});
   }
   const state: FlowState = FlowState.parse({
+    irVersion: workflow.ir_version,
     workflowHash: workflowHash(workflow),
     units,
     updatedAt: new Date().toISOString(),
@@ -173,8 +220,18 @@ export type FlowEvent = {
 
 export async function appendEvent(workspaceDir: string, event: FlowEvent): Promise<void> {
   await fs.mkdir(flowDir(workspaceDir), { recursive: true });
-  const line = JSON.stringify({ ts: new Date().toISOString(), ...event });
+  const recorded = { ts: new Date().toISOString(), ...event };
+  const line = JSON.stringify(recorded);
   await fs.appendFile(eventsPath(workspaceDir), line + "\n", "utf-8");
+  // Local JSONL is authoritative. The exporter is intentionally asynchronous
+  // and failure-isolated so telemetry can never pause, fail, or leak into a
+  // durable workflow decision.
+  // The trailing catch also covers a failed module resolution: without it a
+  // dynamic-import rejection would surface as an unhandled rejection and abort
+  // the process under `--unhandled-rejections=strict`.
+  void import("./telemetry-export.js")
+    .then(({ exportTelemetryEvent }) => exportTelemetryEvent(recorded))
+    .catch(() => { /* telemetry is best-effort by contract */ });
 }
 
 export async function readEvents(workspaceDir: string): Promise<FlowEvent[]> {

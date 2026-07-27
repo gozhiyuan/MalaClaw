@@ -79,6 +79,14 @@ export type StageRunResult = {
 export interface WorkerRuntime {
   readonly id: string;
   readonly capabilities: RuntimeCapabilities;
+  /**
+   * True only when the runtime actually enforces a stage's `allowed_tools`.
+   *
+   * `allowed_tools` is Claude-Code-shaped (`--allowedTools`). A runtime that
+   * ignores it must not have those names presented to its worker as an
+   * exhaustive whitelist, or the worker concludes it may use nothing.
+   */
+  readonly enforcesToolGrant?: boolean;
   checkAvailable(): Promise<RuntimeHealth>;
   runStage(req: StageRunRequest): Promise<StageRunResult>;
 }

@@ -304,3 +304,48 @@ describe("Manifest workflow field", () => {
     ).toThrow();
   });
 });
+
+/**
+ * Parsing must be idempotent.
+ *
+ * `StandardStage` is `.strict().transform(normalizeOutputs)`, and the transform
+ * *adds* `output_contracts`. Re-parsing an already-parsed manifest therefore hit
+ * the strict check and threw — which is exactly what `malaclaw validate` does
+ * (load, then resolve). Every workflow using a `schema_ref` output failed
+ * validation, including the repository's own harness-native-crew example.
+ */
+describe("manifest parse idempotence", () => {
+  const withContract = {
+    version: 1,
+    project: { id: "idempotence" },
+    workflow: {
+      stages: [{
+        id: "analyze", owner: "architect",
+        outputs: [{ path: "reports/scorecard.json", schema_ref: "schemas/scorecard.schema.json" }],
+      }],
+    },
+  };
+
+  it("re-parses its own output without error", () => {
+    const once = Manifest.parse(withContract);
+    expect(() => Manifest.parse(once)).not.toThrow();
+  });
+
+  it("is stable: the second parse equals the first", () => {
+    const once = Manifest.parse(withContract);
+    const twice = Manifest.parse(once);
+    expect(twice).toEqual(once);
+    expect(twice.workflow!.stages[0].output_contracts).toEqual({
+      "reports/scorecard.json": { schema_ref: "schemas/scorecard.schema.json" },
+    });
+  });
+
+  it("keeps a contract-free manifest byte-identical across parses", () => {
+    const plain = Manifest.parse({
+      version: 1, project: { id: "plain" },
+      workflow: { stages: [{ id: "a", owner: "o", outputs: ["draft.md"] }] },
+    });
+    expect(Manifest.parse(plain)).toEqual(plain);
+    expect(plain.workflow!.stages[0]).not.toHaveProperty("output_contracts");
+  });
+});

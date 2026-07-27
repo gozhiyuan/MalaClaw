@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gozhiyuan/MalaClaw/examples/modules/evidence-audit/evidence-audit.schema.json",
+  "title": "Evidence audit report",
+  "type": "object",
+  "required": ["version", "citations", "supported", "support_rate", "pass", "findings"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 1 },
+    "citations": { "type": "integer", "minimum": 0 },
+    "supported": { "type": "integer", "minimum": 0 },
+    "support_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+    "minimum_support_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+    "require_exact_locators": { "type": "boolean" },
+    "pass": { "type": "boolean" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["unknown_source", "missing_exact_locator"]
+          },
+          "message": { "type": "string", "minLength": 1 },
+          "locator": { "type": "string" }
+        }
+      }
+    }
+  }
+}

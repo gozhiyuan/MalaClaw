@@ -25,17 +25,61 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Install the dependencies, not the package. `manifest_schema_path()`
+      # resolves the schema relative to the source checkout unless a packager
+      # sets MALACLAW_SCHEMA_PATH, so the SDK must be exercised in place.
+      - name: Install Python SDK dependencies
+        run: pip install pytest PyYAML jsonschema pydantic
+
       - name: Type-check
         run: npx tsc --noEmit
+
+      # Fails fast and by name: a change that alters the execution IR for
+      # manifests already in the wild should be unmistakable in the CI UI,
+      # not buried in the full suite. See docs/workflow-ir.md.
+      - name: Verify workflow IR compatibility
+        run: npx vitest run tests/workflow-compatibility.test.ts tests/validators-doc-sync.test.ts
+
+      # Some integration tests invoke the public CLI, which executes from
+      # dist/. Build before every test rather than relying on a developer's
+      # previously compiled checkout.
+      - name: Build
+        run: npm run build
 
       - name: Run tests
         run: npm test
 
-      - name: Build
-        run: npm run build
+      # MC-8.2's contract is that the TypeScript and Python SDKs emit
+      # structurally identical manifests. `tests/cross-language-sdk.test.ts`
+      # only compares TypeScript against the checked-in fixture, so this pytest
+      # run is the sole check that the fixture still matches what Python emits.
+      # Without it the Python SDK can drift while the TypeScript suite stays green.
+      - name: Test Python SDK cross-language contract
+        working-directory: python
+        run: pytest -q
+        env:
+          PYTHONPATH: .
 
       - name: Validate templates
         run: node dist/cli.js validate
+
+      # Compiling a manifest is not the same as running one. Every suite above
+      # parses or compares manifests; this one validates the checked-in
+      # examples through the engine and executes a real flow (schema_ref
+      # output + foreach whose command takes the item id) on the script
+      # runtime. It needs no model and no network.
+      - name: Execution smoke
+        run: npm run smoke:execution
+
+      # The exported JSON Schema is the cross-language SDK contract. If the Zod
+      # IR changed without regenerating it, downstream SDKs would validate
+      # against a stale contract. See docs/workflow-ir.md.
+      - name: Verify exported JSON Schema is current
+        run: npm run schema:check
 
       - name: Install dashboard dependencies
         working-directory: dashboard

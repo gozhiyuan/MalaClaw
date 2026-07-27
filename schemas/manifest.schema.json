@@ -1,0 +1,907 @@
+{
+  "$ref": "#/definitions/Manifest",
+  "definitions": {
+    "Manifest": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "default": 1
+        },
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "openclaw",
+            "claude-code",
+            "codex",
+            "clawteam"
+          ],
+          "default": "openclaw"
+        },
+        "project": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "starter": {
+              "type": "string"
+            },
+            "entry_team": {
+              "type": "string"
+            },
+            "attached_agents": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "packs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              },
+              "overrides": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "default": []
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": [
+                    "required",
+                    "optional"
+                  ]
+                }
+              },
+              "targets": {
+                "type": "object",
+                "properties": {
+                  "agents": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "teams": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "default": []
+        },
+        "workflow": {
+          "type": "object",
+          "properties": {
+            "ir_version": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            },
+            "mode": {
+              "type": "string"
+            },
+            "artifact_type": {
+              "type": "string"
+            },
+            "external_inputs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "max_parallel": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 2
+            },
+            "runtime_policy": {
+              "type": "object",
+              "properties": {
+                "primary": {
+                  "type": "string",
+                  "minLength": 1,
+                  "default": "dry-run"
+                },
+                "fallback": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "runtime": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "runtime"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "default": []
+                },
+                "on_rate_limit": {
+                  "type": "string",
+                  "enum": [
+                    "backoff",
+                    "fail"
+                  ],
+                  "default": "backoff"
+                },
+                "on_quota_exhausted": {
+                  "type": "string",
+                  "enum": [
+                    "try_fallback",
+                    "pause"
+                  ],
+                  "default": "pause"
+                },
+                "on_budget_exceeded": {
+                  "type": "string",
+                  "enum": [
+                    "require_approval",
+                    "pause"
+                  ],
+                  "default": "require_approval"
+                }
+              },
+              "additionalProperties": false
+            },
+            "model_tiers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "runtime": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "max_cost_usd": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "requires_budget_approval": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "runtime"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "budget_usd": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "run_limits": {
+              "type": "object",
+              "properties": {
+                "max_recorded_tokens": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "max_unit_minutes": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "max_active_run_minutes": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "on_limit": {
+                  "type": "string",
+                  "const": "pause",
+                  "default": "pause"
+                }
+              },
+              "additionalProperties": false
+            },
+            "tool_catalog": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "owner": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "inputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                    },
+                    "default": []
+                  },
+                  "optional_inputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                    },
+                    "default": []
+                  },
+                  "image_inputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                    },
+                    "default": []
+                  },
+                  "outputs": {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "path": {
+                              "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                            },
+                            "schema_ref": {
+                              "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                            },
+                            "allow_unchanged": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "path"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    "default": []
+                  },
+                  "allow_unchanged_outputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                    },
+                    "default": []
+                  },
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "allowed_tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "default": []
+                  },
+                  "skills": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                    },
+                    "default": []
+                  },
+                  "instructions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "default": []
+                  },
+                  "validators": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "validator_commands": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "cmd": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "args": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "default": []
+                        }
+                      },
+                      "required": [
+                        "cmd"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "default": []
+                  },
+                  "requires_human_approval": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "review": {
+                    "type": "object",
+                    "properties": {
+                      "question": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "choices": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "minItems": 1
+                      },
+                      "response_schema_ref": {
+                        "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                      },
+                      "related_artifacts": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                        },
+                        "default": []
+                      }
+                    },
+                    "required": [
+                      "question"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "skippable": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "disabled_reason": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "when": {
+                    "type": "string"
+                  },
+                  "retry": {
+                    "type": "object",
+                    "properties": {
+                      "max_attempts": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "default": 2
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "runtime": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "model_tier": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands/items"
+                  },
+                  "max_invocations": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 1
+                  },
+                  "requires_operator_response": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "id",
+                  "owner"
+                ],
+                "additionalProperties": false
+              },
+              "default": []
+            },
+            "stages": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "const": "loop"
+                      },
+                      "id": {
+                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "max_rounds": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "stop_when": {
+                        "type": "string"
+                      },
+                      "stop_on_stagnation": {
+                        "type": "object",
+                        "properties": {
+                          "min_delta": {
+                            "type": "number",
+                            "exclusiveMinimum": 0
+                          },
+                          "consecutive_rounds": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 2
+                          },
+                          "on_stagnation": {
+                            "type": "string",
+                            "enum": [
+                              "succeed",
+                              "fail"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "min_delta"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "on_exhaustion": {
+                        "type": "string",
+                        "enum": [
+                          "succeed",
+                          "fail"
+                        ],
+                        "default": "succeed"
+                      },
+                      "skippable": {
+                        "type": "boolean",
+                        "default": false
+                      },
+                      "enabled": {
+                        "type": "boolean",
+                        "default": true
+                      },
+                      "disabled_reason": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "stages": {
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "type": {
+                                  "type": "string",
+                                  "const": "foreach"
+                                },
+                                "id": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                                },
+                                "title": {
+                                  "type": "string"
+                                },
+                                "foreach": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "item_name": {
+                                  "type": "string",
+                                  "default": "item"
+                                },
+                                "max_parallel": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "default": 1
+                                },
+                                "skippable": {
+                                  "type": "boolean",
+                                  "default": false
+                                },
+                                "enabled": {
+                                  "type": "boolean",
+                                  "default": true
+                                },
+                                "disabled_reason": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "steps": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                                      },
+                                      "title": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/title"
+                                      },
+                                      "owner": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/owner"
+                                      },
+                                      "inputs": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/inputs"
+                                      },
+                                      "optional_inputs": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/optional_inputs"
+                                      },
+                                      "image_inputs": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/image_inputs"
+                                      },
+                                      "outputs": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/outputs"
+                                      },
+                                      "allow_unchanged_outputs": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/allow_unchanged_outputs"
+                                      },
+                                      "tools": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/tools"
+                                      },
+                                      "allowed_tools": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/allowed_tools"
+                                      },
+                                      "skills": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/skills"
+                                      },
+                                      "instructions": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/instructions"
+                                      },
+                                      "validators": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validators"
+                                      },
+                                      "validator_commands": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands"
+                                      },
+                                      "requires_human_approval": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/requires_human_approval"
+                                      },
+                                      "review": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/review"
+                                      },
+                                      "skippable": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/skippable"
+                                      },
+                                      "enabled": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/enabled"
+                                      },
+                                      "disabled_reason": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/disabled_reason"
+                                      },
+                                      "when": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/when"
+                                      },
+                                      "retry": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/retry"
+                                      },
+                                      "runtime": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/runtime"
+                                      },
+                                      "model": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model"
+                                      },
+                                      "model_tier": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model_tier"
+                                      },
+                                      "command": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/command"
+                                      }
+                                    },
+                                    "required": [
+                                      "id",
+                                      "owner"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "minItems": 1
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "id",
+                                "foreach",
+                                "steps"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "type": {
+                                  "type": "string",
+                                  "const": "action_dispatch"
+                                },
+                                "id": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                                },
+                                "title": {
+                                  "type": "string"
+                                },
+                                "owner": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "plan_path": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                                },
+                                "outputs": {
+                                  "type": "array",
+                                  "items": {
+                                    "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                                  },
+                                  "default": [
+                                    "reports/action-dispatch.json"
+                                  ]
+                                },
+                                "max_actions": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 20,
+                                  "default": 6
+                                },
+                                "allowed_actions": {
+                                  "type": "array",
+                                  "items": {
+                                    "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                                  },
+                                  "default": []
+                                },
+                                "skippable": {
+                                  "type": "boolean",
+                                  "default": false
+                                },
+                                "enabled": {
+                                  "type": "boolean",
+                                  "default": true
+                                },
+                                "disabled_reason": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "when": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "id",
+                                "owner",
+                                "plan_path"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "id": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                                },
+                                "title": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/title"
+                                },
+                                "owner": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/owner"
+                                },
+                                "inputs": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/inputs"
+                                },
+                                "optional_inputs": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/optional_inputs"
+                                },
+                                "image_inputs": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/image_inputs"
+                                },
+                                "outputs": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/outputs"
+                                },
+                                "allow_unchanged_outputs": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/allow_unchanged_outputs"
+                                },
+                                "tools": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/tools"
+                                },
+                                "allowed_tools": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/allowed_tools"
+                                },
+                                "skills": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/skills"
+                                },
+                                "instructions": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/instructions"
+                                },
+                                "validators": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validators"
+                                },
+                                "validator_commands": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands"
+                                },
+                                "requires_human_approval": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/requires_human_approval"
+                                },
+                                "review": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/review"
+                                },
+                                "skippable": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/skippable"
+                                },
+                                "enabled": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/enabled"
+                                },
+                                "disabled_reason": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/disabled_reason"
+                                },
+                                "when": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/when"
+                                },
+                                "retry": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/retry"
+                                },
+                                "runtime": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/runtime"
+                                },
+                                "model": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model"
+                                },
+                                "model_tier": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model_tier"
+                                },
+                                "command": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/command"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "const": "stage"
+                                },
+                                "max_rounds": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "stop_when": {
+                                  "type": "string"
+                                },
+                                "on_exhaustion": {
+                                  "type": "string",
+                                  "enum": [
+                                    "succeed",
+                                    "fail"
+                                  ],
+                                  "default": "succeed"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "owner"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ]
+                        },
+                        "minItems": 1
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "id",
+                      "max_rounds",
+                      "stages"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/stages/items/anyOf/0/properties/stages/items/anyOf/0"
+                  },
+                  {
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/stages/items/anyOf/0/properties/stages/items/anyOf/1"
+                  },
+                  {
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/stages/items/anyOf/0/properties/stages/items/anyOf/2"
+                  }
+                ]
+              },
+              "minItems": 1
+            }
+          },
+          "required": [
+            "stages"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/gozhiyuan/MalaClaw/schemas/manifest.schema.json",
+  "title": "MalaClaw project manifest (malaclaw.yaml)",
+  "$comment": "Generated from the canonical Zod schemas in src/lib/schema.ts by scripts/export-manifest-schema.mjs. Do not edit by hand. JSON Schema validity is necessary but not sufficient: cross-field rules (duplicate ids, tool_catalog references, stop_when/max_rounds) are enforced by the engine, not expressible here."
+}

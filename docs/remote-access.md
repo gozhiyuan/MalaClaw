@@ -11,6 +11,20 @@ malaclaw dashboard --host 0.0.0.0 --auth-token "$MALACLAW_DASHBOARD_TOKEN"
 
 Then use one of these access methods.
 
+## Opening an authenticated browser session
+
+The dashboard API and its live event stream both require the configured token.
+For a browser session, open the dashboard once with a token query parameter:
+
+```text
+http://127.0.0.1:3456/?token=<your-token>
+```
+
+The client immediately removes the token from the address bar and retains it in
+that tab's session storage. Do not bookmark, share, or paste the tokenized URL
+into logs or chat; use a password manager or a local shell command to compose
+it when needed. API clients should continue using `Authorization: Bearer …`.
+
 ## Option 1: Cloudflare Tunnel (recommended)
 
 Zero-config public URL with automatic HTTPS.

@@ -1,0 +1,12 @@
+{
+  "name": "malaclaw-skills",
+  "description": "Durable, harness-aware workflow authoring and operations skills for MalaClaw",
+  "version": "1.0.0",
+  "skills": [
+    "skills/malaclaw-getting-started",
+    "skills/design-workflow",
+    "skills/design-validator",
+    "skills/operate-flow",
+    "skills/malaclaw-cook"
+  ]
+}

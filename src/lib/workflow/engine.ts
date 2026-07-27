@@ -12,6 +12,7 @@ import type {
   WorkflowStep,
   WorkflowAction,
   RuntimeFallbackCandidate,
+  HumanReviewRequest,
 } from "../schema.js";
 import {
   appendEvent,
@@ -25,21 +26,45 @@ import {
   requestFlowControl,
   saveFlowState,
   workflowHash,
+  flowDir,
   UnitState,
-  type FlowState,
+  FlowState,
 } from "./state.js";
 import { expandForeachItems, resolveItemTemplates } from "./foreach.js";
 import { resolveWithin } from "./safe-paths.js";
+import {
+  artifactsToCarry,
+  buildCheckpointIndex,
+  partitionAtStage,
+} from "./checkpoint-index.js";
 import { evaluateStopCondition } from "./stop-condition.js";
 import { renderUnitPrompt } from "./prompt.js";
 import { runValidators } from "./validators.js";
+import {
+  findSchemaContractProblems,
+  validateArtifactSchemas,
+  type SchemaContracts,
+} from "./json-schema-validator.js";
+import {
+  finding as validatorFinding,
+  isBlocking as isBlockingFinding,
+  type ValidatorFinding,
+} from "./validator-types.js";
+import {
+  assertSafeApprovalId,
+  hashReviewedArtifacts,
+  ReviewResponse,
+  reviewResponseFeedback,
+  validateReviewResponse,
+  writeReviewResponse,
+} from "./human-review.js";
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import { acquireFlowLock, releaseFlowLock, FlowLockHeldError } from "./lock.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
 import {
   appendFlowFailure,
   runtimeFailureClass,
-  validationFailureClass,
+  validationFailureClassFromItems,
 } from "./failures.js";
 
 export type RunFlowOptions = {
@@ -79,6 +104,9 @@ export type WorkUnitSpec = {
   image_inputs: string[];
   outputs: string[];
   allow_unchanged_outputs: string[];
+  /** JSON Schema contracts keyed by CONCRETE output path (foreach templates
+   *  already resolved), lifted from the manifest's structured `outputs`. */
+  output_contracts?: SchemaContracts;
   tools: string[];
   allowed_tools: string[];
   instructions: string[];
@@ -86,6 +114,8 @@ export type WorkUnitSpec = {
   validators: string[];
   validator_commands: WorkflowCommand[];
   requires_human_approval?: boolean;
+  /** Structured question attached to this unit's approval gate. */
+  review?: HumanReviewRequest;
   retry?: { max_attempts: number };
   runtime?: string;
   model?: string;
@@ -425,8 +455,8 @@ async function staleAttemptFindings(
   outputs: string[],
   allowUnchangedOutputs: string[],
   before: Map<string, OutputSnapshot | null>,
-): Promise<string[]> {
-  const findings: string[] = [];
+): Promise<ValidatorFinding[]> {
+  const findings: ValidatorFinding[] = [];
   const after = await outputSnapshots(workspaceDir, outputs);
   const allowed = new Set(allowUnchangedOutputs);
   for (const output of concreteOutputs(outputs)) {
@@ -435,7 +465,11 @@ async function staleAttemptFindings(
     const current = after.get(output) ?? null;
     if (!current) continue; // required_output_exists reports the clearer finding.
     if (previous && previous.size === current.size && previous.mtimeMs === current.mtimeMs && previous.ctimeMs === current.ctimeMs) {
-      findings.push(`stale_attempt_output: "${output}" was not updated by the current attempt`);
+      findings.push(validatorFinding(
+        "stale_attempt_output",
+        `stale_attempt_output: "${output}" was not updated by the current attempt`,
+        { artifact: output, source: "stale_attempt_output" },
+      ));
     }
   }
   return findings;
@@ -604,6 +638,25 @@ async function runUnit(
     await saveFlowState(workspaceDir, state);
     return "cancelled";
   }
+  // Conditional units are gated HERE, at the single choke point every unit
+  // passes through (standard stage, foreach step, loop child, dispatched
+  // action) and before any runtime resolution or provider spend. Foreach steps
+  // in particular cannot be gated at expansion time: their condition is
+  // usually written by an earlier step in the same item pipeline.
+  if (spec.when) {
+    const evaluation = await evaluateStopCondition(workspaceDir, spec.when);
+    if (!evaluation.met) {
+      await markSkipped(
+        workspaceDir,
+        state,
+        unitKey,
+        `condition not met: ${spec.when} (current: ${evaluation.current ?? "missing"})`,
+      );
+      await saveFlowState(workspaceDir, state);
+      return "succeeded";
+    }
+  }
+
   const maxAttempts = spec.retry?.max_attempts ?? 2;
   const requestedRuntimeId = resolveRuntimeId(spec, workflow, runtime.id);
   const unitRuntime = requestedRuntimeId === runtime.id ? runtime : getWorkerRuntime(requestedRuntimeId);
@@ -642,7 +695,24 @@ async function runUnit(
 
   await checkpointOutputs(workspaceDir, unitKey, spec.outputs);
 
-  let retryFeedback: string[] | undefined = initialFeedback;
+  // A recorded operator response is prompt context for the NEXT attempt. It is
+  // prepended to any validator feedback so the worker sees the human decision
+  // first — that is the instruction it must satisfy, findings are secondary.
+  const pendingReviewFeedback = unit.reviewResponse && unit.reviewResponse.outcome !== "approve"
+    ? reviewResponseFeedback({
+        version: 1,
+        outcome: unit.reviewResponse.outcome,
+        feedback: unit.reviewResponse.feedback,
+        choice: unit.reviewResponse.choice,
+        structured: unit.reviewResponse.structured,
+        reviewed_artifact_hashes: {},
+      })
+    : [];
+
+  let retryFeedback: string[] | undefined =
+    pendingReviewFeedback.length > 0
+      ? [...pendingReviewFeedback, ...(initialFeedback ?? [])]
+      : initialFeedback;
   let backoffs = 0;
 
   while (unit.attempts < maxAttempts) {
@@ -687,6 +757,7 @@ async function runUnit(
     }
     const prompt = renderUnitPrompt({
       stage: spec, unitKey, retryFeedback, skillDocs, roleDoc,
+      enforcesToolGrant: unitRuntime.enforcesToolGrant === true,
       contractNotes: foreachContractNotes(workflow, spec),
     });
     await fs.mkdir(promptsDir(workspaceDir), { recursive: true });
@@ -857,8 +928,13 @@ async function runUnit(
     if (result.outcome === "success") {
       delete unit.retryAt;
       const report = await runValidators(spec.validators, spec.outputs, workspaceDir, spec.validator_commands);
-      report.findings.push(...(await staleAttemptFindings(workspaceDir, spec.outputs, spec.allow_unchanged_outputs, beforeOutputs)));
-      report.pass = report.findings.length === 0;
+      // Structured artifact contracts and the freshness check merge into the
+      // same report, so their findings reach the retry prompt through the
+      // existing feedback path with no special casing.
+      report.items.push(...(await validateArtifactSchemas(workspaceDir, spec.output_contracts, spec.outputs)));
+      report.items.push(...(await staleAttemptFindings(workspaceDir, spec.outputs, spec.allow_unchanged_outputs, beforeOutputs)));
+      report.findings = report.items.map((item) => item.message);
+      report.pass = !report.items.some(isBlockingFinding);
       await appendValidationReport(workspaceDir, unitKey, report.findings, report.pass);
       if (report.pass) {
         unit.status = "succeeded";
@@ -870,8 +946,8 @@ async function runUnit(
       unit.lastError = report.findings.join("; ");
       await appendFlowFailure(workspaceDir, {
         stage: unitKey, attempt: unit.attempts,
-        failure_class: validationFailureClass(unitRuntime.id, report.findings),
-        code: report.findings.some((finding) => finding.startsWith("stale_attempt_output")) ? "stale_attempt_output" : "validation_failed",
+        failure_class: validationFailureClassFromItems(unitRuntime.id, report.items),
+        code: report.items.some((item) => item.code === "stale_attempt_output") ? "stale_attempt_output" : "validation_failed",
         message: unit.lastError,
         remediation: "Use the validator findings in the retry prompt and produce fresh, schema-valid outputs for this attempt.",
         recoverable: unit.attempts < maxAttempts,
@@ -915,7 +991,8 @@ async function runStandardStage(
   const spec = stageToSpec(stage);
   state.units[spec.key] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
   const unit = state.units[spec.key];
-  const maxRounds = stage.max_rounds ?? 1;
+  // An operator `revise` grants one extra round beyond the declared budget.
+  const maxRounds = (stage.max_rounds ?? 1) + (unit.extraRounds ?? 0);
   let lastCurrent: number | undefined;
 
   while (unit.rounds < maxRounds) {
@@ -966,6 +1043,48 @@ async function runStandardStage(
   return "succeeded";
 }
 
+/** Every declared output contract in the workflow, including foreach steps,
+ *  loop children, and catalog actions, labeled by the unit that declares it. */
+export function collectOutputContracts(
+  workflow: WorkflowDef,
+): Array<{ unit: string; contracts: SchemaContracts }> {
+  const collected: Array<{ unit: string; contracts: SchemaContracts }> = [];
+  const add = (unit: string, contracts: SchemaContracts | undefined): void => {
+    if (contracts && Object.keys(contracts).length > 0) collected.push({ unit, contracts });
+  };
+
+  const visit = (stage: WorkflowStage, prefix = ""): void => {
+    const label = `${prefix}${stage.id}`;
+    if ("steps" in stage) {
+      for (const step of stage.steps) add(`${label}.${step.id}`, step.output_contracts);
+      return;
+    }
+    if ("stages" in stage) {
+      for (const child of stage.stages) visit(child, `${label}.`);
+      return;
+    }
+    if (stage.type === "action_dispatch") return; // engine-written report
+    add(label, stage.output_contracts);
+  };
+
+  for (const stage of workflow.stages) visit(stage);
+  for (const action of workflow.tool_catalog) add(`tool_catalog.${action.id}`, action.output_contracts);
+  return collected;
+}
+
+/** Re-key output contracts through a path mapper (foreach item templates). */
+function mapContractKeys(
+  contracts: SchemaContracts | undefined,
+  mapPath: (path: string) => string,
+): SchemaContracts | undefined {
+  if (!contracts) return undefined;
+  const mapped: SchemaContracts = {};
+  for (const [declaredPath, contract] of Object.entries(contracts)) {
+    mapped[mapPath(declaredPath)] = contract;
+  }
+  return mapped;
+}
+
 function stageToSpec(stage: StandardStage): WorkUnitSpec {
   return {
     key: stage.id,
@@ -977,6 +1096,7 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     image_inputs: stage.image_inputs,
     outputs: stage.outputs,
     allow_unchanged_outputs: stage.allow_unchanged_outputs,
+    output_contracts: stage.output_contracts,
     tools: stage.tools,
     allowed_tools: stage.allowed_tools,
     instructions: stage.instructions,
@@ -984,6 +1104,7 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     validators: stage.validators,
     validator_commands: stage.validator_commands,
     requires_human_approval: stage.requires_human_approval,
+    review: stage.review,
     retry: stage.retry,
     runtime: stage.runtime,
     model: stage.model,
@@ -1039,6 +1160,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     image_inputs: action.image_inputs,
     outputs: action.outputs,
     allow_unchanged_outputs: action.allow_unchanged_outputs,
+    output_contracts: action.output_contracts,
     tools: action.tools,
     allowed_tools: action.allowed_tools,
     instructions: [
@@ -1055,6 +1177,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     validators: action.validators,
     validator_commands: action.validator_commands,
     requires_human_approval: action.requires_human_approval,
+    review: action.review,
     retry: action.retry,
     runtime: action.runtime,
     model: action.model,
@@ -1192,6 +1315,11 @@ async function runActionDispatchStage(
 
 function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): WorkUnitSpec {
   const mapPath = (value: string) => resolveItemTemplates(value, stage.item_name, itemId);
+  /** A step routinely passes the item id to a script as an argument, so a
+   *  command needs the same resolution its declared paths get. Without this the
+   *  worker received a literal `{{item.id}}` and failed. */
+  const mapCommand = <T extends { cmd: string; args: string[] } | undefined>(command: T): T =>
+    (command ? { ...command, cmd: mapPath(command.cmd), args: command.args.map(mapPath) } : command) as T;
   return {
     key: `${stage.id}.${step.id}[${itemId}]`,
     stageId: stage.id,
@@ -1204,18 +1332,22 @@ function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): Wo
     image_inputs: step.image_inputs.map(mapPath),
     outputs: step.outputs.map(mapPath),
     allow_unchanged_outputs: step.allow_unchanged_outputs.map(mapPath),
+    // Contract keys are declared paths, so they need the same {{item}}
+    // resolution as the outputs they describe.
+    output_contracts: mapContractKeys(step.output_contracts, mapPath),
     tools: step.tools,
     allowed_tools: step.allowed_tools,
     instructions: step.instructions,
     skills: step.skills.map(mapPath),
     validators: step.validators,
-    validator_commands: step.validator_commands,
+    validator_commands: step.validator_commands.map(mapCommand),
     requires_human_approval: step.requires_human_approval,
+    review: step.review,
     retry: step.retry,
     runtime: step.runtime,
     model: step.model,
     model_tier: step.model_tier,
-    command: step.command,
+    command: mapCommand(step.command),
     enabled: stage.enabled && step.enabled,
     skippable: stage.skippable || step.skippable,
     disabled_reason: !stage.enabled ? stage.disabled_reason : step.disabled_reason,
@@ -1256,7 +1388,13 @@ function queueApproval(state: FlowState, spec: WorkUnitSpec): void {
     stageId: spec.stageId,
     stepId: spec.stepId,
     itemId: spec.itemId,
-    artifacts: concreteOutputs(spec.outputs),
+    // Related artifacts join the stage outputs so the reviewer sees everything
+    // the question refers to, not just what this unit happened to write.
+    artifacts: [
+      ...concreteOutputs(spec.outputs),
+      ...(spec.review?.related_artifacts ?? []).filter((a: string) => !spec.outputs.includes(a)),
+    ],
+    ...(spec.review ? { request: spec.review } : {}),
   });
 }
 
@@ -1668,7 +1806,7 @@ export async function runFlow(opts: RunFlowOptions): Promise<FlowState> {
     return await runFlowUnlocked(opts);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const failureClass = /workflow definition changed|flow is .*resume|flow state exists but is invalid/i.test(message)
+    const failureClass = /workflow definition changed|workflow IR version|flow is .*resume|flow state exists but is invalid/i.test(message)
       ? "operator_state"
       : /capability mismatch/i.test(message)
         ? "deterministic_contract"
@@ -1705,6 +1843,17 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
     );
   }
 
+  // A missing or malformed schema_ref is an authoring error. Catch it here,
+  // before the first worker runs, rather than after an expensive stage finally
+  // produces the artifact the schema was supposed to gate.
+  const schemaProblems = await findSchemaContractProblems(workspaceDir, collectOutputContracts(workflow));
+  if (schemaProblems.length > 0) {
+    throw new Error(
+      "Output schema contract problems (fix schema_ref or the schema file):\n" +
+      schemaProblems.map((problem) => `  - ${problem}`).join("\n"),
+    );
+  }
+
   const health = await opts.runtime.checkAvailable();
   if (!health.available) {
     throw new Error(`Runtime "${opts.runtime.id}" is not available${health.detail ? `: ${health.detail}` : ""}`);
@@ -1715,6 +1864,21 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // must not depend on a manifest-hash change; otherwise a stopped or
   // partially completed run cannot re-execute corrected deterministic stages.
   let state = opts.reset ? null : await loadFlowState(workspaceDir);
+  // An IR-generation change alters what existing unit records MEAN, so it is
+  // reset-class and checked before the structural hash — otherwise the operator
+  // gets the vaguer "definition changed" message for a categorically different
+  // problem. See docs/workflow-ir.md.
+  if (state && state.irVersion !== workflow.ir_version) {
+    if (!opts.reset) {
+      throw new Error(
+        `This flow was started under workflow IR version ${state.irVersion}, but the ` +
+        `manifest now declares ir_version: ${workflow.ir_version}. An IR version change ` +
+        "redefines existing unit records and cannot be migrated. Re-run with reset to " +
+        "start fresh (artifacts are kept; state is reinitialized).",
+      );
+    }
+    state = null;
+  }
   if (state && state.workflowHash !== workflowHash(workflow)) {
     if (!opts.reset) {
       throw new Error(
@@ -1804,6 +1968,123 @@ export async function approveFlow(workspaceDir: string, approvalId: string): Pro
   await appendEvent(workspaceDir, { type: "approval_granted", key: approvalId });
   await saveFlowState(workspaceDir, state);
   return state;
+}
+
+/**
+ * Record a typed operator response against a pending approval.
+ *
+ * This is the richer sibling of `approveFlow`: instead of a bare boolean it
+ * captures what the operator decided and why, validates it against the
+ * question the workflow actually asked, and persists it as an immutable
+ * workspace artifact before releasing the unit.
+ *
+ * Outcomes:
+ *  - `approve` — identical to approveFlow; the unit proceeds.
+ *  - `revise`  — the unit is reset to pending and re-runs with the feedback
+ *                injected into its prompt.
+ *  - `reject`  — the unit fails with a durable reason instead of looping.
+ *
+ * Budget approvals are deliberately excluded: they are a spend authorization,
+ * not a question, and conflating them would let structured "feedback" appear
+ * to justify a budget decision it never addressed.
+ */
+export async function respondToApproval(
+  workspaceDir: string,
+  approvalId: string,
+  input: unknown,
+): Promise<{ state: FlowState; response: ReviewResponse; artifact: string }> {
+  assertSafeApprovalId(approvalId);
+  const state = await loadFlowState(workspaceDir);
+  if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
+
+  const index = state.pendingApprovals.findIndex((a) => a.id === approvalId);
+  if (index === -1) {
+    throw new Error(
+      `Approval "${approvalId}" not found. Pending: ${state.pendingApprovals.map((a) => a.id).join(", ") || "none"}`,
+    );
+  }
+  const approval = state.pendingApprovals[index];
+  if (approval.kind === "budget") {
+    throw new Error(
+      `Approval "${approvalId}" is a budget gate, not a review question. ` +
+      "Use `malaclaw flow approve` to authorize spend.",
+    );
+  }
+
+  const parsed = ReviewResponse.safeParse(input);
+  if (!parsed.success) {
+    throw new Error(`Invalid review response: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+  }
+
+  const problems = await validateReviewResponse(workspaceDir, approval.request, parsed.data);
+  if (problems.length > 0) {
+    throw new Error(`Review response does not satisfy the request:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
+  }
+
+  const response: ReviewResponse = {
+    ...parsed.data,
+    responded_at: parsed.data.responded_at ?? new Date().toISOString(),
+    reviewed_artifact_hashes: Object.keys(parsed.data.reviewed_artifact_hashes).length > 0
+      ? parsed.data.reviewed_artifact_hashes
+      : await hashReviewedArtifacts(workspaceDir, approval.artifacts),
+  };
+
+  const artifact = await writeReviewResponse(workspaceDir, approvalId, response);
+
+  state.pendingApprovals.splice(index, 1);
+  const unitKey = approvalUnitKey(approval);
+  const unit = state.units[unitKey];
+  if (unit) {
+    unit.reviewResponse = {
+      approvalId,
+      outcome: response.outcome,
+      feedback: response.feedback,
+      choice: response.choice,
+      structured: response.structured,
+      respondedAt: response.responded_at!,
+      artifact,
+    };
+
+    if (response.outcome === "approve") {
+      unit.approvalGranted = true;
+    } else if (response.outcome === "revise") {
+      // Release for another attempt. Both budgets have to be extended: the
+      // retry counter, and the ROUND counter — a completed stage has already
+      // consumed its round, so without an extra round the re-run would be a
+      // silent no-op (max_rounds defaults to 1).
+      unit.approvalGranted = true;
+      unit.status = "pending";
+      unit.attempts = 0;
+      unit.extraRounds = (unit.extraRounds ?? 0) + 1;
+      delete unit.lastError;
+    } else {
+      unit.approvalGranted = false;
+      unit.status = "failed";
+      unit.lastError = `operator rejected: ${response.feedback ?? "no reason given"}`;
+      await appendFlowFailure(workspaceDir, {
+        stage: unitKey,
+        failure_class: "operator_state",
+        code: "review_rejected",
+        message: unit.lastError,
+        remediation: "Address the operator's stated reason, then reopen this stage to re-run it.",
+        recoverable: true,
+      });
+    }
+  }
+
+  if (state.pendingApprovals.length === 0 && state.status === "paused_for_approval") {
+    state.status = response.outcome === "reject" ? "failed" : "idle";
+  }
+
+  await appendEvent(workspaceDir, {
+    type: "review_response_recorded",
+    key: approvalId,
+    unit: unitKey,
+    outcome: response.outcome,
+    artifact,
+  });
+  await saveFlowState(workspaceDir, state);
+  return { state, response, artifact };
 }
 
 export async function approveAllFlow(workspaceDir: string): Promise<FlowState> {
@@ -1955,6 +2236,16 @@ export async function migrateFlow(workspaceDir: string, workflow: WorkflowDef): 
   if (state.status === "running") {
     throw new Error("Cannot migrate a running flow. Wait for it to pause or finish first.");
   }
+  // Migrate is explicitly for backward-compatible manifest updates. An IR
+  // generation change is not one: it redefines what completed unit records
+  // mean, so preserving them would be unsound.
+  if (state.irVersion !== workflow.ir_version) {
+    throw new Error(
+      `Cannot migrate across workflow IR versions (state: ${state.irVersion}, ` +
+      `manifest: ${workflow.ir_version}). An IR version change redefines existing unit ` +
+      "records; start fresh with reset instead.",
+    );
+  }
   const nextHash = workflowHash(workflow);
   if (state.workflowHash === nextHash) return state;
 
@@ -2012,4 +2303,147 @@ export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef
 
 export async function getFlowStatus(workspaceDir: string): Promise<FlowState | null> {
   return loadFlowState(workspaceDir);
+}
+
+export type ForkOptions = {
+  /** Top-level stage the fork restarts from. */
+  fromStage: string;
+  /** Branch name recorded in the fork's provenance. */
+  name: string;
+  /** Directory to materialize. Must not already contain a flow. */
+  target: string;
+};
+
+export type ForkResult = {
+  target: string;
+  state: FlowState;
+  carriedArtifacts: string[];
+  resetStages: string[];
+};
+
+/**
+ * Fork a run into an independent workspace.
+ *
+ * Fork is NOT reopen. `reopen` resets downstream units in the SAME workspace,
+ * destroying the previous attempt's artifacts to try again. `fork` leaves the
+ * source run completely untouched and materializes a second workspace that
+ * shares history up to the fork point — so two strategies (a different runtime,
+ * a different model, a different prompt) can be compared side by side instead
+ * of sequentially overwriting each other.
+ *
+ * What the fork carries is derived from DECLARED contracts, not a directory
+ * copy: the manifest, the workflow's external inputs, and the concrete outputs
+ * of every preserved stage. Copying the directory wholesale would be unbounded
+ * and would drag the parent's flow state and logs in with it.
+ */
+export async function forkFlow(
+  workspaceDir: string,
+  workflow: WorkflowDef,
+  options: ForkOptions,
+): Promise<ForkResult> {
+  const state = await loadFlowState(workspaceDir);
+  if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
+  if (state.status === "running") {
+    throw new Error("Cannot fork a running flow. Wait for it to pause or finish first.");
+  }
+  if (state.workflowHash !== workflowHash(workflow)) {
+    throw new Error("Workflow definition changed since this flow started; migrate or reset before forking.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(options.name)) {
+    throw new Error(`Branch name "${options.name}" must start alphanumeric and contain only letters, digits, _, - or .`);
+  }
+
+  const partition = partitionAtStage(workflow, options.fromStage);
+  const index = buildCheckpointIndex(workflow, state);
+  const carried = artifactsToCarry(workflow, index, partition);
+
+  const target = path.resolve(workspaceDir, options.target);
+  if (path.resolve(target) === path.resolve(workspaceDir)) {
+    throw new Error("Fork target must be a different directory than the source workspace.");
+  }
+  // Refuse to fork into a directory that already holds a flow: silently
+  // merging two runs' state is unrecoverable.
+  if (await loadFlowState(target).catch(() => null)) {
+    throw new Error(`${target} already contains flow state. Choose an empty target directory.`);
+  }
+
+  await fs.mkdir(target, { recursive: true });
+
+  // The manifest defines the workflow; without it the fork cannot run at all.
+  for (const manifestName of ["malaclaw.yaml", "malaclaw.lock"]) {
+    try {
+      await fs.copyFile(path.join(workspaceDir, manifestName), path.join(target, manifestName));
+    } catch {
+      if (manifestName === "malaclaw.yaml") {
+        throw new Error(`Cannot fork: ${manifestName} not found in ${workspaceDir}.`);
+      }
+    }
+  }
+
+  const copied: string[] = [];
+  for (const artifact of carried) {
+    const from = resolveWithin(workspaceDir, artifact);
+    const to = resolveWithin(target, artifact);
+    try {
+      await fs.mkdir(path.dirname(to), { recursive: true });
+      await fs.copyFile(from, to);
+      copied.push(artifact);
+    } catch {
+      // A declared output that a skipped or templated unit never produced is
+      // expected; the fork simply starts without it.
+    }
+  }
+
+  const forkState: FlowState = FlowState.parse({
+    ...structuredClone(state),
+    status: "idle",
+    pendingApprovals: [],
+    // Telemetry is per-workspace: inheriting the parent's spend would make the
+    // fork's own run limits fire against work it never did.
+    telemetry: { recordedTokens: 0, activeMs: 0 },
+    branch: {
+      name: options.name,
+      parent_workspace: path.resolve(workspaceDir),
+      parent_workflow_hash: state.workflowHash,
+      forked_from_stage: options.fromStage,
+      forked_at: new Date().toISOString(),
+    },
+    updatedAt: new Date().toISOString(),
+  });
+
+  const resetSet = new Set(partition.reset);
+  const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
+  for (const id of partition.reset) {
+    forkState.units[id] = UnitState.parse({});
+    for (const key of Object.keys(forkState.units)) {
+      if (key !== id && belongsTo(key, id)) delete forkState.units[key];
+    }
+    delete forkState.foreachItems[id];
+  }
+  forkState.pendingApprovals = state.pendingApprovals.filter((a) => !resetSet.has(a.stageId));
+
+  await saveFlowState(target, forkState);
+  await fs.writeFile(
+    path.join(flowDir(target), "checkpoint-index.json"),
+    `${JSON.stringify(index, null, 2)}\n`,
+    "utf-8",
+  );
+
+  await appendEvent(target, {
+    type: "flow_forked",
+    branch: options.name,
+    parent_workspace: path.resolve(workspaceDir),
+    from_stage: options.fromStage,
+    carried_artifacts: copied.length,
+    reset_stages: partition.reset,
+  });
+  // Record on the PARENT too, so the source run's own log shows it was forked.
+  await appendEvent(workspaceDir, {
+    type: "flow_fork_created",
+    branch: options.name,
+    target: path.resolve(target),
+    from_stage: options.fromStage,
+  });
+
+  return { target, state: forkState, carriedArtifacts: copied, resetStages: partition.reset };
 }

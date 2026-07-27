@@ -1,0 +1,129 @@
+# Hand-authored reference manifest for SDK golden-parity checks.
+#
+# tests/sdk-golden.test.ts builds the SAME workflow through the TypeScript SDK
+# and asserts both produce an identical default-applied IR and an identical
+# structural workflow hash. If the SDK ever starts emitting something subtly
+# different from what a human would write by hand, that test fails.
+version: 1
+runtime: openclaw
+
+project:
+  id: modular-report
+  name: Modular Report
+
+packs:
+  - id: dev-company
+
+workflow:
+  external_inputs:
+    - inputs/brief.md
+  max_parallel: 2
+
+  tool_catalog:
+    - id: expand_research
+      owner: researcher
+      inputs:
+        - reports/gap-analysis.json
+      outputs:
+        - research/expansion.jsonl
+      validators:
+        - jsonl_parseable
+      max_invocations: 2
+
+  stages:
+    - id: analyze
+      owner: architect
+      runtime: codex
+      inputs:
+        - inputs/brief.md
+      outputs:
+        - reports/architecture.json
+        - outline.json
+      validators:
+        - json_parseable
+      retry:
+        max_attempts: 3
+
+    - id: approve_analysis
+      owner: pm
+      inputs:
+        - reports/architecture.json
+      requires_human_approval: true
+
+    - type: foreach
+      id: draft_sections
+      foreach: outline.sections
+      item_name: section
+      max_parallel: 2
+      steps:
+        - id: draft
+          owner: writer
+          inputs:
+            - reports/architecture.json
+          outputs:
+            - chapters/{{section.id}}.md
+          validators:
+            - required_output_exists
+
+    - type: loop
+      id: quality_loop
+      max_rounds: 3
+      stop_when: review_score >= 8
+      on_exhaustion: fail
+      stages:
+        - id: score
+          owner: reviewer
+          outputs:
+            - reports/metrics.json
+          validators:
+            - json_parseable
+        - id: gap_analysis
+          owner: reviewer
+          inputs:
+            - reports/metrics.json
+          outputs:
+            - reports/gap-analysis.json
+        - id: propose_repairs
+          owner: pm
+          inputs:
+            - reports/gap-analysis.json
+          outputs:
+            - plans/repair-plan.json
+        - type: action_dispatch
+          id: dispatch_repairs
+          owner: pm
+          plan_path: plans/repair-plan.json
+          outputs:
+            - reports/action-dispatch.json
+          max_actions: 3
+          allowed_actions:
+            - expand_research
+          when: review_score < 8
+
+    - id: train_model
+      owner: ml-engineer
+      runtime: remote-job
+      inputs:
+        - reports/architecture.json
+      outputs:
+        - results/trials.jsonl
+      validators:
+        - jsonl_parseable
+      command:
+        cmd: python3
+        args:
+          - adapters/modal/adapter.py
+
+    - id: publish
+      owner: pm
+      runtime: script
+      inputs:
+        - results/trials.jsonl
+      outputs:
+        - build/report.pdf
+      command:
+        cmd: node
+        args:
+          - scripts/publish.mjs
+      validators:
+        - required_output_exists

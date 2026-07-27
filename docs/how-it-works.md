@@ -76,12 +76,67 @@ This is intentionally inspectable and git-friendly.
 
 ## Validators
 
-Built-in validators include:
+The complete set of built-in validators is:
 
-- `required_output_exists`
-- `non_empty_markdown`
 - `json_parseable`
 - `jsonl_parseable`
+- `non_empty_markdown`
+- `required_output_exists`
+
+`tests/validators-doc-sync.test.ts` asserts this list matches the runtime
+registry exactly, so a validator can never be documented without existing.
+Unknown validator names fail closed — a typo must not silently skip a gate.
+
+`json_parseable` checks `.json` outputs and `jsonl_parseable` checks `.jsonl`
+outputs; both ignore glob and unresolved-template paths.
+
+`required_output_exists` enforces the rule that **a stage must produce at least
+one declared artifact**. Concrete paths must exist. A `*` glob is checked only
+when the stage declares no concrete output — otherwise validation would be
+vacuous and a stage that wrote nothing at all would report success. A glob
+declared beside a concrete output stays optional on purpose, because manifests
+routinely declare things like `figures/*.svg` next to a required `.tex` and a
+run with no figures is legitimate. Unresolved `{{item}}` templates are never
+checked: they are substituted before a foreach step validates, so an unresolved
+one means there is nothing meaningful to test.
+
+## Structured artifact contracts
+
+An output can carry a JSON Schema contract instead of just a path:
+
+```yaml
+outputs:
+  - draft.md
+  - path: reports/scorecard.json
+    schema_ref: schemas/scorecard.schema.json
+```
+
+Both forms may be mixed freely. The object form also accepts
+`allow_unchanged: true`, which is equivalent to listing that path in
+`allow_unchanged_outputs`.
+
+Behavior:
+
+- **Preflight.** Every `schema_ref` must exist, parse, and compile *before* the
+  first worker runs. A typo fails immediately rather than after an expensive
+  stage finally produces the artifact.
+- **After success.** The produced artifact is validated against its schema, and
+  violations become ordinary validator findings — so they flow into the retry
+  prompt through the existing feedback path, naming the exact JSON pointer:
+
+  ```text
+  json_schema: "reports/scorecard.json" /score must be <= 10 [schemas/scorecard.schema.json]
+  ```
+- **Dialects.** draft-07, 2019-09 and 2020-12 are all supported; the dialect is
+  read from the schema's own `$schema`.
+- **Foreach.** Contracts on templated outputs are resolved per item, so
+  `reviews/{{item.id}}.json` is validated for each item separately.
+- `schema_ref` is resolved inside the workspace only; absolute paths and `..`
+  escapes are rejected.
+
+The canonical manifest and workflow JSON Schemas are exported to `schemas/` by
+`npm run schema:export` — that is the cross-language SDK contract. See
+[docs/sdk.md](sdk.md) and [docs/workflow-ir.md](workflow-ir.md).
 
 Stages may also declare external validators:
 
@@ -93,6 +148,40 @@ validator_commands:
 
 This is how LongWrite adds writing-domain checks without putting them into
 MalaClaw.
+
+### External validator contract
+
+An external validator may speak either of two protocols.
+
+**Legacy — exit code is the verdict.** Exit `0` to pass. On a non-zero exit,
+each stdout/stderr line becomes a finding.
+
+**Structured — final stdout line is JSON.** Everything before it is ignored, so
+a validator can print progress freely:
+
+```json
+{"protocol":1,"pass":false,"findings":[
+  {"code":"missing_evidence_locator",
+   "message":"chapter-2 cites source-17 without an exact locator",
+   "severity":"error","retryable":true,"artifact":"chapters/two.md"}]}
+```
+
+- `severity` is `error` (default), `warning`, or `info`. **Only `error` blocks a
+  stage**; warnings and info still reach the operator and the retry prompt.
+- `retryable: false` marks something re-running the worker cannot fix. The
+  engine classifies those as a deterministic contract failure rather than an
+  LLM contract failure, so the model is not sent into a pointless retry loop.
+
+Both protocols fail closed. A structured response claiming `pass: true` while
+exiting non-zero, or `pass: false` with no error-severity finding, is treated as
+a failure — trusting either would silently skip a real gate.
+
+Validator commands run **before** the built-ins, so a normalizer command can
+materialize a derived artifact that `required_output_exists` then checks.
+
+Findings are also available in structured form on `ValidatorReport.items`
+(`{ code, message, severity, retryable, artifact?, source? }`) while
+`findings[]` keeps carrying the same human-readable lines.
 
 ## Approvals
 

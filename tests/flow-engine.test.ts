@@ -271,6 +271,30 @@ describe("runFlow", () => {
     expect(events.some((event) => event.type === "flow_migrated")).toBe(true);
   });
 
+  it("refuses to start under a changed IR version without an explicit reset", async () => {
+    const ws = await makeWorkspace();
+    await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
+
+    const bumped = WorkflowDef.parse({ ir_version: 2, stages: simpleWf.stages });
+    await expect(runFlow({ workflow: bumped, workspaceDir: ws, runtime: new DryRunRuntime() }))
+      .rejects.toThrow(/workflow IR version 1.*ir_version: 2/s);
+
+    // reset is the documented escape hatch, and it re-runs the graph cleanly.
+    const fresh = await runFlow({ workflow: bumped, workspaceDir: ws, runtime: new DryRunRuntime(), reset: true });
+    expect(fresh.status).toBe("completed");
+    expect(fresh.irVersion).toBe(2);
+  });
+
+  it("refuses to migrate across IR versions", async () => {
+    const ws = await makeWorkspace();
+    await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
+    const bumped = WorkflowDef.parse({
+      ir_version: 3,
+      stages: [...simpleWf.stages, { id: "final_validate", owner: "pm", outputs: ["validation.md"] }],
+    });
+    await expect(migrateFlow(ws, bumped)).rejects.toThrow(/Cannot migrate across workflow IR versions/);
+  });
+
   it("reopens a selected top-level stage and downstream work only", async () => {
     const ws = await makeWorkspace();
     await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });

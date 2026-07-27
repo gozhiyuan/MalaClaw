@@ -11,9 +11,19 @@ dashboard/node_modules/
 dashboard/src/extensions/generated.tsx
 dashboard/server/**/*.js
 dashboard/server/**/*.d.ts
+# tsc can emit stray declarations into src/ when a server file imports client
+# code; those are build output, never sources.
+dashboard/src/**/*.js
+dashboard/src/**/*.d.ts
 dashboard/test-results/
 dashboard/playwright-report/
 *.tsbuildinfo
+
+# Python SDK build and test residue
+python/build/
+__pycache__/
+*.egg-info/
+.pytest_cache/
 
 docs/plans/
 docs/superpowers/

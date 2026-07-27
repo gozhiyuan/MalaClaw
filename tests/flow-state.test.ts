@@ -89,3 +89,43 @@ describe("flow state", () => {
     expect(loaded?.foreachItems.draft_sections).toEqual(["s1", "s2"]);
   });
 });
+
+describe("workflow IR version", () => {
+  it("defaults to 1 when the manifest omits it", () => {
+    expect(WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] }).ir_version).toBe(1);
+  });
+
+  it("records the manifest IR version in flow state", async () => {
+    const ws = await makeWorkspace();
+    const state = await initFlowState(WorkflowDef.parse({ ir_version: 2, stages: [{ id: "plan", owner: "pm" }] }), ws);
+    expect(state.irVersion).toBe(2);
+    expect((await loadFlowState(ws))?.irVersion).toBe(2);
+  });
+
+  it("defaults irVersion to 1 for state files written before the field existed", async () => {
+    const ws = await makeWorkspace();
+    await initFlowState(wf, ws);
+    // Simulate a pre-existing state.json by stripping the new field.
+    const statePath = path.join(flowDir(ws), "state.json");
+    const raw = JSON.parse(await fs.readFile(statePath, "utf-8")) as Record<string, unknown>;
+    delete raw.irVersion;
+    await fs.writeFile(statePath, JSON.stringify(raw, null, 2), "utf-8");
+
+    const loaded = await loadFlowState(ws);
+    expect(loaded?.irVersion).toBe(1);
+  });
+
+  it("excludes ir_version from the structural hash so the field is truly additive", () => {
+    // The decisive guarantee: adding the version marker must not invalidate
+    // manifests that never declared it, which would force --reset everywhere.
+    const withoutVersion = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] });
+    const withVersion = WorkflowDef.parse({ ir_version: 7, stages: [{ id: "plan", owner: "pm" }] });
+    expect(workflowHash(withVersion)).toBe(workflowHash(withoutVersion));
+  });
+
+  it("still hashes structural stage changes", () => {
+    const a = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] });
+    const b = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm", outputs: ["plan.md"] }] });
+    expect(workflowHash(a)).not.toBe(workflowHash(b));
+  });
+});

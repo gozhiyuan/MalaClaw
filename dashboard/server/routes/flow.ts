@@ -2,7 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { loadFlowState, readEvents, logsDir, promptsDir } from "../../../dist/lib/workflow/state.js";
-import { approveFlow, approveAllFlow, cancelFlow, pauseFlow, resumeFlow } from "../../../dist/lib/workflow/engine.js";
+import { approveFlow, approveAllFlow, cancelFlow, pauseFlow, respondToApproval, resumeFlow } from "../../../dist/lib/workflow/engine.js";
 import { resolveWithin } from "../../../dist/lib/workflow/safe-paths.js";
 import { summarizeUsage } from "../../../dist/commands/flow.js";
 import { loadManifest } from "../../../dist/lib/loader.js";
@@ -16,9 +16,42 @@ const TAIL_BYTES = 20_000;
 type StageView = {
   id: string;
   title?: string;
-  type: "standard" | "foreach" | "loop";
+  type: "standard" | "foreach" | "loop" | "action_dispatch";
   owner?: string;
   outputs: Array<{ path: string; exists: boolean }>;
+};
+
+/** One dispatched action the engine actually materialized from an LLM plan.
+ *  `reused` marks an action carried over from an earlier attempt. */
+type DispatchExecutionView = {
+  id?: string;
+  tool?: string;
+  status?: string;
+  rationale?: string;
+  findingIds?: string[];
+  reused?: boolean;
+};
+
+/** An action_dispatch stage plus the engine's own record of what it selected.
+ *  Collected recursively so a dispatch nested inside a quality loop — the
+ *  common shape — is visible rather than hidden inside its parent loop. */
+type DispatchView = {
+  id: string;
+  title?: string;
+  owner?: string;
+  parentId?: string;
+  planPath: string;
+  planExists: boolean;
+  maxActions: number;
+  allowedActions: string[];
+  status?: string;
+  rounds?: number;
+  lastError?: string;
+  /** Status recorded in the dispatch report artifact, when it exists. */
+  reportStatus?: string;
+  reportPath?: string;
+  findings?: string[];
+  executions: DispatchExecutionView[];
 };
 
 type LoopView = {
@@ -89,12 +122,117 @@ async function stageViews(workspaceDir: string): Promise<StageView[]> {
     views.push({
       id: stage.id,
       title: (stage as { title?: string }).title,
-      type: "stages" in stage ? "loop" : "steps" in stage && stage.steps ? "foreach" : "standard",
+      // action_dispatch has neither `stages` nor `steps`, so it must be
+      // detected explicitly — otherwise it silently reports as "standard".
+      type: (stage as { type?: string }).type === "action_dispatch" ? "action_dispatch"
+        : "stages" in stage ? "loop"
+          : "steps" in stage && stage.steps ? "foreach" : "standard",
       owner: (stage as { owner?: string }).owner,
       outputs: checked,
     });
   }
   return views;
+}
+
+/** Read the engine's dispatch report artifact. Absent or malformed is normal
+ *  (the stage may not have run yet) and must never break the flow response. */
+async function readDispatchReport(
+  workspaceDir: string,
+  outputs: string[],
+): Promise<{ path?: string; status?: string; findings?: string[]; executions: DispatchExecutionView[] }> {
+  for (const output of outputs) {
+    if (output.includes("*") || output.includes("{{")) continue;
+    try {
+      const raw = await fs.readFile(resolveWithin(workspaceDir, output), "utf-8");
+      const report = JSON.parse(raw) as {
+        status?: unknown;
+        findings?: unknown;
+        executions?: unknown;
+        error?: unknown;
+      };
+      const executions = Array.isArray(report.executions)
+        ? (report.executions as Array<Record<string, unknown>>).map((entry) => ({
+            id: typeof entry.id === "string" ? entry.id : undefined,
+            tool: typeof entry.tool === "string" ? entry.tool : undefined,
+            status: typeof entry.status === "string" ? entry.status : undefined,
+            rationale: typeof entry.rationale === "string" ? entry.rationale : undefined,
+            findingIds: Array.isArray(entry.finding_ids)
+              ? (entry.finding_ids as unknown[]).filter((v): v is string => typeof v === "string")
+              : undefined,
+            reused: entry.reused === true ? true : undefined,
+          }))
+        : [];
+      const findings = Array.isArray(report.findings)
+        ? (report.findings as unknown[]).filter((v): v is string => typeof v === "string")
+        : typeof report.error === "string"
+          ? [report.error]
+          : undefined;
+      return {
+        path: output,
+        status: typeof report.status === "string" ? report.status : undefined,
+        findings,
+        executions,
+      };
+    } catch {
+      /* not produced yet, or not readable — fall through to the next output */
+    }
+  }
+  return { executions: [] };
+}
+
+async function dispatchViews(
+  workspaceDir: string,
+  units: Record<string, { rounds?: number; status?: string; lastError?: string }>,
+): Promise<DispatchView[]> {
+  let manifest;
+  try {
+    manifest = await loadManifest(workspaceDir);
+  } catch {
+    return [];
+  }
+
+  type RawStage = Record<string, unknown>;
+  const found: Array<{ stage: RawStage; parentId?: string }> = [];
+  const visit = (stage: RawStage, parentId?: string): void => {
+    if (stage.type === "action_dispatch") found.push({ stage, parentId });
+    if (Array.isArray(stage.stages)) {
+      for (const child of stage.stages as RawStage[]) visit(child, stage.id as string);
+    }
+  };
+  for (const stage of (manifest.workflow?.stages ?? []) as unknown as RawStage[]) visit(stage);
+
+  return Promise.all(
+    found.map(async ({ stage, parentId }) => {
+      const outputs = (stage.outputs as string[] | undefined) ?? [];
+      const planPath = stage.plan_path as string;
+      const report = await readDispatchReport(workspaceDir, outputs);
+      const unit = units[stage.id as string];
+      let planExists = false;
+      try {
+        await fs.access(resolveWithin(workspaceDir, planPath));
+        planExists = true;
+      } catch {
+        planExists = false;
+      }
+      return {
+        id: stage.id as string,
+        title: stage.title as string | undefined,
+        owner: stage.owner as string | undefined,
+        parentId,
+        planPath,
+        planExists,
+        maxActions: (stage.max_actions as number | undefined) ?? 0,
+        allowedActions: (stage.allowed_actions as string[] | undefined) ?? [],
+        status: unit?.status,
+        rounds: unit?.rounds,
+        lastError: unit?.lastError,
+        reportStatus: report.status,
+        reportPath: report.path,
+        findings: report.findings,
+        executions: report.executions,
+      };
+    }),
+  );
 }
 
 async function loopViews(
@@ -228,6 +366,7 @@ const routes: FastifyPluginAsync = async (app) => {
       orphanReason,
       stages,
       loops: await loopViews(dir, state?.units ?? {}),
+      dispatches: await dispatchViews(dir, state?.units ?? {}),
       usage,
       usageByUnit: usageByUnit(events as UsageEvent[]),
       blockers,
@@ -249,6 +388,23 @@ const routes: FastifyPluginAsync = async (app) => {
       return { name, content: content.slice(-TAIL_BYTES), truncated: content.length > TAIL_BYTES };
     } catch {
       return reply.status(404).send({ error: `no such ${kind} file: ${name}` });
+    }
+  });
+
+  // Typed operator response (MC-5.2). The legacy boolean /approve endpoint
+  // stays for compatibility; this one carries the decision and its reason.
+  app.post("/api/flow/respond", async (req, reply) => {
+    const { dir, approvalId, response } = (req.body ?? {}) as {
+      dir?: string; approvalId?: string; response?: unknown;
+    };
+    const workspaceDir = await resolveFlowWorkspace(requireDir(dir));
+    if (!approvalId) return reply.status(400).send({ error: "approvalId is required" });
+    if (response === undefined) return reply.status(400).send({ error: "response is required" });
+    try {
+      const result = await respondToApproval(workspaceDir, approvalId, response);
+      return { ok: true, state: result.state, response: result.response, artifact: result.artifact };
+    } catch (err) {
+      return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 

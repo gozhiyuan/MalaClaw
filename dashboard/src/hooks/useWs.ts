@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { WsEvent } from "../lib/types";
+import { dashboardWebSocketUrl } from "../lib/dashboard-auth";
 
 // ── Module-level event store ──────────────────────────────────────────────────
 
@@ -42,9 +43,7 @@ export function useWs() {
   const [connectAttempt, setConnectAttempt] = useState(0);
 
   useEffect(() => {
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(dashboardWebSocketUrl());
 
     ws.onmessage = (e) => {
       try {
@@ -52,15 +51,21 @@ export function useWs() {
         switch (event.type) {
           case "projects:changed":
             qc.invalidateQueries({ queryKey: ["projects"] });
+            qc.invalidateQueries({ queryKey: ["overview"] });
+            qc.invalidateQueries({ queryKey: ["runs"] });
             break;
           case "manifest:changed":
             qc.invalidateQueries({ queryKey: ["manifest"] });
             qc.invalidateQueries({ queryKey: ["diff"] });
+            qc.invalidateQueries({ queryKey: ["overview"] });
+            qc.invalidateQueries({ queryKey: ["runs"] });
             break;
           case "lockfile:changed":
             qc.invalidateQueries({ queryKey: ["projects"] });
             qc.invalidateQueries({ queryKey: ["agents"] });
             qc.invalidateQueries({ queryKey: ["skills"] });
+            qc.invalidateQueries({ queryKey: ["overview"] });
+            qc.invalidateQueries({ queryKey: ["runs"] });
             break;
           case "skills:changed":
             qc.invalidateQueries({ queryKey: ["skills"] });
@@ -76,6 +81,7 @@ export function useWs() {
             break;
           case "gateway:usage:update":
             qc.invalidateQueries({ queryKey: ["usage"] });
+            qc.invalidateQueries({ queryKey: ["overview"] });
             break;
         }
         // Push every parsed event into the module-level store

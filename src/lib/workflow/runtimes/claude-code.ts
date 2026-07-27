@@ -28,6 +28,8 @@ const DEFAULT_ALLOWED_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep"];
 export class ClaudeCodeRuntime implements WorkerRuntime {
   readonly id = "claude-code";
   readonly capabilities = CLI_HARNESS_CAPABILITIES;
+  /** Passes the grant through as `--allowedTools`. */
+  readonly enforcesToolGrant = true;
   private readonly options: ClaudeCodeOptions;
 
   constructor(options: ClaudeCodeOptions = {}) {

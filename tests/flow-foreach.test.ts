@@ -6,7 +6,21 @@ import { ForeachStage, WorkflowDef } from "../src/lib/schema.js";
 import { resolveItemTemplates, expandForeachItems } from "../src/lib/workflow/foreach.js";
 import { approveAllFlow, runFlow } from "../src/lib/workflow/engine.js";
 import { DryRunRuntime } from "../src/lib/workflow/runtimes/dry-run.js";
+import type { StageRunRequest, StageRunResult } from "../src/lib/workflow/runtimes/base.js";
 import { readEvents } from "../src/lib/workflow/state.js";
+
+/** DryRunRuntime that records which unit keys actually reached a worker, so a
+ *  test can assert that a skipped unit cost no runtime invocation at all. */
+class RecordingRuntime extends DryRunRuntime {
+  constructor(private readonly invoked: string[]) {
+    super();
+  }
+
+  async runStage(req: StageRunRequest): Promise<StageRunResult> {
+    this.invoked.push(req.unitKey);
+    return super.runStage(req);
+  }
+}
 
 const tempDirs: string[] = [];
 async function makeWorkspace(files: Record<string, string> = {}): Promise<string> {
@@ -195,6 +209,67 @@ describe("foreach flow execution", () => {
     expect(state.units["draft_sections.review[s2]"].status).toBe("succeeded");
   });
 
+  it("never invokes a runtime for a step whose `when` condition is unmet", async () => {
+    const ws = await makeWorkspace({
+      "outline.json": JSON.stringify({ sections: [{ id: "s1" }, { id: "s2" }] }),
+      "reports/metrics.json": JSON.stringify({ repair_needed: 0 }),
+    });
+    const wf = WorkflowDef.parse({
+      stages: [{
+        type: "foreach",
+        id: "draft_sections",
+        foreach: "outline.sections",
+        max_parallel: 1,
+        steps: [
+          { id: "draft", owner: "writer", outputs: ["chapters/{{item.id}}.md"] },
+          // Conditional recovery work: only runs when an earlier measurement
+          // says a repair is needed. A false condition must cost nothing.
+          { id: "repair", owner: "fixer", when: "repair_needed >= 1", outputs: ["repairs/{{item.id}}.md"] },
+        ],
+      }],
+    });
+
+    const invoked: string[] = [];
+    const runtime = new RecordingRuntime(invoked);
+    const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime });
+
+    expect(state.status).toBe("completed");
+    // The decisive assertion: no provider/runtime spend for the skipped step.
+    expect(invoked).toEqual(["draft_sections.draft[s1]", "draft_sections.draft[s2]"]);
+    for (const itemId of ["s1", "s2"]) {
+      const unit = state.units[`draft_sections.repair[${itemId}]`];
+      expect(unit.status).toBe("skipped");
+      expect(unit.skipReason).toMatch(/repair_needed >= 1/);
+      await expect(fs.access(path.join(ws, `repairs/${itemId}.md`))).rejects.toThrow();
+    }
+  });
+
+  it("runs a conditional step when its `when` condition is met", async () => {
+    const ws = await makeWorkspace({
+      "outline.json": JSON.stringify({ sections: [{ id: "s1" }] }),
+      "reports/metrics.json": JSON.stringify({ repair_needed: 2 }),
+    });
+    const wf = WorkflowDef.parse({
+      stages: [{
+        type: "foreach",
+        id: "draft_sections",
+        foreach: "outline.sections",
+        steps: [
+          { id: "draft", owner: "writer", outputs: ["chapters/{{item.id}}.md"] },
+          { id: "repair", owner: "fixer", when: "repair_needed >= 1", outputs: ["repairs/{{item.id}}.md"] },
+        ],
+      }],
+    });
+
+    const invoked: string[] = [];
+    const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime: new RecordingRuntime(invoked) });
+
+    expect(state.status).toBe("completed");
+    expect(invoked).toContain("draft_sections.repair[s1]");
+    expect(state.units["draft_sections.repair[s1]"].status).toBe("succeeded");
+    await fs.access(path.join(ws, "repairs/s1.md"));
+  });
+
   it("emits a foreach expansion event", async () => {
     const ws = await makeWorkspace({
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }] }),
@@ -210,5 +285,44 @@ describe("foreach flow execution", () => {
     await runFlow({ workflow: wf, workspaceDir: ws, runtime: new DryRunRuntime() });
     const events = await readEvents(ws);
     expect(events.some((e) => e.type === "foreach_expanded" && e.key === "draft_sections")).toBe(true);
+  });
+});
+
+/**
+ * A foreach step commonly passes the item id to a script as an argument —
+ * `stage run-study . {{item.id}}`. Every path-bearing field resolved that
+ * template, but `command` was passed through untouched, so the script received
+ * the literal `{{item.id}}` and failed. This is the execution path every
+ * LongExperiment study and research-loop candidate audit uses.
+ */
+describe("foreach item templates in commands", () => {
+  it("resolves the item id inside command args and validator commands", async () => {
+    const ws = await makeWorkspace({
+      "plan.json": JSON.stringify({ items: [{ id: "primary" }] }),
+    });
+    const seen: string[][] = [];
+    class CommandCapture extends DryRunRuntime {
+      async runStage(req: StageRunRequest): Promise<StageRunResult> {
+        if (req.command) seen.push([req.command.cmd, ...req.command.args]);
+        return super.runStage(req);
+      }
+    }
+    const wf = WorkflowDef.parse({
+      stages: [{
+        type: "foreach", id: "studies", foreach: "plan.items", item_name: "study", max_parallel: 1,
+        steps: [{
+          id: "execute", owner: "automation",
+          command: { cmd: "node", args: ["cli.js", "run-study", ".", "{{item.id}}", "{{study.id}}"] },
+          outputs: ["results/{{item.id}}/raw.json"],
+        }],
+      }],
+    });
+
+    await runFlow({ workflow: wf, workspaceDir: ws, runtime: new CommandCapture() });
+
+    expect(seen).toHaveLength(1);
+    // Both the generic and the declared item name must resolve.
+    expect(seen[0]).toEqual(["node", "cli.js", "run-study", ".", "primary", "primary"]);
+    expect(seen[0].join(" ")).not.toContain("{{");
   });
 });
