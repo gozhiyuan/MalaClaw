@@ -285,8 +285,7 @@ describe("Manifest workflow field", () => {
   it("parses a manifest with a workflow", () => {
     const manifest = Manifest.parse({
       version: 1,
-      runtime: "codex",
-      packs: [{ id: "manuscript-writing" }],
+      project: { attached_agents: ["research-lead"] },
       workflow: {
         mode: "auto_research_v2_lite",
         stages: [{ id: "intake", owner: "research-lead" }],

@@ -12,11 +12,10 @@ def stage(id: str, owner: str, **fields: Any) -> dict[str, Any]:
     return {"id": id, "owner": owner, **{key: value for key, value in fields.items() if value is not None}}
 
 
-def manifest(project_id: str, stages: Sequence[Mapping[str, Any]], *, runtime: str = "openclaw", **workflow: Any) -> dict[str, Any]:
+def manifest(project_id: str, stages: Sequence[Mapping[str, Any]], *, attached_agents: Sequence[str] | None = None, **workflow: Any) -> dict[str, Any]:
     value = {
         "version": 1,
-        "runtime": runtime,
-        "project": {"id": project_id},
+        "project": {"id": project_id, **({"attached_agents": list(attached_agents)} if attached_agents else {})},
         "workflow": {"stages": [dict(item) for item in stages], **workflow},
     }
     return validate_manifest(value)

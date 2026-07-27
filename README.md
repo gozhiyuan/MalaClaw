@@ -8,8 +8,7 @@ The first-party instruction packages cover workflow selection, workflow design,
 validators, flow operations, and bounded research delegation. A workflow's
 `skills: [skills/.../SKILL.md]` field injects that document into a worker prompt;
 it never grants tools or runs code. Tool access remains an explicit
-`allowed_tools`/runtime contract. `templates/skills/` is separate: it contains
-legacy provisioning metadata for OpenClaw-oriented external skills.
+`allowed_tools`/runtime contract.
 
 MalaClaw is a workflow and runtime control plane for long-running multi-agent
 projects.
@@ -29,22 +28,9 @@ worker runtime dispatch.
 
 ## What It Is
 
-MalaClaw has two related surfaces:
-
-| Surface | Purpose |
-| --- | --- |
-| Workflow engine | Runs `workflow:` stages with state, retries, approvals, validators, foreach parallelism, revision loops, loop groups, and runtime dispatch. |
-| Project provisioners | Render agent/team workspaces for OpenClaw, Claude Code, Codex, and ClawTeam. This is useful, but no longer the only product center. |
-
-This split matters:
-
-- **Worker runtimes** execute workflow units: `dry-run`, `script`,
-  `claude-code`, `codex`, `openai-compatible`, `openai-api`.
-- **Provisioning runtimes** install/render team workspaces: `openclaw`,
-  `claude-code`, `codex`, `clawteam`.
-
-OpenClaw support remains a first-class adapter, but MalaClaw is now broader than
-an OpenClaw installer.
+MalaClaw has one durable surface: the project-local workflow contract. Worker
+runtimes execute individual workflow units (`dry-run`, `script`, `claude-code`,
+`codex`, API runtimes, and `remote-job`); they are not project provisioners.
 
 ## Why use MalaClaw
 
@@ -85,8 +71,6 @@ resume, or trust.
 | Runtime checks | `malaclaw flow runtimes` checks worker availability without spending model quota. |
 | Runtime smoke/eval | `malaclaw flow smoke-runtime --runtime <id>` runs a one-stage workflow and writes a Markdown report. |
 | Deterministic tools | `script` stages run structured commands without shell interpolation. |
-| Project adapters | Optional install/provisioning into OpenClaw, Claude Code, Codex, and ClawTeam workspaces. |
-| Legacy provisioning catalog | Reusable OpenClaw team/pack templates, starter cards, skill targeting, topology guidance, and telemetry. |
 
 ## Quick Start
 
@@ -157,10 +141,10 @@ Add a `workflow:` block to `malaclaw.yaml`:
 
 ```yaml
 version: 1
-runtime: codex
 project:
   id: mini-survey
   name: Mini Survey
+  attached_agents: [writer]
 workflow:
   runtime_policy:
     primary: dry-run
@@ -236,34 +220,6 @@ tiers, budget approval gates, and the runtime capability rules that constrain
 workflow YAML fields such as `outputs`, `command`, `allowed_tools`, and
 `skills`.
 
-## Optional provisioning adapters
-
-Set top-level `runtime:` when you want MalaClaw to render/install team
-workspaces:
-
-| Runtime | Manifest Value | Install Result |
-| --- | --- | --- |
-| OpenClaw | `openclaw` | Patches `~/.openclaw/openclaw.json` and creates agent workspaces. |
-| Claude Code | `claude-code` | Generates `CLAUDE.md` for managed workspaces. |
-| Codex | `codex` | Generates `AGENTS.md` for managed workspaces. |
-| ClawTeam | `clawteam` | Exports `team.toml` and a spawn catalog. |
-
-Example:
-
-```yaml
-version: 1
-runtime: claude-code
-packs:
-  - id: dev-company
-```
-
-Then:
-
-```bash
-malaclaw install --dry-run
-malaclaw install
-```
-
 ## MrMaLiang Relationship
 
 [MrMaLiang](https://github.com/gozhiyuan/MrMaLiang) is the application layer;
@@ -307,21 +263,6 @@ malaclaw flow supervise
 malaclaw flow runtimes
 malaclaw flow smoke-runtime --runtime codex
 
-# project provisioning
-malaclaw init
-malaclaw install --dry-run
-malaclaw install
-malaclaw diff
-malaclaw doctor
-
-# legacy OpenClaw provisioning catalog
-malaclaw starter list
-malaclaw starter suggest "<idea>"
-malaclaw starter init <id> <dir>
-malaclaw team show <id>
-malaclaw agent show <id>
-malaclaw skill show <id>
-
 # dashboard
 malaclaw dashboard
 ```
@@ -359,20 +300,16 @@ malaclaw dashboard
 ```text
 src/lib/workflow/          # workflow engine, state, validators, runtime dispatch
 src/lib/workflow/runtimes/ # dry-run, script, claude-code, codex, OpenAI-compatible
-src/lib/adapters/          # install/provisioning adapters
-templates/                 # reusable agents, teams, and skill metadata
+templates/scaffold/        # SDK workflow, module, validator, and Python scaffolds
 examples/                  # current durable Claude Code/Codex workflow examples
-packs/                     # legacy-compatible OpenClaw team bundles
-starters/                  # legacy-compatible OpenClaw provisioning starters
-demo-projects/             # legacy catalog cards; third-party setup required
-skills/                    # installable operator and workflow instruction packages
+skills/                    # workflow instruction packages for Codex/Claude-compatible clients
 dashboard/                 # optional web dashboard
 docs/                      # current docs and archived implementation plans
 ```
 
 ## Status
 
-Shipped in the 1.x line. Implemented:
+Shipped in the 2.x line. Implemented:
 
 - strict workflow schema and semantic validation,
 - file-backed flow state and event logs,
@@ -411,7 +348,4 @@ Still intentionally out of scope for now:
 
 ## Reference Work
 
-- [OpenClaw](https://github.com/openclaw/openclaw)
 - [antfarm](https://github.com/snarktank/antfarm)
-- [awesome-openclaw-usecases](https://github.com/hesamsheikh/awesome-openclaw-usecases)
-- [awesome-openclaw-skills](https://github.com/VoltAgent/awesome-openclaw-skills)

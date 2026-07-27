@@ -46,7 +46,7 @@ export function Runs() {
       <div className="page-intro">
         <div>
           <h1 className="page-title">Active runs</h1>
-          <p>Every run in the trusted project registry. Selecting a row opens its durable state.</p>
+          <p>The durable flow in this dashboard’s local workspace. Selecting a row opens its state.</p>
         </div>
         {/* Permission is requested from an explicit gesture, never on load. */}
         <button type="button" className="shell-button" onClick={() => void requestCompletionNotices()}>
@@ -72,7 +72,7 @@ export function Runs() {
         rows={rows}
         rowKey={(run) => run.id}
         onActivate={(run) => navigate(`/runs/${encodeURIComponent(run.id)}`)}
-        empty={<EmptyState title="No runs match this view" hint="Register a project with the CLI, or clear the filters above." />}
+        empty={<EmptyState title="No runs match this view" hint="Run a workflow in this workspace, or clear the filters above." />}
       />
     </div>
   );

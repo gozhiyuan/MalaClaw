@@ -2,9 +2,9 @@
 # small: cross-language compatibility is about the canonical manifest contract,
 # not preserving emitter-specific whitespace or key order.
 version: 1
-runtime: openclaw
 project:
   id: cross-language-minimal
+  attached_agents: [automation]
 workflow:
   stages:
     - id: prepare

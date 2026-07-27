@@ -1,12 +1,10 @@
 import path from "node:path";
-import type { Lockfile, ManifestProject } from "./schema.js";
+import type { ManifestProject } from "./schema.js";
 
 export type ResolvedProjectMeta = {
   id: string;
   name?: string;
   description?: string;
-  starter?: string;
-  entryTeam?: string;
   attachedAgents: string[];
   projectDir: string;
 };
@@ -39,29 +37,9 @@ export function resolveProjectMeta(
     id,
     name,
     description: project?.description,
-    starter: project?.starter,
-    entryTeam: project?.entry_team,
     attachedAgents: project?.attached_agents ?? [],
     projectDir: path.resolve(projectDir),
   };
-}
-
-export function projectMetaFromLockfile(
-  lockfile: Lockfile | null,
-  projectDir: string = process.cwd(),
-): ResolvedProjectMeta {
-  if (lockfile?.project) {
-    return {
-      id: lockfile.project.id,
-      name: lockfile.project.name ?? defaultProjectName(projectDir),
-      description: lockfile.project.description,
-      starter: lockfile.project.starter,
-      entryTeam: lockfile.project.entry_team,
-      attachedAgents: lockfile.project.attached_agents ?? [],
-      projectDir: path.resolve(lockfile.project.project_dir ?? projectDir),
-    };
-  }
-  return resolveProjectMeta(undefined, projectDir);
 }
 
 export function formatProjectLabel(project: Pick<ResolvedProjectMeta, "id" | "name">): string {

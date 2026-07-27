@@ -143,15 +143,14 @@ describe("defineWorkflow", () => {
     expect(defined.validate(["architect"]).errors.join("\n")).toMatch(/owner "pm" is not an agent/);
   });
 
-  it("builds a manifest with packs and provisioning runtime", () => {
-    const manifest = simple().manifest({ runtime: "codex", packs: ["dev-company"] });
-    expect(manifest.runtime).toBe("codex");
-    expect(manifest.packs).toEqual([{ id: "dev-company" }]);
+  it("builds a manifest with explicit workflow owners", () => {
+    const manifest = simple().manifest({ attachedAgents: ["pm"] });
+    expect(manifest.project?.attached_agents).toEqual(["pm"]);
     expect(manifest.workflow?.stages[0].id).toBe("analyze");
   });
 
-  it("defaults the manifest runtime to openclaw", () => {
-    expect(simple().manifest().runtime).toBe("openclaw");
+  it("does not emit a provisioning runtime", () => {
+    expect(simple().manifest()).not.toHaveProperty("runtime");
   });
 
   it("validates catalog references through the same superRefine as the engine", () => {

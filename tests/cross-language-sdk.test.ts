@@ -20,7 +20,7 @@ describe("cross-language SDK contract", () => {
         command: ["true"],
         outputs: ["reports/prepared.json"],
       })],
-    }).manifest({ runtime: "openclaw" });
+    }).manifest({ attachedAgents: ["automation"] });
 
     // Compare engine-normalized IR, not YAML syntax: emitters may choose a
     // different key order while still producing exactly the same workflow.

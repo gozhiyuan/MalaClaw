@@ -6,7 +6,7 @@ export type ReviewView = {
   artifacts: string[]; question?: string; choices?: string[]; responseSchemaRef?: string; waitingSince: string; risk: "review" | "spend";
 };
 
-/** A global projection over only runtime-registered workspaces. */
+/** A projection over the dashboard's single local workspace. */
 export async function listPendingReviews(): Promise<ReviewView[]> {
   const projects = await listRegisteredProjects();
   const reviews: ReviewView[] = [];

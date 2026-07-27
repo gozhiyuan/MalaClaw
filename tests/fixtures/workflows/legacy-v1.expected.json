@@ -1,17 +1,18 @@
 {
   "version": 1,
-  "runtime": "openclaw",
   "project": {
     "id": "legacy-compat",
     "name": "Legacy Compatibility Fixture",
-    "description": "Exercises every workflow stage type for IR stability checks."
+    "description": "Exercises every workflow stage type for IR stability checks.",
+    "attached_agents": [
+      "architect",
+      "pm",
+      "writer",
+      "reviewer",
+      "researcher",
+      "ml-engineer"
+    ]
   },
-  "packs": [
-    {
-      "id": "dev-company"
-    }
-  ],
-  "skills": [],
   "workflow": {
     "ir_version": 1,
     "mode": "legacy-compat",

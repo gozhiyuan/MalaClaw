@@ -18,7 +18,7 @@ async function registeredRun(runId: string): Promise<RegisteredProject> {
 }
 
 /** One local workspace currently owns at most one durable flow. The public run
- * id is the runtime-registry project id, never a browser-provided filesystem path. */
+ * id is the manifest project id, never a browser-provided filesystem path. */
 export async function readRun(runId: string): Promise<RunView | null> {
   const project = await registeredRun(runId);
   const state = await loadFlowState(project.projectDir);

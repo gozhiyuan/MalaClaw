@@ -16,15 +16,11 @@
 # legacy-v1.expected.json. Any schema change that alters defaults for
 # pre-existing manifests fails that test instead of silently shipping.
 version: 1
-runtime: openclaw
-
 project:
   id: legacy-compat
   name: Legacy Compatibility Fixture
   description: Exercises every workflow stage type for IR stability checks.
-
-packs:
-  - id: dev-company
+  attached_agents: [architect, pm, writer, reviewer, researcher, ml-engineer]
 
 workflow:
   # NOTE: no `ir_version:` here on purpose — omitting it must default to 1.

@@ -21,9 +21,8 @@ import {
 export default defineWorkflow({
   id: "{{name}}",
   name: "{{Name}}",
-  // This starter uses the bundled PM persona, so the generated manifest is
-  // immediately valid before you replace it with your own team or agents.
-  packs: ["dev-company"],
+  // Owners are explicit project metadata, not provisioned catalog entries.
+  attachedAgents: ["pm"],
 
   // Artifacts you provide rather than generate.
   external_inputs: ["brief.md"],

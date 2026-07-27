@@ -36,7 +36,12 @@ async function copyGeneratedServerFiles(srcDir, dstDir) {
     if (entry.isDirectory()) {
       await copyGeneratedServerFiles(src, dst);
     } else if (entry.isFile() && shouldCopy(path.relative(from, src))) {
-      await fs.copyFile(src, dst);
+      const relative = path.relative(from, src).replace(/\.(d\.ts|js)$/, "");
+      // `tsc --build` does not remove outputs for deleted sources. Never copy
+      // such an orphan back into the package surface.
+      const source = path.join(root, "server", `${relative}.ts`);
+      const sourceExists = await fs.access(source).then(() => true, () => false);
+      if (sourceExists) await fs.copyFile(src, dst);
     }
   }
 }
