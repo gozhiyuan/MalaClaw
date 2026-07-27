@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 — 2026-07-26
 
 ### Added
 
@@ -29,6 +29,8 @@
   pinned to `dry-run` quietly kept simulating — including in three shipped
   examples whose READMEs documented exactly that command. Precedence is now
   stage pin → `model_tier` → `--runtime` → `runtime_policy.primary` → default.
+  This is an observable behaviour change: a workflow that relied on the flag
+  being ignored will now honour it. Stage-level pins are unaffected.
 
 ## 1.1.0 — 2026-07-26
 
