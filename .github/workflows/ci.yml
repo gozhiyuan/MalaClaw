@@ -44,6 +44,12 @@ jobs:
       - name: Verify workflow IR compatibility
         run: npx vitest run tests/workflow-compatibility.test.ts tests/validators-doc-sync.test.ts
 
+      # Some integration tests invoke the public CLI, which executes from
+      # dist/. Build before every test rather than relying on a developer's
+      # previously compiled checkout.
+      - name: Build
+        run: npm run build
+
       - name: Run tests
         run: npm test
 
@@ -57,9 +63,6 @@ jobs:
         run: pytest -q
         env:
           PYTHONPATH: .
-
-      - name: Build
-        run: npm run build
 
       - name: Validate templates
         run: node dist/cli.js validate
