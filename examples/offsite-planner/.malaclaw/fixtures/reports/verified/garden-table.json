@@ -1,0 +1,3 @@
+{ "version": 1, "id": "garden-table", "price_basis": "stated", "claims": [
+  { "claim": "Full vegetarian tasting menu", "status": "supported", "evidence": "Facts list states a full vegetarian tasting menu." },
+  { "claim": "Private dining room seats 16", "status": "supported", "evidence": "Facts list states a private dining room seating 16." } ] }

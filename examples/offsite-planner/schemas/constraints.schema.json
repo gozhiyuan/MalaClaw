@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["version", "city", "start", "end", "attendees", "total_budget_usd", "budget_split_usd", "requirements"],
+  "properties": {
+    "version": { "const": 1 },
+    "city": { "type": "string" },
+    "start": { "type": "string" }, "end": { "type": "string" },
+    "nights": { "type": "integer", "minimum": 0 },
+    "attendees": { "type": "integer", "minimum": 1 },
+    "total_budget_usd": { "type": "number", "exclusiveMinimum": 0 },
+    "per_person_budget_usd": { "type": "number" },
+    "budget_split_usd": { "type": "object" },
+    "requirements": { "type": "array", "items": { "type": "string" } }
+  }
+}

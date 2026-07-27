@@ -57,6 +57,53 @@ async function validateExamples() {
 }
 
 /**
+ * The two standalone quick-start examples are the front door of the README, so
+ * a broken one is a broken first impression. They are executed rather than
+ * merely validated: `--simulate` runs their real script stages while standing
+ * in for the agent stages, which is exactly what the README tells a new user to
+ * run. Both are asserted to reach an approval gate and to spend nothing.
+ */
+async function runQuickStartExamples() {
+  console.log("\nquick-start examples rehearse end to end under --simulate");
+  for (const [name, approval] of [
+    ["bug-fix-queue", "approve-plan-001"],
+    ["offsite-planner", "approve-prepare-001"],
+  ]) {
+    const ws = await fs.mkdtemp(path.join(os.tmpdir(), `malaclaw-quickstart-${name}-`));
+    await fs.cp(path.join(root, "examples", name), ws, { recursive: true });
+    // Start from a pristine workspace even if the source tree still holds
+    // durable state from a local run — otherwise this asserts nothing.
+    for (const generated of [".malaclaw/flow", "reports", "drafts", "reviews"]) {
+      await fs.rm(path.join(ws, generated), { recursive: true, force: true });
+    }
+
+    const first = await malaclaw(["flow", "run", "--simulate"], ws);
+    check(!first.failed, `${name}: --simulate reaches its first gate`);
+    check(first.stdout.includes(approval), `${name}: pauses on ${approval}`);
+
+    // Answer every gate the workflow raises until it completes.
+    let state = first;
+    for (let round = 0; round < 4 && !state.stdout.includes("completed"); round += 1) {
+      const pending = [...state.stdout.matchAll(/approval required: (\S+)/g)].map((m) => m[1]);
+      if (pending.length === 0) break;
+      for (const id of pending) {
+        await malaclaw(["flow", "respond", id, "--outcome", "approve", "--choice", "approve"], ws);
+      }
+      state = await malaclaw(["flow", "continue", "--simulate"], ws);
+    }
+    check(state.stdout.includes("completed"), `${name}: completes after approvals`);
+
+    const flowState = JSON.parse(
+      await fs.readFile(path.join(ws, ".malaclaw", "flow", "state.json"), "utf-8"),
+    );
+    const spent = Object.values(flowState.units).reduce(
+      (total, unit) => total + (unit.usage?.total_tokens ?? 0), 0);
+    check(spent === 0, `${name}: a simulated rehearsal spends no tokens`);
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+}
+
+/**
  * A workflow shaped like the ones that broke: a schema-contracted output, a
  * foreach whose command takes the item id as an argument, and a glob-only
  * output stage.
@@ -143,6 +190,7 @@ workflow:
 }
 
 await validateExamples();
+await runQuickStartExamples();
 await executeFlow();
 
 console.log("");

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "issues": [
+    {
+      "id": "BUG-101",
+      "suspected_files": ["src/config.py"],
+      "root_cause": "resolve_settings applies env_defaults after file_settings, so the environment wins",
+      "acceptance_tests": ["tests.test_config"]
+    },
+    {
+      "id": "BUG-102",
+      "suspected_files": ["src/pagination.py"],
+      "root_cause": "The loop guard requires a full page to remain, so a trailing partial page is dropped",
+      "acceptance_tests": ["tests.test_pagination"]
+    },
+    {
+      "id": "BUG-103",
+      "suspected_files": ["src/retry.py"],
+      "root_cause": "The while guard uses <= against a total budget, spending one attempt too many",
+      "acceptance_tests": ["tests.test_retry"]
+    }
+  ]
+}

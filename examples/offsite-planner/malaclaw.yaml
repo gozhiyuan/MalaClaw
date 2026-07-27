@@ -1,0 +1,118 @@
+version: 1
+project:
+  id: offsite-planner
+  name: Research-to-decision assistant
+  attached_agents:
+    - coordinator
+    - researcher
+    - fact-checker
+workflow:
+  external_inputs:
+    - request.yaml
+    - fixtures
+    - scripts
+    - schemas
+  max_parallel: 2
+  stages:
+    # 1. Freeze the request before any model reads it. Nothing downstream can
+    #    move the budget or drop a requirement to make its pick work.
+    - id: scope
+      title: Freeze the request into machine-checkable constraints
+      owner: coordinator
+      runtime: script
+      command: { cmd: python3, args: [scripts/freeze_constraints.py] }
+      outputs:
+        - path: reports/constraints.json
+          schema_ref: schemas/constraints.schema.json
+      validators: [required_output_exists, json_parseable]
+
+    # 2. Open-ended search — the one thing a tool-using agent is genuinely
+    #    better at than any script.
+    - id: discover
+      title: Research candidate venues, dining, activities, and transport
+      owner: researcher
+      runtime: claude-code
+      inputs: [reports/constraints.json]
+      allowed_tools: [Read, Glob, Grep, WebSearch, WebFetch]
+      instructions:
+        - Write ONLY reports/candidates.json.
+        - Fixture mode (default) - every source is a local file in fixtures/.
+          Read them and cite the file path as source_url. Do not use the network.
+        - Live mode - if the operator has enabled web tools, search the real web
+          instead and cite the page URL you actually read.
+        - Every candidate needs a stable lowercase id, a category, an estimated
+          total in USD for the whole group, and at least one claim.
+        - Every claim must carry the source it came from. If a page does not
+          state something, do not claim it. Silence is not a feature.
+      outputs:
+        - path: reports/candidates.json
+          schema_ref: schemas/candidates.schema.json
+      validators: [required_output_exists, json_parseable]
+      retry: { max_attempts: 2 }
+
+    # 3. A second worker checks the first worker's homework, one candidate at a
+    #    time, so a single malformed answer retries alone.
+    - id: verify
+      type: foreach
+      foreach: reports/candidates.candidates
+      item_name: candidate
+      max_parallel: 2
+      steps:
+        - id: check
+          title: Independently check one candidate's claims against its source
+          owner: fact-checker
+          runtime: codex
+          inputs: [reports/candidates.json, reports/constraints.json]
+          allowed_tools: [Read, Glob, Grep, WebFetch]
+          instructions:
+            - "You are checking exactly one candidate: {{candidate.id}}."
+            - Open the source behind each of its claims and decide, per claim -
+              supported, unknown, or contradicted.
+            - "Mark a claim unknown when the source simply does not say. Never
+               upgrade an unknown into a confident statement, and never invent
+               a cancellation policy or a price the page does not state."
+            - "Record whether the price is stated on the page or merely estimated."
+            - "Write ONLY reports/verified/{{candidate.id}}.json."
+          outputs:
+            - path: reports/verified/{{candidate.id}}.json
+              schema_ref: schemas/verification.schema.json
+          validators: [required_output_exists, json_parseable]
+          retry: { max_attempts: 2 }
+
+    # 4. Policy is arithmetic. The model may argue; it does not get to vote.
+    - id: rank
+      title: Apply the hard constraints and score the survivors
+      owner: coordinator
+      runtime: script
+      inputs: [reports/constraints.json, reports/candidates.json]
+      command: { cmd: python3, args: [scripts/rank_shortlist.py] }
+      outputs:
+        - path: reports/shortlist.json
+          schema_ref: schemas/shortlist.schema.json
+      validators: [required_output_exists, json_parseable]
+
+    # 5. Drafts only. The workflow stops before anything leaves the building.
+    - id: prepare
+      title: Draft the plan and the messages, then stop for approval
+      owner: coordinator
+      runtime: claude-code
+      inputs: [reports/shortlist.json, reports/constraints.json]
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - Write reports/offsite-plan.md, drafts/venue-inquiry.md, and
+          drafts/attendee-message.md.
+        - Recommend only from reports/shortlist.json. A rejected candidate may
+          be mentioned as rejected, never as an option.
+        - Carry every unverified_fields entry into the plan as an open question.
+          Do not quietly resolve one.
+        - Send nothing. These are drafts for a human to approve.
+      outputs:
+        - reports/offsite-plan.md
+        - drafts/venue-inquiry.md
+        - drafts/attendee-message.md
+      validators: [required_output_exists, non_empty_markdown]
+      requires_human_approval: true
+      review:
+        question: Approve these drafts for sending?
+        choices: [approve, revise, reject]
+        related_artifacts: [reports/offsite-plan.md, reports/shortlist.json]

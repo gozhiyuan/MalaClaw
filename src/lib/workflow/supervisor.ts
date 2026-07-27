@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { WorkflowDef } from "../schema.js";
 import type { WorkerRuntime } from "./runtimes/base.js";
-import { runFlowUnlocked } from "./engine.js";
+import { runFlowUnlocked, type RuntimeSelection } from "./engine.js";
 import { appendEvent, flowDir, readEvents, type FlowState } from "./state.js";
 import { acquireFlowLock, releaseFlowLock } from "./lock.js";
 
@@ -19,7 +19,7 @@ import { acquireFlowLock, releaseFlowLock } from "./lock.js";
  *  This is a foreground process by design (run it under nohup/tmux/launchd
  *  if you want it detached) — MalaClaw does not install OS schedulers. */
 
-export type SuperviseOptions = {
+export type SuperviseOptions = RuntimeSelection & {
   workflow: WorkflowDef;
   workspaceDir: string;
   runtime: WorkerRuntime;
@@ -124,6 +124,8 @@ export async function superviseFlow(opts: SuperviseOptions): Promise<FlowState> 
         workflow: opts.workflow,
         workspaceDir: opts.workspaceDir,
         runtime: opts.runtime,
+        explicitRuntimeId: opts.explicitRuntimeId,
+        simulate: opts.simulate,
         lockHolder: "supervisor",
       });
 

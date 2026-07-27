@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "version",
+    "issue",
+    "patch_applied",
+    "target_tests",
+    "full_suite",
+    "unexpected_files",
+    "accepted",
+    "regressions"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "issue": {
+      "type": "string",
+      "pattern": "^BUG-[0-9]+$"
+    },
+    "patch_applied": {
+      "type": "boolean"
+    },
+    "target_tests": {
+      "enum": [
+        "passed",
+        "failed",
+        "not_run",
+        "none_declared"
+      ]
+    },
+    "full_suite": {
+      "enum": [
+        "passed",
+        "failed",
+        "not_run"
+      ]
+    },
+    "unexpected_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "accepted": {
+      "type": "boolean"
+    },
+    "detail": {
+      "type": "string"
+    },
+    "regressions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

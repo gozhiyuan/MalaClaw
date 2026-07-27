@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "issues": [
+    { "id": "BUG-101", "title": "Config file should override environment defaults", "reported_by": "platform-team" },
+    { "id": "BUG-102", "title": "Pagination skips the final result", "reported_by": "search-team" },
+    { "id": "BUG-103", "title": "Retry logic performs one extra attempt", "reported_by": "sre" }
+  ]
+}

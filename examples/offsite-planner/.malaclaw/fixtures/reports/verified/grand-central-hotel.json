@@ -1,0 +1,2 @@
+{ "version": 1, "id": "grand-central-hotel", "price_basis": "stated", "claims": [
+  { "claim": "Six private meeting rooms", "status": "supported", "evidence": "Facts list states six private meeting rooms." } ] }

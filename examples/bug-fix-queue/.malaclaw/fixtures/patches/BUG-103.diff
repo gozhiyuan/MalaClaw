@@ -1,0 +1,12 @@
+diff --git a/src/retry.py b/src/retry.py
+--- a/src/retry.py
++++ b/src/retry.py
+@@ -12,7 +12,7 @@ def call_with_retry(operation, max_attempts):
+     the operation is invoked at most three times.
+     """
+     if max_attempts < 1:
+-        raise ValueError("max_attempts must be >= 1")
++        raise ValueError("max_attempts must be a positive integer")
+     attempt = 0
+     last_error = None
+     while attempt <= max_attempts:

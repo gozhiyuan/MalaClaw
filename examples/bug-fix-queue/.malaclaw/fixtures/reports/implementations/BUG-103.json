@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "issue": "BUG-103",
+  "changed_files": ["src/retry.py"],
+  "summary": "Clarify the max_attempts validation message for operators."
+}

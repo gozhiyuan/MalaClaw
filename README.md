@@ -1,351 +1,535 @@
-# MalaClaw
+<div align="center">
+  <img src="docs/images/malaclaw-logo.png" alt="MalaClaw" width="820">
+</div>
 
-## Agent skills
+<div align="center">
+  <p><b>🦞 A durable orchestration layer for tool-using agents.</b></p>
+  <h3>One agent finds. Another agent reasons. A script checks.<br>A human decides. MalaClaw remembers.</h3>
+  <p>Claude Code, Codex, and OpenClaw-style assistants already have skills, MCP servers, web search, browsers,
+  shells, and your subscription. What they don't have is a system of record. MalaClaw supplies one: write a single
+  <code>malaclaw.yaml</code> and get a resumable workflow that decides <b>which worker runs next, what evidence it
+  must produce, how that output is validated, when retries stop, and which actions need a human.</b></p>
+  <p>Close your laptop mid-run. Nothing is lost — no agent session is the source of truth.</p>
+  <p><i>Named after 麻辣小龙虾 — mala crayfish. Numbing-spicy, and you work through it one claw at a time.</i></p>
+</div>
 
-For Claude Code, install the `malaclaw-skills` plugin from this repository. For
-Codex, Cursor, and compatible skill clients: `npx skills add gozhiyuan/MalaClaw`.
-The first-party instruction packages cover workflow selection, workflow design,
-validators, flow operations, and bounded research delegation. A workflow's
-`skills: [skills/.../SKILL.md]` field injects that document into a worker prompt;
-it never grants tools or runs code. Tool access remains an explicit
-`allowed_tools`/runtime contract.
+<p align="center">
+  <a href="#-what-is-malaclaw">What is MalaClaw</a> |
+  <a href="#-key-applications">Key Applications</a> |
+  <a href="#-quick-start">Quick Start</a> |
+  <a href="#-beyond-coding">Beyond Coding</a> |
+  <a href="docs/use-cases.md">Workflow Gallery ↗</a> |
+  <a href="#-let-an-agent-write-it">Let an Agent Write It</a> |
+  <a href="#-why-malaclaw">Why MalaClaw</a> |
+  <a href="#-core-concepts">Core Concepts</a> |
+  <a href="#-worker-runtimes">Worker Runtimes</a> |
+  <a href="#-dashboard">Dashboard</a> |
+  <a href="#-authoring">Authoring</a> |
+  <a href="#-commands">Commands</a> |
+  <a href="#-repository-layout">Repository Layout</a> |
+  <a href="#-documentation">Documentation</a>
+</p>
 
-MalaClaw is a workflow and runtime control plane for long-running multi-agent
-projects.
+---
 
-It turns a project-local `malaclaw.yaml` into a resumable flow with file-backed
-state, approval gates, validators, bounded retries, foreach fanout, loop
-groups, and pluggable workers such as Claude Code, Codex, deterministic
-scripts, and OpenAI-compatible chat servers.
+## 🦞 What is MalaClaw
 
-The first flagship application is
-[MrMaLiang](https://github.com/gozhiyuan/MrMaLiang): an evidence-first monorepo
-for long-form writing and computational research whose public `maliang` CLI
-compiles a project into a `malaclaw.yaml` workflow and delegates all durable
-execution to MalaClaw. Its internal components — LongWrite (writing) and
-LongExperiment (controlled experiments) — use MalaClaw for orchestration and
-worker runtime dispatch.
+MalaClaw is **not another agent.** It is the thing that keeps agents honest over long horizons.
 
-## What It Is
+Codex and Claude Code already bring file editing, shell access, skills, MCP servers, and your subscription. What
+they don't bring is durability: a crashed terminal loses the run, nothing enforces that a claimed artifact exists,
+and there is no gate between "the model said it's done" and "it's done."
 
-MalaClaw has one durable surface: the project-local workflow contract. Worker
-runtimes execute individual workflow units (`dry-run`, `script`, `claude-code`,
-`codex`, API runtimes, and `remote-job`); they are not project provisioners.
+MalaClaw supplies that layer and nothing more:
 
-## Why use MalaClaw
+- **`malaclaw.yaml` is the only contract.** A strict [Zod](https://zod.dev)-validated IR of stages, artifacts,
+  owners, runtimes, validators, and limits. The SDK and dashboard *emit* this file — nothing keeps a second copy
+  of the graph.
+- **Bounded control flow.** Ordered stages, `foreach` fan-out, `loop` rounds with a stop condition, allowlisted
+  `action_dispatch`. No unbounded construct exists: a loop without `max_rounds` will not compile.
+- **File-backed state.** Units, attempts, approvals, usage, events, logs, and checkpoints live under `.malaclaw/`.
+  No database, no daemon — the audit story is "read the files."
+- **Scripts certify what models propose.** Declared outputs are the contract. Validators and JSON Schema run after
+  every worker, and failures become structured findings in the retry prompt.
+- **Approvals are data, not a boolean.** A gate asks a question with choices and a response schema; answers persist
+  as immutable artifacts.
+- **Remote jobs survive restarts.** `submit → status → collect → cancel` with a persisted handle, so a multi-hour
+  GPU run outlives the process that launched it.
 
-MalaClaw sits **above** an agent harness; it does not try to replace the
-judgment, code-editing, or tool-use abilities of Codex, Claude Code, Kimi-style
-swarm harnesses, or a role-oriented framework such as CrewAI. It makes their
-work a bounded, resumable, and inspectable part of a larger project.
+One division explains most of the design: **a harness worker makes the judgment; a script enforces the contract.**
+That is why validators and release gates are code, never prompts.
 
-| Approach | Best when | Choose MalaClaw when |
-| --- | --- | --- |
-| A direct Codex or Claude Code session | One person is interactively solving a bounded coding or analysis task. | The task has multiple dependent stages, needs a durable restart point, or needs explicit checks before a result is accepted. |
-| A native multi-agent/swarm harness (including Kimi-style swarms) | Fast, open-ended exploration and synthesis inside a single harness session. | Delegated work must fit a declared stage boundary with persisted prompts, logs, artifacts, quotas, cancellation, and review gates. MalaClaw can run the harness as the worker for that stage. |
-| CrewAI or another agent-framework application | You are building an application whose agents, tools, and control loop live in that framework's process. | You need a project-local YAML contract, CLI-harness workers, deterministic scripts, external batch/GPU jobs, and durable file-backed state independent of one framework process. |
-| MalaClaw | A long-running project needs model judgment *and* deterministic operational controls. | Use it for reviewed research programs, release pipelines, migrations, audits, and remote experiments where retries, lineage, approval, and restart behavior matter. |
+## 🤔 Why MalaClaw
 
-In practical terms, let a harness decide an intellectual move; let MalaClaw
-decide whether that move is allowed to run, what it may consume or produce, how
-it is validated, and how it resumes after interruption. A workflow can mix
-agentic stages with ordinary scripts and `remote-job` adapters, so the weakest
-link does not become an untracked shell session.
+<div align="center">
+  <img src="docs/images/why-malaclaw.png" alt="MalaClaw" width="820">
+</div>
 
-### When not to use it
+### It builds on what you already have
 
-Do not add MalaClaw just to run one interactive prompt or a short local script.
-Start with Codex, Claude Code, or your usual tool when there is no meaningful
-state, approval, validation, or recovery boundary. Introduce MalaClaw when the
-work becomes a project that another operator must be able to inspect, pause,
-resume, or trust.
+**MalaClaw composes your agents, subagents, skills, tools, MCP servers, and schedulers. It replaces none of them.**
 
-## Feature Highlights
-
-| Area | What it gives you |
+| You already have | MalaClaw adds |
 | --- | --- |
-| Workflow manifests | Declarative `workflow:` stages with owners, inputs, outputs, tools, validators, approvals, foreach item pipelines, loop groups, and runtime/model overrides. |
-| Flow engine | Resumable execution with `.malaclaw/flow/state.json`, event logs, checkpoints, retry handling, approval queues, and blocker reports. |
-| Worker runtimes | `dry-run`, `script`, `claude-code`, `codex`, `openai-compatible`/`openai-api`, `ollama`, `anthropic-api`, `gemini-api`, and `remote-job`. |
-| Remote jobs & supervision | `remote-job` bridges workspace-owned external adapters; `flow supervise` retries blockers with backoff and polls approvals (never auto-approves); `flow operator-brief` prints a provider-neutral status brief. |
-| Runtime checks | `malaclaw flow runtimes` checks worker availability without spending model quota. |
-| Runtime smoke/eval | `malaclaw flow smoke-runtime --runtime <id>` runs a one-stage workflow and writes a Markdown report. |
-| Deterministic tools | `script` stages run structured commands without shell interpolation. |
+| **Claude Code / Codex** | They stay the workers, with your subscription, sandbox, and permissions |
+| **Subagents** | They still run inside a stage; MalaClaw adds a durable boundary around it, so a crash resumes at the stage rather than the conversation |
+| **Skills** | A stage's `skills:` field injects your existing documents into the worker's prompt |
+| **Tools & MCP servers** | Untouched. `allowed_tools` only declares which ones a stage may reach |
+| **Schedule / loop / goal wrappers** | Point them at `malaclaw flow continue` — they decide *when*, MalaClaw knows *what is left* |
 
-## Quick Start
+That last row is the crux. A `--loop` wrapper re-issues a prompt and has no idea what already finished. MalaClaw
+does, so retrying is cheap and interrupting is safe.
+
+### Compared with the alternatives
+
+| Approach | Great at | Falls short when |
+| --- | --- | --- |
+| **Codex / Claude Code alone** | Work you supervise in one sitting | The session dies and the run is gone |
+| **Subagents** | Parallel exploration sharing the parent's context | A sub-result must survive a crash or be independently verified — its output is a message, not an artifact |
+| **Skills / plugins** | Teaching an agent *how* to do something | You must enforce that it *did*; guidance cannot fail a release gate |
+| **Loop, cron, or "goal" wrappers** | Repeating a prompt on a schedule | Retries redo finished work, and a failure is a log line rather than a classified outcome |
+| **Kimi Agent Swarm** | Wide exploration a human reviews afterwards | You need reproducibility, budget ceilings, or an audit trail |
+| **CrewAI** | Python apps with in-process agent delegation | You want harnesses as workers, multi-day runs, or artifacts as the audit interface |
+| **MalaClaw** | Long, multi-step work where scripts certify what models claim | It's a one-off you'll review yourself |
+
+Concretely:
+
+- *"Refactor this module and explain it."* → **Codex directly.**
+- *"Explore three approaches and summarise."* → **subagents.** You're reviewing the answer right now.
+- *"Always write commits this way."* → **a skill.** Guidance, not a gate.
+- *"Check the deploy every 5 minutes."* → **cron.** No artifact contract to enforce.
+- *"Work a queue of 30 bug reports overnight; each fix must pass its tests before I see it."* → **MalaClaw.**
+- *"Research 40 vendors, have a second agent check every claim, reject anything over budget, then draft the emails
+  for me to approve."* → **MalaClaw.**
+- *"Run 40 GPU trials over three days and emit a manifest a paper can cite."* → **MalaClaw.**
+
+Reach for MalaClaw when the work **runs longer than one sitting**, has **steps that must not redo each other**, and
+makes claims where **being wrong costs more than declaring a workflow.**
+
+## 🚀 Key Applications
+
+MalaClaw is the runtime. The interesting things are built *on* it.
+
+### 📄 MrMaLiang — evidence-first research papers
+
+[MrMaLiang](https://github.com/gozhiyuan/MrMaLiang) compiles scholarly writing and computational research contracts
+into MalaClaw workflows. It owns scientific meaning; MalaClaw owns execution.
+
+- **📚 Long survey papers.** Literature recall across arXiv / Semantic Scholar / OpenAlex / DBLP / Crossref, semantic
+  screening, full-text evidence packets with exact locators, a citation ledger, outline review, drafting, adversarial
+  review rounds, LaTeX/PDF, and deterministic release gates. Comparable in spirit to AutoResearch V2 — with the
+  difference that every claim must resolve to a verified locator or the corpus gate stops the run.
+  <br><sub>📝 *Write-up coming to [gozhiyuan.github.io](https://gozhiyuan.github.io) — link TBD*</sub>
+- **🧬 Autonomous experiments.** A bounded champion/candidate search: propose → critique → materialize an immutable
+  candidate commit → verify against a mutation policy → execute on GPU → audit → promote or record a dead end.
+  Verified end to end on a nanochat-style optimization target.
+  <br><sub>📝 *Write-up — link TBD*</sub>
+- **🔬 Paper reproduction.** Claim-by-claim reproduction with anchored claims, artifact-availability audits, and
+  verdicts that distinguish exact from reduced-scale, mechanism-only, and blocked — aimed at challenges like the
+  ICML agent reproduction track.
+  <br><sub>📝 *Write-up — link TBD*</sub>
+
+### 🏁 Verified flagship runs
+
+Real runs, not demos. Highlights from the most recent verification pass:
+
+| Run | What it proved |
+| --- | --- |
+| **Modal GPU smoke** | Real `submit → status → collect → cancel` on an NVIDIA A10 / CUDA 12.8 sandbox against a pinned revision |
+| **Bounded optimization pilot** | A real search: baseline `1.536` → champion `1.344`, with two tied candidates correctly recorded as dead ends |
+| **Harness-native crew** | One durable unit running researcher / critic / synthesizer, returning a schema-valid synthesis |
+| **Live survey** | 33 stages on live providers — then the corpus gate *correctly refused* to draft on one evidence-backed source |
+
+That last row is the point. A run that stops because a gate held is a successful run.
+
+## ⚡ Quick Start
+
+**Requires Node.js 22+** (the CLI strips TypeScript natively).
 
 ```bash
-npm install
-npm run build
-npm test
-
-# Optional dashboard assets for source checkout or npm publishing:
-cd dashboard
-npm install
-npm run build
-npm test
+git clone https://github.com/gozhiyuan/MalaClaw && cd MalaClaw
+npm install && npm run build && npm link
+malaclaw flow runtimes          # which workers your machine actually has
 ```
 
-## Distribution
+### 🐛 The overnight bug-fix queue
 
-MalaClaw is currently distributed from source checkouts and verified `npm pack`
-tarballs; it is not published to the public npm registry. `npm run
-smoke:package` installs the packed artifact and, when the sibling MrMaLiang
-checkout is present, packs LongWrite and its shared research-protocol dependency
-locally as well. This keeps release verification independent of unpublished
-registry packages.
-
-Check worker runtime availability:
-
-```bash
-node dist/cli.js flow runtimes
-node dist/cli.js flow runtimes --runtime codex
-```
-
-Run no-cost and real-runtime smoke checks:
-
-```bash
-node dist/cli.js flow smoke-runtime --runtime dry-run --cleanup
-node dist/cli.js flow smoke-runtime --runtime codex --cleanup
-```
-
-The smoke command writes reports like:
+A complete example ships in [`examples/bug-fix-queue/`](examples/bug-fix-queue): a small Python repository with
+three real bugs, repaired by two different agents and certified by a script. **Python standard library only** — no
+dataset, no service, no cloud account, no JavaScript.
 
 ```text
-reports/runtime-smoke-codex-<timestamp>.md
+inspect ──▶ plan ──▶ repair × 3 ──▶ verify × 3 ──▶ release
+script      Claude   Codex          script         Claude + human
+evidence    root     one bounded    independent    merge order
+first       causes   unit per bug   re-measurement + approval
 ```
 
-## Current workflow examples
+| Issue | Symptom | Real cause |
+| --- | --- | --- |
+| `BUG-101` | Config file should override environment defaults | environment applied *after* the file |
+| `BUG-102` | Pagination skips the final result | loop guard requires a full page to remain |
+| `BUG-103` | Retry performs one extra attempt | `while attempt <= max_attempts` on a total budget |
 
-Start new Claude Code/Codex projects from the durable-flow examples in
-[`examples/`](./examples/), not from the older team-provisioning cards. The
-examples are safe to validate and dry-run first, then you select a live harness
-only after inspecting the resulting flow contract:
+**Rehearse the whole thing for free.** `--simulate` serves every agent stage from `dry-run` while `script` stages
+really execute — so this is not a hollow state-machine walk. `inspect` genuinely runs the suite, and `verify`
+genuinely applies patches to a clean copy and re-measures:
 
 ```bash
-cp -R examples/workflows/repository-survey /tmp/repository-survey
-cd /tmp/repository-survey
+cd examples/bug-fix-queue
 malaclaw validate
-malaclaw flow run --runtime dry-run
-malaclaw flow run --reset --runtime codex       # or --runtime claude-code
+malaclaw flow run --simulate
+malaclaw flow respond approve-plan-001 --outcome approve --choice approve
+malaclaw flow continue --simulate
 ```
 
-Available examples cover a reviewed repository survey, a reviewed code-change
-pipeline, a bounded harness-native research crew, and typed SDK/module
-composition. See [`examples/README.md`](./examples/README.md) for their
-contracts and safety notes.
+```text
+✓ inspect                    ✓ repair.patch[BUG-101]      ✓ verify.certify[BUG-101]
+✓ plan                       ✓ repair.patch[BUG-102]      ✓ verify.certify[BUG-102]
+✓ release                    ✓ repair.patch[BUG-103]      ✓ verify.certify[BUG-103]
 
-## Minimal workflow
+BUG-101: accepted=True   BUG-102: accepted=True   BUG-103: accepted=False
+   └─ acceptance tests still failing: tests.test_retry…
+⏸ approval required: approve-release-001
+Σ tokens: 0
+```
 
-Add a `workflow:` block to `malaclaw.yaml`:
+Two issues ready, one blocked with a precise reason, and a human gate before anything merges. Then run it for real:
+
+```bash
+malaclaw flow run --reset       # plan → Claude Code, repair → Codex
+```
+
+### What this shows that a single agent session cannot
+
+A Codex or Claude Code loop can probably fix three toy bugs. **That is not the differentiator.** Picture the same
+queue with thirty issues running overnight: some repairs pass, some fail their tests, some need another attempt,
+some conflict, and the process dies partway through. Every result still has to stay attributable to its issue, and
+a human should approve the final *set* — not every individual tool call.
+
+- 🧩 **One bounded unit per issue.** Each gets its own attempts, prompt, log, and output contract. Die after two
+  repairs and MalaClaw resumes at the third rather than asking an agent to reconstruct the session.
+- 🧾 **The verifier never trusts the fixer.** Codex writes an implementation report; the script ignores it and
+  re-runs the tests itself on a pristine tree.
+- 📉 **It checks for regressions, not perfection.** Each patch is verified against a tree that still contains its
+  sibling bugs, so "the whole suite must be green" would make any single fix impossible to accept. The real
+  question is whether the patch broke something that worked.
+- 🧯 **A failed fix is data, not a crash.** `"accepted": false` is a verdict, which is why one blocked issue does
+  not stop the other two from reaching release.
+- ✋ **`release` reviews evidence it did not produce**, then stops for a human.
+
+> Codex knows how to fix code. Claude knows how to investigate and review it.
+> **MalaClaw owns the queue, the checkpoints, the contracts, the retries, the verification, and the approval boundary.**
+
+### 🔒 Pinned vs. steerable runtimes
+
+A stage's own `runtime:` is a contract, not a default — it outranks the `--runtime` flag, so `verify` can never be
+sent to a model by accident. That is also why `--simulate` exists: it is the one switch that stands in for pinned
+agent stages, and it only ever downgrades. A rehearsal cannot start spending.
 
 ```yaml
-version: 1
-project:
-  id: mini-survey
-  name: Mini Survey
-  attached_agents: [writer]
-workflow:
-  runtime_policy:
-    primary: dry-run
-  stages:
-    - id: outline
-      owner: writer
-      outputs:
-        - outline.md
-      validators:
-        - required_output_exists
-        - non_empty_markdown
-      requires_human_approval: true
-    - id: draft
-      owner: writer
-      inputs:
-        - outline.md
-      outputs:
-        - draft.md
-      runtime: codex
-      validators:
-        - required_output_exists
-        - non_empty_markdown
+- id: plan
+  runtime: claude-code     # pinned: investigation
+- id: repair
+  runtime: codex           # pinned: implementation
+- id: verify
+  runtime: script          # pinned: nothing may promote this to a model
 ```
 
-Run it:
+## 🌍 Beyond Coding
 
-```bash
-malaclaw validate
-malaclaw flow run --runtime dry-run
-malaclaw flow status
-malaclaw flow approve approve-outline-001
-malaclaw flow run --runtime codex
-```
+MalaClaw is **not** mainly a way to make Claude and Codex collaborate on code. Those harnesses already reach web
+search, MCP servers, browsers, mail, calendars, and databases — so anything they can *do*, MalaClaw can *sequence,
+verify, and gate.* The [workflow gallery](docs/use-cases.md) catalogues **68 workflows** built on that idea, from
+vendor selection to incident postmortems to regulatory monitoring.
 
-## Worker Runtimes
-
-| Runtime | Use When | Notes |
-| --- | --- | --- |
-| `dry-run` | Tests, CI, contract checks | Writes placeholder artifacts; no model cost. |
-| `script` | Deterministic tools and data preparation | Runs structured `cmd` + `args`; no shell interpolation. |
-| `claude-code` | Real Claude Code headless work | Uses `claude -p`; model comes from stage `model:` or Claude CLI default. |
-| `codex` | Real Codex headless work | Uses `codex exec`; suitable for file-editing stages. |
-| `openai-compatible` | Cheap/local single-output text stages | Calls `/chat/completions`; writes one response into one concrete output. Can expose one declared stage `command` as a tool. |
-| `openai-api` | Alias for hosted OpenAI-compatible use | Uses the same runtime implementation as `openai-compatible`. |
-| `ollama` | Free local single-output text stages | `openai-compatible` preset for `http://127.0.0.1:11434/v1`. |
-| `anthropic-api` | Hosted Claude single-output text stages | Anthropic Messages API; needs `ANTHROPIC_API_KEY`. |
-| `gemini-api` | Hosted Gemini single-output text stages | `generateContent` API; needs `GEMINI_API_KEY`. |
-| `remote-job` | Long-running external jobs (remote GPUs, batch queues) | Bridges to a workspace-owned adapter via one JSON request/response (`submit`/`status`/`collect`/`cancel`); the engine owns the persisted job handle, and provider credentials never enter state or telemetry. |
-
-API runtime environment variables:
-
-```bash
-# openai-compatible / openai-api
-export MALACLAW_OPENAI_BASE_URL=http://127.0.0.1:11434/v1
-export MALACLAW_OPENAI_API_KEY=...
-export MALACLAW_OPENAI_MODEL=...
-
-# ollama alias
-export MALACLAW_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
-export MALACLAW_OLLAMA_MODEL=llama3.1:8b
-
-# anthropic-api / gemini-api
-export MALACLAW_ANTHROPIC_API_KEY=...   # or ANTHROPIC_API_KEY
-export MALACLAW_ANTHROPIC_MODEL=claude-sonnet-5
-export MALACLAW_GEMINI_API_KEY=...      # or GEMINI_API_KEY / GOOGLE_API_KEY
-export MALACLAW_GEMINI_MODEL=gemini-2.5-flash
-```
-
-For local servers, `MALACLAW_OPENAI_API_KEY` is optional when the base URL is
-localhost. See [docs/workflow-runtime.md](./docs/workflow-runtime.md) for
-choosing between single-shot API runtimes and agentic CLI harnesses, model
-tiers, budget approval gates, and the runtime capability rules that constrain
-workflow YAML fields such as `outputs`, `command`, `allowed_tools`, and
-`skills`.
-
-## MrMaLiang Relationship
-
-[MrMaLiang](https://github.com/gozhiyuan/MrMaLiang) is the application layer;
-MalaClaw is the runtime layer. Its public `maliang` CLI compiles a project into a
-`malaclaw.yaml` workflow and hands execution to MalaClaw. LongWrite (writing) and
-LongExperiment (controlled experiments) are its internal components.
+The second shipped example, [`examples/offsite-planner/`](examples/offsite-planner), has nothing to do with
+programming: **plan a team offsite in five stages.**
 
 ```text
-MrMaLiang project (paper.survey / paper.empirical / novel / technical-book)
-  -> maliang init
-  -> longwrite.yaml + malaclaw.yaml
-  -> malaclaw validate
-  -> malaclaw flow run
-  -> artifacts, reviews, reports, approvals
+scope  ──▶  discover  ──▶  verify × N  ──▶  rank  ──▶  prepare
+script      Claude        Codex           script      Claude + human
+freeze      search        independently   enforce     draft plan
+constraints venues        check claims    the rules   and messages
 ```
 
-MalaClaw deliberately does not own application-specific concepts such as citation
-plans, novel bibles, manuscript validation, or experiment audits. It owns generic
-workflow execution: state, retries, approvals, validators, loops, and runtime
-dispatch.
-
-For MrMaLiang's full manual research flagship — installation, dashboard setup,
-worker credentials, optional research/image API keys, approvals, quota
-supervision, and release artifacts — see the Agentic Survey Flagship Guide in the
-[MrMaLiang](https://github.com/gozhiyuan/MrMaLiang) repository.
-
-## Useful Commands
+It ships eight local HTML listings, so fixture mode needs **no accounts, no MCP setup, no paid APIs, and no
+network**:
 
 ```bash
-# workflow engine
-malaclaw validate
-malaclaw flow run
-malaclaw flow status
-malaclaw flow approve <approval-id>
-malaclaw flow report
+cd examples/offsite-planner
+malaclaw flow run --simulate
+```
+
+```text
+✓ garden-table        score 86  $  696
+✓ headlands-hike      score 78  $  540
+✓ harbor-view-hotel   score 51  $3,780  unverified: ['Rooms available on the requested dates']
+
+✗ mission-loft-hotel  verification contradicted: Private meeting room included
+✗ grand-central-hotel projected total $7,110 exceeds the hotel budget of $4,400
+✗ pier-grill          verification contradicted: Extensive vegetarian menu
+✗ bay-sail            projected total $1,850 exceeds the activity budget of $960
+```
+
+That output *is* the argument. Two candidates were caught overselling — the researcher claimed a private meeting
+room and an extensive vegetarian menu; the fact-checker opened the same pages and found a co-working lounge and
+*limited* vegetarian options. Two more were rejected on arithmetic nobody can argue with. And the recommended
+hotel carries an **open question** forward, because the listing never published availability and nothing was
+allowed to quietly resolve it into confidence.
+
+> Claude discovers. Codex challenges. Scripts enforce. Humans authorize. **MalaClaw remembers.**
+
+In live mode you swap fixtures for real web tools. MalaClaw never implements search, mail, or a browser — those
+belong to the worker runtime. The workflow only declares that a stage is *allowed* to use them.
+
+### The shape almost everything shares
+
+```text
+collect evidence  →  an agent interprets it  →  another worker challenges it
+                  →  a script validates it   →  a human authorises the consequential action
+```
+
+The middle three steps are what a single agent session cannot do honestly, because the same actor would be
+producing the evidence, judging it, and deciding what to do about it.
+
+That skeleton transfers almost mechanically — to vendor selection, contract review, incident postmortems, RFP
+responses, newsletter production, insurance claims, regulatory monitoring, hiring pipelines, and more.
+**[📖 The workflow gallery](docs/use-cases.md) catalogues 68 of them**, with the six that generalise furthest
+called out.
+
+## 🧩 Let an Agent Write It
+
+You do not have to hand-write any of the above. Install the skills and your coding agent authors the workflow
+for you — with the artifact contracts, bounded limits, and approval gates already in place:
+
+```bash
+# Claude Code
+/plugin marketplace add gozhiyuan/MalaClaw
+/plugin install malaclaw-skills
+
+# Cursor, Codex, and compatible skill clients
+npx skills add gozhiyuan/MalaClaw
+```
+
+| Skill | Ask it for |
+| --- | --- |
+| `malaclaw-getting-started` | "Is this even a workflow, or just an agent task?" |
+| `design-workflow` | "Turn this process into stages, artifacts, and gates." |
+| `design-validator` | "Make this check deterministic and fail closed." |
+| `operate-flow` | "This run is stuck — what do I actually run?" |
+| `research-team` | "Delegate this investigation with a bounded budget." |
+
+A skill is **injected guidance, never granted capability.** A stage's `skills:` field renders the document into
+that worker's prompt; it does not run code or hand out tools. Tool access stays an explicit `allowed_tools` and
+runtime contract, so a skill can never widen a stage's blast radius.
+
+
+## 🧱 Core Concepts
+
+**Four unit types, all bounded**
+
+| Type | What it is | Bounded by |
+| --- | --- | --- |
+| `stage` | One unit of work by one owner | `retry.max_attempts` |
+| `foreach` | Fan-out over a declared item list | `max_parallel` |
+| `loop` | Repeat until a metric threshold | `max_rounds` + `stop_when` |
+| `action_dispatch` | A planner picks from an allowlisted catalog | `max_actions` |
+
+**Artifacts are the contract.** A stage declares `inputs` and `outputs` as paths and succeeds only if its declared
+outputs exist and pass validation. An output can carry a JSON Schema:
+
+```yaml
+outputs:
+  - draft.md
+  - path: reports/scorecard.json
+    schema_ref: schemas/scorecard.schema.json
+```
+
+Schema violations become structured findings injected into the retry prompt — the worker is told which field was
+wrong, not merely "try again."
+
+**Durable state on disk**
+
+```text
+.malaclaw/flow/
+  state.json        # units, attempts, approvals, usage — the source of truth
+  events.jsonl      # append-only ordered history
+  control.json      # operator intent: pause / cancel
+  lock.json         # single-writer guard
+  supervisor.json   # backoff state for quota blockers
+  prompts/  logs/  checkpoints/  artifacts/
+reports/
+  failures.ndjson   # classified failures
+```
+
+> ⚠️ **Stage IDs are keys, not labels.** A stage ID is the unit key in `state.json`, the prompt and log filename, and
+> the approval ID. Renaming a stage orphans the durable state of every in-flight run.
+
+**Operator verbs**
+
+| Command | Effect |
+| --- | --- |
+| `flow run` / `continue` | Advance from wherever state left off |
+| `flow pause` / `resume` | Set operator intent in `control.json` |
+| `flow retry` | Re-run failed units only |
+| `flow reopen` | Reset a stage *and everything downstream* |
+| `flow migrate` | Apply an edited workflow to an existing run |
+| `flow fork` | Branch into a new workspace with recorded provenance |
+| `flow recover-orphan` | Reclaim a run whose process died holding the lock |
+
+**Reopen is not fork.** Reopen mutates this run; fork creates an independent workspace with a recorded parent —
+which is how you try a different runtime without destroying the original.
+
+## 🔌 Worker Runtimes
+
+A `WorkerRuntime` runs one unit and returns. MalaClaw never re-implements a harness.
+
+| Runtime | Use for |
+| --- | --- |
+| `dry-run` | Rehearse the whole engine — state, gates, validators — with no spend |
+| `script` | Deterministic commands; the default for anything verifiable |
+| `codex` · `claude-code` | Multi-file agent work with native tools, skills, MCP, and your subscription |
+| `openai-api` · `anthropic-api` · `gemini-api` · `ollama` · `openai-compatible` | Bounded single-output API calls |
+| `remote-job` | Durable submit/status/collect/cancel against an external compute adapter |
+
+```bash
+malaclaw flow runtimes                             # availability + capabilities
+malaclaw flow smoke-runtime --runtime codex        # one cheap end-to-end check
+malaclaw flow run --simulate                       # rehearse a pinned workflow, free
+```
+
+Always rehearse before spending. `--simulate` stands in for every model, API, and remote-job unit — including
+stages pinned to `codex` or `claude-code` — while `script` units still execute, so validators, gates, and
+artifact contracts are all exercised for real. It only ever downgrades: a rehearsal cannot start spending.
+
+## 📊 Dashboard
+
+```bash
+malaclaw dashboard                                 # http://127.0.0.1:3456
+malaclaw dashboard --auth-token "$TOKEN"           # required for any non-loopback bind
+```
+
+| Route | Answers |
+| --- | --- |
+| `/` | What's running, blocked, or waiting on me? |
+| `/runs`, `/runs/:id` | Graph or timeline, unit inspector, artifacts, raw state |
+| `/reviews` | Every pending approval across all projects |
+| `/artifacts` | Declared outputs, previews, attempt-to-attempt diffs |
+| `/experiments` | Lineage, champion path, dead ends, compute, authorization lease |
+| `/studio` | Read the compiled graph; edit YAML behind a save preflight |
+
+The dashboard is a **projection**, not a second control plane: it reads the same files the CLI does, and every
+mutating button maps to a CLI operation. Read [`docs/remote-access.md`](docs/remote-access.md) before exposing it.
+
+## ✍️ Authoring
+
+Hand-written YAML is the default and stays readable. Reach for the SDK when the graph varies with config.
+
+```typescript
+// workflow.ts
+import { defineWorkflow, agentStage, scriptStage, humanReview } from "malaclaw/sdk";
+
+export default defineWorkflow({
+  id: "repository-report",
+  stages: [
+    // Unpinned: steered by --runtime. Owner must exist in project.attached_agents.
+    agentStage({ id: "analyze", owner: "architect",
+                 outputs: ["reports/architecture.json"] }),
+    // Defaults the owner to `reviewer` and sets requires_human_approval.
+    humanReview({ id: "approve", inputs: ["reports/architecture.json"] }),
+    // Pins runtime: script and defaults the owner to `automation`.
+    scriptStage({ id: "publish", command: ["node", "scripts/publish.mjs"],
+                  outputs: ["build/report.pdf"] }),
+  ],
+});
+```
+
+```bash
+malaclaw compile workflow.ts --output malaclaw.yaml
+malaclaw scaffold workflow my-pipeline     # also: module | validator | python-module
+```
+
+> ℹ️ `compile` executes the authoring file as trusted local code. It never starts a workflow, and generated scaffolds
+> default to `dry-run`.
+
+Reusable **modules** (`defineModule`, `useModule`) expand at compile time, so the engine only ever sees ordinary
+validated stages. A schema-derived **Python SDK** in `python/` emits the identical IR from the same exported JSON
+Schema.
+
+## 🛠️ Commands
+
+```bash
+# author and check
+malaclaw validate                       # strict schema + semantics + capability preflight
+malaclaw compile workflow.ts            # SDK -> malaclaw.yaml
+malaclaw scaffold workflow my-pipeline  # kind: workflow|module|validator|python-module
+
+# run and steer
+malaclaw flow run --simulate            # rehearse: agents simulated, scripts real
+malaclaw flow continue --runtime codex
+malaclaw flow status | report | operator-brief
+malaclaw flow pause | resume | cancel | retry
+malaclaw flow reopen <stage> | migrate | fork
+malaclaw flow recover-orphan --yes
+
+# review
 malaclaw flow review --batch
-malaclaw flow continue
-malaclaw flow reopen <stage-id>
-malaclaw flow operator-brief
-malaclaw flow supervise
+malaclaw flow approve <approval-id>
+malaclaw flow respond <approval-id> --file response.json
+
+# runtimes and dashboard
 malaclaw flow runtimes
 malaclaw flow smoke-runtime --runtime codex
-
-# dashboard
 malaclaw dashboard
 ```
 
-The dashboard binds to `127.0.0.1` by default. Use `--host 0.0.0.0` only when
-you intentionally want LAN access, and pair it with `--auth-token <token>` when
-other machines can reach the port.
-
-The dashboard includes a Flow monitor for active workflow runs and supports
-product-specific extensions. MrMaLiang's LongWrite component is the first alpha
-extension, but it is not a core dashboard dependency: it owns its routes and
-product tab under `MrMaLiang/packages/longwrite/dashboard-extension`.
-
-When the MalaClaw dashboard is built from a checkout that has
-`../MrMaLiang`, the LongWrite client tab is included in the built
-dashboard. Standalone MalaClaw builds omit downstream client tabs and still
-serve the core Flow monitor. Server-side extension routes are loaded at runtime
-from installed modules or local files with `MALACLAW_DASHBOARD_SERVER_EXTENSIONS`
-or `~/.malaclaw/dashboard.yaml`:
-
-```yaml
-dashboard:
-  server_extensions:
-    - /path/to/MrMaLiang/packages/longwrite/dashboard-extension/dist/server/index.js
-```
-
-```bash
-export MALACLAW_DASHBOARD_SERVER_EXTENSIONS="/path/to/MrMaLiang/packages/longwrite/dashboard-extension/dist/server/index.js"
-malaclaw dashboard-extensions doctor
-malaclaw dashboard
-```
-
-## Repository Layout
+## 📁 Repository Layout
 
 ```text
-src/lib/workflow/          # workflow engine, state, validators, runtime dispatch
-src/lib/workflow/runtimes/ # dry-run, script, claude-code, codex, OpenAI-compatible
-templates/scaffold/        # SDK workflow, module, validator, and Python scaffolds
-examples/                  # current durable Claude Code/Codex workflow examples
-skills/                    # workflow instruction packages for Codex/Claude-compatible clients
-dashboard/                 # optional web dashboard
-docs/                      # current docs and archived implementation plans
+src/
+  cli.ts                    Commander entry point
+  lib/schema.ts             Canonical Zod IR — the compatibility contract
+  lib/workflow/             Validation, state, scheduling, approvals, supervision
+  lib/workflow/runtimes/    WorkerRuntime implementations
+  sdk/                      Typed authoring surface (malaclaw/sdk)
+dashboard/                  Optional Fastify + React observer and control surface
+python/                     Schema-derived Python authoring SDK
+schemas/                    Exported JSON Schema — the cross-language contract
+skills/                     Installable operator and workflow skills
+examples/                   Runnable workflow and module examples
+tests/                      Engine, SDK, and integration regression tests
+docs/                       Operator and architecture documentation
 ```
 
-## Status
+## 📚 Documentation
 
-Shipped in the 2.x line. Implemented:
+| Doc | What's in it |
+| --- | --- |
+| [`docs/getting-started.md`](docs/getting-started.md) | Canonical quickstart with copy-paste YAML |
+| [`docs/use-cases.md`](docs/use-cases.md) | Workflow gallery — 68 use cases across seven domains |
+| [`docs/how-it-works.md`](docs/how-it-works.md) | Architecture, validators, artifact contracts, approvals |
+| [`docs/workflow-runtime.md`](docs/workflow-runtime.md) | Deep reference on runtimes and unit semantics |
+| [`docs/sdk.md`](docs/sdk.md) | Typed authoring and module composition |
+| [`docs/workflow-ir.md`](docs/workflow-ir.md) | IR versioning — what requires migrate / reopen / reset |
+| [`docs/remote-access.md`](docs/remote-access.md) | Binding, tokens, and safe remote exposure |
+| [`docs/crew-level1-evaluation.md`](docs/crew-level1-evaluation.md) | Measured harness-native crew evaluation |
+| [`AGENTS.md`](AGENTS.md) | Single source of truth for coding agents contributing here |
 
-- strict workflow schema and semantic validation,
-- file-backed flow state and event logs,
-- ordered stages and foreach item pipelines,
-- approval gates and batch review,
-- retries, blocker reports, and validation reports,
-- bounded revision loops with `max_rounds` + `stop_when`,
-- multi-stage loop groups such as `review -> route -> revise -> rebuild`,
-- real worker runtimes for Claude Code and Codex,
-- deterministic `script` runtime,
-- OpenAI-compatible single-output runtime,
-- hosted API runtimes (`anthropic-api`, `gemini-api`, `ollama`),
-- `remote-job` runtime bridge for external adapters,
-- flow supervision with backoff plus a provider-neutral operator brief,
-- runtime smoke/eval reports.
+## 🤝 Contributing
 
-Still intentionally out of scope for now:
+Read [`AGENTS.md`](AGENTS.md) first — it is the single source of truth for both humans and coding harnesses.
 
-- arbitrary DAG scheduling,
-- automatic OS scheduler installation,
-- policy-based auto-approval,
-- full dollar-cost budgeting (subscription quota remains provider-owned),
-- UI-first workflow authoring.
+```bash
+npm install && npm run build && npm test
+npm run smoke:execution      # validates every example and executes a real flow
+cd dashboard && npm test && npm run build
+```
 
-## Documentation
+Treat these as contracts rather than snapshots: `tests/workflow-compatibility.test.ts`,
+`tests/sdk-golden.test.ts`, and `tests/manifest-schema-export.test.ts`. If one fails, it is a design question —
+regenerate goldens only when the IR change is intended and reviewed.
 
-- [docs/getting-started.md](./docs/getting-started.md)
-- [examples/README.md](./examples/README.md)
-- [docs/workflow-runtime.md](./docs/workflow-runtime.md)
-- [docs/patterns/operator-goal-loop.md](./docs/patterns/operator-goal-loop.md)
-- [docs/local-development.md](./docs/local-development.md)
-- [docs/repo-workflow.md](./docs/repo-workflow.md)
-- [docs/how-it-works.md](./docs/how-it-works.md)
-- [docs/remote-access.md](./docs/remote-access.md)
-- [CONTRIBUTING.md](./CONTRIBUTING.md)
+## 📄 License
 
-## Reference Work
-
-- [antfarm](https://github.com/snarktank/antfarm)
+See [LICENSE](LICENSE).

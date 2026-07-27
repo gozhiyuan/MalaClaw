@@ -1,0 +1,3 @@
+{ "version": 1, "id": "bay-sail", "price_basis": "stated", "claims": [
+  { "claim": "Outdoor activity for up to 12 guests", "status": "supported", "evidence": "Facts list states a maximum of 12 guests." },
+  { "claim": "Free cancellation up to 24 hours before", "status": "unknown", "evidence": "The page states the cancellation policy is not published." } ] }

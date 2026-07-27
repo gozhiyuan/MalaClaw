@@ -1,0 +1,7 @@
+# Run output only. Leading slashes matter: a bare `reports/` would also match
+# .malaclaw/fixtures/reports/, which holds the checked-in rehearsal inputs.
+/.malaclaw/flow/
+/reports/
+/reviews/
+/drafts/
+__pycache__/

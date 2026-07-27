@@ -15,6 +15,7 @@ frontend, and compiles the dashboard server.
 
 `generate-starters-from-usecases.mjs` was removed because it depended on a
 sibling `awesome-openclaw-usecases` checkout and generated the older
-OpenClaw-centered starter catalog. The committed starter and demo-project files
-remain in the repo; future catalog generation should be reintroduced only with a
-documented input contract and tests.
+OpenClaw-centered starter catalog. The catalog it produced — `starters/`,
+`demo-projects/`, and `packs/` — was itself removed in 2.0.0. Workflow examples
+now live in [`examples/`](../examples/README.md), and the catalogue of workflows
+worth building is [`docs/use-cases.md`](../docs/use-cases.md).

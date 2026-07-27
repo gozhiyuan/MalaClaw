@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "issue": "BUG-102",
+  "changed_files": ["src/pagination.py"],
+  "summary": "Loop while any item remains so a trailing partial page is emitted."
+}
