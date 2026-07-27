@@ -18,3 +18,15 @@ shows only that local workflow’s state, reviews, artifacts, and Studio editor.
 MalaClaw 2.x deliberately does not provision vendor-specific agent packs,
 starter catalogs, or global runtime registries. Those legacy surfaces were
 removed so all maintained workflows use the same durable contract.
+
+## Validators
+
+Built-in validators inspect a stage's declared outputs after its worker
+finishes. They are deterministic release gates; unknown validator names fail
+closed. Add external validator commands when a workflow needs a domain-specific
+check with its own structured findings.
+
+- `json_parseable`
+- `jsonl_parseable`
+- `non_empty_markdown`
+- `required_output_exists`
