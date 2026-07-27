@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const siblingLongWrite = path.resolve(repoRoot, "..", "MrMaLiang", "packages", "longwrite");
+const siblingResearchProtocol = path.resolve(repoRoot, "..", "MrMaLiang", "packages", "research-protocol");
 
 function run(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -85,7 +86,22 @@ try {
 
   const longwritePackage = path.join(siblingLongWrite, "package.json");
   const hasSiblingLongWrite = await exists(longwritePackage);
-  if (hasSiblingLongWrite) installTargets.push(await pack(siblingLongWrite, tmpDir, "LongWrite"));
+  if (hasSiblingLongWrite) {
+    const protocolPackage = path.join(siblingResearchProtocol, "package.json");
+    if (!(await exists(protocolPackage))) {
+      throw new Error(
+        "Found sibling LongWrite but not its research-protocol package; " +
+        "the packed-extension smoke requires both sibling packages.",
+      );
+    }
+    // LongWrite declares research-protocol as a normal semver dependency. Add
+    // the matching local tarball in the same install transaction so the smoke
+    // proves a source/tarball release without requiring either package on npm.
+    installTargets.push(
+      await pack(siblingResearchProtocol, tmpDir, "research-protocol"),
+      await pack(siblingLongWrite, tmpDir, "LongWrite"),
+    );
+  }
 
   await run("npm", ["install", ...installTargets], { cwd: tmpDir, timeoutMs: 240_000 });
   const malaclawBin = path.join(tmpDir, "node_modules", ".bin", "malaclaw");
@@ -93,7 +109,16 @@ try {
   const malaclawHome = path.join(tmpDir, "malaclaw-home");
   await fs.mkdir(malaclawHome, { recursive: true });
   if (hasSiblingLongWrite) {
-    const extensionPath = path.join(tmpDir, "node_modules", "longwrite", "dashboard-extension", "dist", "server", "index.js");
+    const extensionPath = path.join(
+      tmpDir,
+      "node_modules",
+      "@mr-maliang",
+      "longwrite",
+      "dashboard-extension",
+      "dist",
+      "server",
+      "index.js",
+    );
     await fs.writeFile(
       path.join(malaclawHome, "dashboard.yaml"),
       `dashboard:\n  server_extensions:\n    - ${extensionPath}\n`,

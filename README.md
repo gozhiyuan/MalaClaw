@@ -102,6 +102,15 @@ npm run build
 npm test
 ```
 
+## Distribution
+
+MalaClaw is currently distributed from source checkouts and verified `npm pack`
+tarballs; it is not published to the public npm registry. `npm run
+smoke:package` installs the packed artifact and, when the sibling MrMaLiang
+checkout is present, packs LongWrite and its shared research-protocol dependency
+locally as well. This keeps release verification independent of unpublished
+registry packages.
+
 Check worker runtime availability:
 
 ```bash

@@ -90,6 +90,11 @@ npm pack --dry-run
 npm run smoke:package
 ```
 
+The project is source/tarball distributed for now; do not make public npm
+publication a prerequisite for this check. When the sibling MrMaLiang checkout
+is present, the smoke packs LongWrite and research-protocol locally to exercise
+the dashboard extension without resolving either package from npm.
+
 Expected current counts are roughly:
 
 - root tests: 42 files, 332 passing, 1 skipped,
