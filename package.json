@@ -1,6 +1,6 @@
 {
   "name": "malaclaw",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Workflow and runtime control plane for long-running multi-agent projects",
   "type": "module",
   "license": "MIT",
