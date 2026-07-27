@@ -287,3 +287,42 @@ describe("foreach flow execution", () => {
     expect(events.some((e) => e.type === "foreach_expanded" && e.key === "draft_sections")).toBe(true);
   });
 });
+
+/**
+ * A foreach step commonly passes the item id to a script as an argument —
+ * `stage run-study . {{item.id}}`. Every path-bearing field resolved that
+ * template, but `command` was passed through untouched, so the script received
+ * the literal `{{item.id}}` and failed. This is the execution path every
+ * LongExperiment study and research-loop candidate audit uses.
+ */
+describe("foreach item templates in commands", () => {
+  it("resolves the item id inside command args and validator commands", async () => {
+    const ws = await makeWorkspace({
+      "plan.json": JSON.stringify({ items: [{ id: "primary" }] }),
+    });
+    const seen: string[][] = [];
+    class CommandCapture extends DryRunRuntime {
+      async runStage(req: StageRunRequest): Promise<StageRunResult> {
+        if (req.command) seen.push([req.command.cmd, ...req.command.args]);
+        return super.runStage(req);
+      }
+    }
+    const wf = WorkflowDef.parse({
+      stages: [{
+        type: "foreach", id: "studies", foreach: "plan.items", item_name: "study", max_parallel: 1,
+        steps: [{
+          id: "execute", owner: "automation",
+          command: { cmd: "node", args: ["cli.js", "run-study", ".", "{{item.id}}", "{{study.id}}"] },
+          outputs: ["results/{{item.id}}/raw.json"],
+        }],
+      }],
+    });
+
+    await runFlow({ workflow: wf, workspaceDir: ws, runtime: new CommandCapture() });
+
+    expect(seen).toHaveLength(1);
+    // Both the generic and the declared item name must resolve.
+    expect(seen[0]).toEqual(["node", "cli.js", "run-study", ".", "primary", "primary"]);
+    expect(seen[0].join(" ")).not.toContain("{{");
+  });
+});

@@ -384,14 +384,22 @@ type RawOutput = z.infer<typeof WorkflowOutput>;
  * keeps this change additive under the docs/workflow-ir.md policy: no
  * ir_version bump, and no perturbed workflow hashes for existing runs.
  */
-function normalizeOutputs<T extends { outputs: RawOutput[]; allow_unchanged_outputs: string[] }>(
+function normalizeOutputs<T extends {
+  outputs: RawOutput[];
+  allow_unchanged_outputs: string[];
+  output_contracts?: Record<string, z.infer<typeof OutputContract>>;
+}>(
   unit: T,
 ): Omit<T, "outputs"> & {
   outputs: string[];
   output_contracts?: Record<string, z.infer<typeof OutputContract>>;
 } {
   const paths: string[] = [];
-  const contracts: Record<string, z.infer<typeof OutputContract>> = {};
+  // Seed with any contracts already present so parsing is idempotent: this
+  // transform adds `output_contracts`, and the schema is strict, so re-parsing
+  // its own result must round-trip rather than throw. `malaclaw validate`
+  // loads then resolves, which parses twice.
+  const contracts: Record<string, z.infer<typeof OutputContract>> = { ...(unit.output_contracts ?? {}) };
   const allowUnchanged = [...unit.allow_unchanged_outputs];
 
   for (const output of unit.outputs) {
@@ -409,6 +417,38 @@ function normalizeOutputs<T extends { outputs: RawOutput[]; allow_unchanged_outp
   const normalized = { ...unit, outputs: paths, allow_unchanged_outputs: allowUnchanged };
   if (Object.keys(contracts).length === 0) return normalized;
   return { ...normalized, output_contracts: contracts };
+}
+
+/**
+ * Make parsing idempotent without leaking a derived field into the authoring
+ * contract.
+ *
+ * `normalizeOutputs` *adds* `output_contracts`, and the unit schemas are
+ * `.strict()`, so re-parsing an already-parsed manifest threw — which is what
+ * `malaclaw validate` does when it loads and then resolves. Every workflow
+ * using a `schema_ref` output failed validation as a result.
+ *
+ * Folding the map back into the authored object form (rather than declaring
+ * `output_contracts` as an input field) keeps `schemas/*.json` describing the
+ * shape authors actually write, which `tests/manifest-schema-export.test.ts`
+ * enforces as the cross-language SDK contract.
+ */
+function acceptNormalizedOutputs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const unit = value as Record<string, unknown>;
+  const contracts = unit.output_contracts;
+  if (!contracts || typeof contracts !== "object" || Array.isArray(contracts)) return value;
+  const byPath = contracts as Record<string, { schema_ref?: unknown }>;
+  const outputs = Array.isArray(unit.outputs) ? unit.outputs : [];
+  const { output_contracts: _dropped, ...rest } = unit;
+  return {
+    ...rest,
+    outputs: outputs.map((output) => {
+      if (typeof output !== "string") return output;
+      const schemaRef = byPath[output]?.schema_ref;
+      return typeof schemaRef === "string" ? { path: output, schema_ref: schemaRef } : output;
+    }),
+  };
 }
 
 // Fields shared by normal stages and foreach inner steps.
@@ -464,11 +504,11 @@ const workUnitFields = {
 
 // Inner step of a foreach item pipeline. Output paths may use {{item.id}}
 // templates — opaque strings here, resolved by the engine.
-export const WorkflowStep = z.object(workUnitFields).strict().transform(normalizeOutputs);
+export const WorkflowStep = z.preprocess(acceptNormalizedOutputs, z.object(workUnitFields).strict().transform(normalizeOutputs));
 
 /** A catalog entry is an executable capability, not an arbitrary command the
  * model can invent. The dispatcher only materializes entries declared here. */
-export const WorkflowAction = z
+export const WorkflowAction = z.preprocess(acceptNormalizedOutputs, z
   .object({
     ...workUnitFields,
     /** Prevent one action-plan from repeatedly spending on the same tool. */
@@ -478,9 +518,9 @@ export const WorkflowAction = z
     requires_operator_response: z.boolean().default(false),
   })
   .strict()
-  .transform(normalizeOutputs);
+  .transform(normalizeOutputs));
 
-export const StandardStage = z
+export const StandardStage = z.preprocess(acceptNormalizedOutputs, z
   .object({
     ...workUnitFields,
     type: z.literal("stage").optional(),
@@ -492,7 +532,7 @@ export const StandardStage = z
     on_exhaustion: z.enum(["succeed", "fail"]).default("succeed"),
   })
   .strict()
-  .transform(normalizeOutputs);
+  .transform(normalizeOutputs));
 
 export const ForeachStage = z
   .object({

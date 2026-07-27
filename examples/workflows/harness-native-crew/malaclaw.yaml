@@ -2,6 +2,9 @@ version: 1
 runtime: codex
 project:
   id: harness-native-crew
+  # The stage owner must resolve; without this the example does not validate.
+  attached_agents:
+    - research-lead
 workflow:
   runtime_policy:
     primary: dry-run

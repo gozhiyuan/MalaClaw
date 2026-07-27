@@ -23,6 +23,16 @@ export type PromptContext = {
   /** Owner persona/boundaries from roles/<owner>.md — makes owner a real
    *  role, not just a label in the contract. */
   roleDoc?: string;
+  /**
+   * Whether the selected runtime actually enforces `allowed_tools`.
+   *
+   * The grant is Claude-Code-shaped (`--allowedTools`). Codex has no equivalent
+   * flag and ignores it, so presenting those names as the stage's exhaustive
+   * tool whitelist told a Codex worker it had no usable tools at all — it
+   * correctly refused to fabricate an artifact and blocked. Only a runtime that
+   * enforces the grant should have it described as one.
+   */
+  enforcesToolGrant?: boolean;
 };
 
 function section(title: string, items: string[]): string {
@@ -50,7 +60,11 @@ export function renderUnitPrompt(ctx: PromptContext): string {
   );
   prompt += section("Required outputs", stage.outputs);
   prompt += section("Tools you may reference", stage.tools);
-  prompt += section("Harness tools granted for this stage", stage.allowed_tools ?? []);
+  // Only describe the grant as a whitelist when the runtime enforces it;
+  // otherwise the worker is told it may use nothing else and stalls.
+  prompt += ctx.enforcesToolGrant === false
+    ? section("Tools the stage prefers (advisory; this runtime uses its own native tools)", stage.allowed_tools ?? [])
+    : section("Harness tools granted for this stage", stage.allowed_tools ?? []);
   prompt += section("Stage-specific instructions (non-negotiable)", stage.instructions ?? []);
   prompt += section("Structured output contract (MUST be satisfied exactly)", contractNotes ?? []);
   prompt += section("Validators that will check your outputs", stage.validators);

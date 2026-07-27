@@ -1,6 +1,6 @@
 {
   "name": "malaclaw",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Workflow and runtime control plane for long-running multi-agent projects",
   "type": "module",
   "license": "MIT",
@@ -47,7 +47,8 @@
     "smoke:package": "node scripts/smoke-packed-dashboard.mjs",
     "test": "vitest run --passWithNoTests",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "smoke:execution": "node scripts/execution-smoke.mjs"
   },
   "dependencies": {
     "@clack/prompts": "^0.7.0",

@@ -34,10 +34,19 @@ describe("runValidators", () => {
     expect(report.findings[0]).toContain("plan.md");
   });
 
-  it("ignores glob/template outputs in existence checks (M2a)", async () => {
+  it("ignores an incidental glob beside a produced concrete output (M2a)", async () => {
+    // `figures/*.svg` next to a required file is optional by design: a run with
+    // no figures is legitimate and must not fail.
+    const ws = await makeWorkspace({ "plan.md": "# plan" });
+    const report = await runValidators(["required_output_exists"], ["plan.md", "figures/*.svg"], ws);
+    expect(report.pass).toBe(true);
+  });
+
+  it("fails when every declared output is a glob and none matched", async () => {
+    // Without this, a stage that produced nothing at all validated vacuously.
     const ws = await makeWorkspace();
     const report = await runValidators(["required_output_exists"], ["chapters/*.md"], ws);
-    expect(report.pass).toBe(true);
+    expect(report.pass).toBe(false);
   });
 
   it("fails empty markdown outputs", async () => {

@@ -64,6 +64,14 @@ jobs:
       - name: Validate templates
         run: node dist/cli.js validate
 
+      # Compiling a manifest is not the same as running one. Every suite above
+      # parses or compares manifests; this one validates the checked-in
+      # examples through the engine and executes a real flow (schema_ref
+      # output + foreach whose command takes the item id) on the script
+      # runtime. It needs no model and no network.
+      - name: Execution smoke
+        run: npm run smoke:execution
+
       # The exported JSON Schema is the cross-language SDK contract. If the Zod
       # IR changed without regenerating it, downstream SDKs would validate
       # against a stale contract. See docs/workflow-ir.md.

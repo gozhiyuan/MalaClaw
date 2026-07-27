@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import path from "node:path";
+import type { Dirent } from "node:fs";
 import { resolveWithin } from "./safe-paths.js";
 import { finding, type ValidatorFinding } from "./validator-types.js";
 
@@ -21,6 +23,61 @@ export type BuiltinValidator = {
 /** Globs and unresolved {{item}} templates are not single readable files. */
 function concreteOutputs(outputs: string[]): string[] {
   return outputs.filter((o) => !o.includes("*") && !o.includes("{{"));
+}
+
+/**
+ * The invariant: a stage must produce at least one declared artifact.
+ *
+ * Globs are only enforced when there is no concrete output to check, because
+ * that is the case where validation would otherwise be vacuous — a stage whose
+ * every declared output is a glob could write nothing and still report success.
+ *
+ * Incidental globs beside a concrete output stay unenforced on purpose. Real
+ * manifests declare things like `figures/*.svg` next to a required `.tex`, and
+ * a run with no figures is legitimate; failing those would turn an optional
+ * artifact into a required one.
+ */
+function enforceableGlobs(outputs: string[]): string[] {
+  if (concreteOutputs(outputs).length > 0) return [];
+  return outputs.filter((o) => o.includes("*") && !o.includes("{{"));
+}
+
+/** Match a workspace-relative glob without pulling in a glob dependency.
+ *  `*` matches within one path segment; `**` spans segments. */
+function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern
+    .split(/(\*\*\/|\*\*|\*)/)
+    .map((part) => {
+      if (part === "**/") return "(?:.*/)?";
+      if (part === "**") return ".*";
+      if (part === "*") return "[^/]*";
+      return part.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+    })
+    .join("");
+  return new RegExp(`^${escaped}$`);
+}
+
+async function globMatches(workspaceDir: string, pattern: string): Promise<boolean> {
+  const normalized = pattern.split(path.sep).join("/");
+  const base = normalized.split("/").findIndex((segment) => segment.includes("*"));
+  const rootRel = normalized.split("/").slice(0, Math.max(base, 0)).join("/");
+  let root: string;
+  try {
+    root = rootRel ? resolveWithin(workspaceDir, rootRel) : workspaceDir;
+  } catch { return false; }
+
+  const matcher = globToRegExp(normalized);
+  const walk = async (dir: string, prefix: string): Promise<boolean> => {
+    let entries: Dirent[];
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return false; }
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) { if (await walk(path.join(dir, entry.name), rel)) return true; continue; }
+      if (matcher.test(rel)) return true;
+    }
+    return false;
+  };
+  return walk(root, rootRel);
 }
 
 // Unsafe paths resolve to "" and read as missing — fail closed.
@@ -47,7 +104,7 @@ function define(validator: BuiltinValidator): BuiltinValidator {
 const registry: Record<string, BuiltinValidator> = {
   required_output_exists: define({
     id: "required_output_exists",
-    description: "Every concrete declared output was produced.",
+    description: "Declared outputs were produced; a glob is enforced when it is the only declared output.",
     appliesTo: "all concrete outputs",
     async run(outputs, workspaceDir) {
       const findings: ValidatorFinding[] = [];
@@ -57,6 +114,15 @@ const registry: Record<string, BuiltinValidator> = {
             "required_output_exists",
             `required_output_exists: "${output}" was not produced`,
             { artifact: output, source: "required_output_exists" },
+          ));
+        }
+      }
+      for (const pattern of enforceableGlobs(outputs)) {
+        if (!(await globMatches(workspaceDir, pattern))) {
+          findings.push(finding(
+            "required_output_exists",
+            `required_output_exists: "${pattern}" matched no file`,
+            { artifact: pattern, source: "required_output_exists" },
           ));
         }
       }

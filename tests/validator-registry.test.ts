@@ -77,6 +77,30 @@ describe("structured findings", () => {
     expect(report.items[0]).toMatchObject({ artifact: "reports/a.json", source: "required_output_exists" });
   });
 
+  // A stage whose only declared output is a glob used to validate vacuously:
+  // the glob was skipped as "not a single readable file", leaving nothing to
+  // check, so a stage that produced no artifact at all reported success.
+  it("fails a glob output that matches no file", async () => {
+    const ws = await workspace({ "reports/other.json": "{}" });
+    const report = await runValidators(["required_output_exists"], ["build/submission/*/manifest.json"], ws);
+    expect(report.items.map((item) => item.artifact)).toEqual(["build/submission/*/manifest.json"]);
+    expect(report.findings[0]).toMatch(/matched no file/);
+  });
+
+  it("passes a glob output once at least one file matches", async () => {
+    const ws = await workspace({ "build/submission/2026-01-01/manifest.json": "{}" });
+    const report = await runValidators(["required_output_exists"], ["build/submission/*/manifest.json"], ws);
+    expect(report.items).toEqual([]);
+  });
+
+  it("still skips an unresolved item template rather than guessing", async () => {
+    // `{{item.id}}` is substituted before a foreach step validates, so an
+    // unresolved template here means there is nothing meaningful to check.
+    const ws = await workspace();
+    const report = await runValidators(["required_output_exists"], ["chapters/{{section.id}}.md"], ws);
+    expect(report.items).toEqual([]);
+  });
+
   it("treats only error severity as blocking", () => {
     expect(isBlocking(finding("x", "m", { severity: "warning" }))).toBe(false);
     expect(isBlocking(finding("x", "m", { severity: "info" }))).toBe(false);

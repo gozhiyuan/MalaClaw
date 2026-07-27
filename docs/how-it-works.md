@@ -90,6 +90,16 @@ Unknown validator names fail closed — a typo must not silently skip a gate.
 `json_parseable` checks `.json` outputs and `jsonl_parseable` checks `.jsonl`
 outputs; both ignore glob and unresolved-template paths.
 
+`required_output_exists` enforces the rule that **a stage must produce at least
+one declared artifact**. Concrete paths must exist. A `*` glob is checked only
+when the stage declares no concrete output — otherwise validation would be
+vacuous and a stage that wrote nothing at all would report success. A glob
+declared beside a concrete output stays optional on purpose, because manifests
+routinely declare things like `figures/*.svg` next to a required `.tex` and a
+run with no figures is legitimate. Unresolved `{{item}}` templates are never
+checked: they are substituted before a foreach step validates, so an unresolved
+one means there is nothing meaningful to test.
+
 ## Structured artifact contracts
 
 An output can carry a JSON Schema contract instead of just a path:

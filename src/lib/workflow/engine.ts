@@ -757,6 +757,7 @@ async function runUnit(
     }
     const prompt = renderUnitPrompt({
       stage: spec, unitKey, retryFeedback, skillDocs, roleDoc,
+      enforcesToolGrant: unitRuntime.enforcesToolGrant === true,
       contractNotes: foreachContractNotes(workflow, spec),
     });
     await fs.mkdir(promptsDir(workspaceDir), { recursive: true });
@@ -1314,6 +1315,11 @@ async function runActionDispatchStage(
 
 function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): WorkUnitSpec {
   const mapPath = (value: string) => resolveItemTemplates(value, stage.item_name, itemId);
+  /** A step routinely passes the item id to a script as an argument, so a
+   *  command needs the same resolution its declared paths get. Without this the
+   *  worker received a literal `{{item.id}}` and failed. */
+  const mapCommand = <T extends { cmd: string; args: string[] } | undefined>(command: T): T =>
+    (command ? { ...command, cmd: mapPath(command.cmd), args: command.args.map(mapPath) } : command) as T;
   return {
     key: `${stage.id}.${step.id}[${itemId}]`,
     stageId: stage.id,
@@ -1334,14 +1340,14 @@ function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): Wo
     instructions: step.instructions,
     skills: step.skills.map(mapPath),
     validators: step.validators,
-    validator_commands: step.validator_commands,
+    validator_commands: step.validator_commands.map(mapCommand),
     requires_human_approval: step.requires_human_approval,
     review: step.review,
     retry: step.retry,
     runtime: step.runtime,
     model: step.model,
     model_tier: step.model_tier,
-    command: step.command,
+    command: mapCommand(step.command),
     enabled: stage.enabled && step.enabled,
     skippable: stage.skippable || step.skippable,
     disabled_reason: !stage.enabled ? stage.disabled_reason : step.disabled_reason,
