@@ -44,7 +44,7 @@ export function App() {
     ...dashboardClientExtensions.flatMap((extension) => extension.navigation),
     { to: "/studio", label: "Workflow studio" },
     { to: "/runtimes", label: "Runtimes" },
-    { to: "/starters", label: "Starters" },
+    { to: "/starters", label: "Legacy starters" },
     { to: "/config", label: "Settings" },
   ];
 
@@ -57,6 +57,7 @@ export function App() {
     { id: "artifacts", label: "Open artifact explorer", run: () => navigate("/artifacts") },
     { id: "studio", label: "Open workflow studio", run: () => navigate("/studio") },
     { id: "runtimes", label: "View runtime status", run: () => navigate("/runtimes") },
+    { id: "starters", label: "Browse legacy OpenClaw starters", run: () => navigate("/starters") },
     { id: "theme", label: `Toggle theme (currently ${theme})`, run: toggleTheme },
   ], [navigate, theme, toggleTheme]);
 

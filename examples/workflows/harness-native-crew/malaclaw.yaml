@@ -7,6 +7,8 @@ project:
     - research-lead
 workflow:
   runtime_policy:
+    # Start with a no-cost contract check. Select codex or claude-code with
+    # `malaclaw flow run --runtime …` for a real harness run.
     primary: dry-run
   stages:
     - id: research_team

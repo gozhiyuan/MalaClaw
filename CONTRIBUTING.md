@@ -138,11 +138,11 @@ If a runtime changes model, usage, cost, timeout, or quota behavior, update
 
 ## Template Contributions
 
-For agents, teams, packs, and starters:
+For agents, teams, packs, and legacy OpenClaw starters:
 
 1. Add YAML under `templates/`, `packs/`, or `starters/`.
 2. Keep IDs lowercase and stable.
-3. Add enough description for `malaclaw starter list` and dashboard catalog use.
+3. Add enough description for `malaclaw starter list` and the legacy dashboard catalog.
 4. Run:
 
 ```bash
@@ -152,6 +152,11 @@ npm test
 
 OpenClaw remains a supported adapter, but new docs and templates should describe
 MalaClaw as a workflow/runtime control plane first.
+
+For a new user-facing Claude Code/Codex workflow, add a durable example under
+`examples/workflows/` instead. It must declare artifact contracts, validators,
+bounded worker permissions, and a no-cost dry-run path; do not add an
+unverified external-integration card in place of an executable example.
 
 ## Pull Request Notes
 

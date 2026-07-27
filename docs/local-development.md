@@ -64,6 +64,7 @@ node /path/to/MalaClaw/dist/cli.js flow status
 These exercise the install/provisioning surface:
 
 ```bash
+# Legacy OpenClaw provisioning catalog (does not create a durable workflow)
 node dist/cli.js starter list
 node dist/cli.js starter init podcast-production-pipeline /tmp/malaclaw-podcast
 cd /tmp/malaclaw-podcast

@@ -7,6 +7,20 @@ MalaClaw is a runtime-agnostic control plane with two layers:
 
 The workflow engine is the current MVP center.
 
+## Choose the right entry point
+
+For a new Claude Code or Codex project, begin with a durable-flow example in
+[`examples/`](../examples/), validate it, and run it with `dry-run` before
+selecting a live harness. Those examples define artifacts, validators,
+approvals, and worker permissions in the same `malaclaw.yaml` that the engine
+executes.
+
+The `starters/`, `demo-projects/`, and `packs/` directories are a separate,
+legacy-compatible OpenClaw provisioning catalog. They are useful when an
+operator wants MalaClaw to install/render a team workspace, but they are not
+turnkey Claude/Codex workflows and their third-party services must be
+configured and tested by the operator.
+
 ## Architecture
 
 ```text
@@ -221,7 +235,7 @@ Registered WorkerRuntimes:
 
 ## Provisioning Adapters
 
-Provisioning is still supported, but separate.
+Provisioning is still supported, but separate from the durable-flow examples.
 
 ```text
 malaclaw install

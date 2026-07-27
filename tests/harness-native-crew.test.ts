@@ -23,7 +23,8 @@ describe("harness-native crew fixture", () => {
   });
 
   it("injects the bounded skill and requires a schema-valid final artifact", async () => {
-    const skill = await fs.readFile(path.join(root, "skills/research-team/SKILL.md"), "utf8");
+    const skill = await fs.readFile(path.join(root, "examples/workflows/harness-native-crew/skills/research-team/SKILL.md"), "utf8");
+    expect(skill).toBe(await fs.readFile(path.join(root, "skills/research-team/SKILL.md"), "utf8"));
     const prompt = renderUnitPrompt({ stage: { owner: "research-lead", inputs: [], optional_inputs: [], outputs: ["reports/research-synthesis.json"], tools: [], allowed_tools: ["Read", "Glob", "Grep"], validators: [] }, unitKey: "research_team", skillDocs: [{ path: "skills/research-team/SKILL.md", content: skill }] });
     expect(prompt).toContain("researcher");
     expect(prompt).toContain("critic");
@@ -32,7 +33,7 @@ describe("harness-native crew fixture", () => {
     try {
       await fs.mkdir(path.join(workspace, "schemas"), { recursive: true });
       await fs.mkdir(path.join(workspace, "reports"), { recursive: true });
-      await fs.copyFile(path.join(root, "schemas/research-synthesis.schema.json"), path.join(workspace, "schemas/research-synthesis.schema.json"));
+      await fs.copyFile(path.join(root, "examples/workflows/harness-native-crew/schemas/research-synthesis.schema.json"), path.join(workspace, "schemas/research-synthesis.schema.json"));
       await fs.writeFile(path.join(workspace, "reports/research-synthesis.json"), JSON.stringify({ question: "Is the design sound?", delegation_mode: "serial-fallback", claims: [{ claim: "The interface is bounded.", evidence: ["workflow contract"] }], critiques: ["No live harness evidence yet."], summary: "Promising, pending harness measurement." }));
       expect(await validateArtifactSchemas(workspace, { "reports/research-synthesis.json": { schema_ref: "schemas/research-synthesis.schema.json" } }, ["reports/research-synthesis.json"])).toEqual([]);
     } finally {

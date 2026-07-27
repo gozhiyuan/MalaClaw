@@ -1,0 +1,61 @@
+version: 1
+project:
+  id: reviewed-change
+  name: Reviewed change pipeline
+  attached_agents:
+    - tech-lead
+    - qa-engineer
+workflow:
+  external_inputs:
+    - CHANGE_REQUEST.md
+  runtime_policy:
+    primary: dry-run
+  stages:
+    - id: plan_change
+      title: Plan a bounded implementation
+      owner: tech-lead
+      inputs:
+        - CHANGE_REQUEST.md
+      outputs:
+        - reports/implementation-plan.md
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - Identify affected files, deterministic checks, rollback, and explicit non-goals.
+        - Do not edit implementation files in this planning stage.
+      validators: [required_output_exists, non_empty_markdown]
+    - id: approve_plan
+      title: Approve the bounded implementation plan
+      owner: tech-lead
+      inputs:
+        - reports/implementation-plan.md
+      outputs:
+        - reports/plan-approval.md
+      requires_human_approval: true
+      review:
+        question: Does the implementation plan have acceptable scope and verification?
+        choices: [approve, revise, reject]
+        related_artifacts: [CHANGE_REQUEST.md]
+    - id: implement_change
+      title: Implement the approved change
+      owner: tech-lead
+      inputs:
+        - reports/implementation-plan.md
+      outputs:
+        - reports/implementation-summary.md
+      allowed_tools: [Read, Glob, Grep, Bash, Edit, Write]
+      instructions:
+        - Modify only files in the approved plan.
+        - Record changed files, commands run, and unresolved failures in the summary.
+      validators: [required_output_exists, non_empty_markdown]
+    - id: verify_change
+      title: Run deterministic verification
+      owner: qa-engineer
+      runtime: script
+      command:
+        cmd: node
+        args: [scripts/verify.mjs]
+      inputs:
+        - reports/implementation-summary.md
+      outputs:
+        - reports/verification.json
+      validators: [required_output_exists, json_parseable]
