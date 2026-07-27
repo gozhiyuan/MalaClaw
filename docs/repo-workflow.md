@@ -98,9 +98,14 @@ runtime: clawteam
 
 This is separate from workflow-stage `runtime:` fields.
 
-## Starter Catalog
+## Legacy OpenClaw provisioning catalog
 
-The starter catalog is useful for provisioning demos:
+The starter catalog remains useful for existing OpenClaw-oriented provisioning
+projects. It creates teams/packs and records required third-party skills and
+services; it does **not** create a tested, durable Claude/Codex workflow.
+
+For new workflow projects, start with [`examples/`](../examples/) instead.
+Use a starter only when you specifically want its team/workspace topology:
 
 ```bash
 malaclaw starter list
@@ -108,8 +113,9 @@ malaclaw starter suggest "research workflow"
 malaclaw starter init default-managed ./my-project
 ```
 
-Starter projects usually focus on teams/packs. They may or may not include a
-`workflow:` block.
+Starter projects focus on teams/packs and do not include a durable `workflow:`
+block by default. Treat listed APIs and installable skills as operator setup
+requirements, not bundled integrations.
 
 ## OpenClaw Adapter
 

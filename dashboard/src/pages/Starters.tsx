@@ -31,10 +31,15 @@ export function Starters() {
 
   return (
     <div>
-      <h2 style={{ color: "#f0f6fc", margin: "0 0 12px" }}>Starters</h2>
+      <h2 style={{ color: "#f0f6fc", margin: "0 0 8px" }}>Legacy OpenClaw starters</h2>
+      <p style={{ color: "#8b949e", margin: "0 0 16px", maxWidth: 760, lineHeight: 1.5 }}>
+        These cards provision OpenClaw-oriented teams and record external setup requirements. They are not
+        turnkey Claude Code/Codex workflows. For a new durable flow, start from the checked-in examples and
+        validate with a dry run before selecting a live harness.
+      </p>
       <input
         type="text"
-        placeholder="Search starters..."
+        placeholder="Search legacy starters..."
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         style={{

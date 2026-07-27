@@ -1,0 +1,62 @@
+version: 1
+project:
+  id: repository-survey
+  name: Reviewed repository survey
+  attached_agents:
+    - research-lead
+    - risk-reviewer
+    - report-writer
+workflow:
+  runtime_policy:
+    # Keep the checked-in example free to execute. Select codex or
+    # claude-code explicitly for a live run.
+    primary: dry-run
+  stages:
+    - id: map_repository
+      title: Map the repository before making claims
+      owner: research-lead
+      outputs:
+        - reports/repository-map.md
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - Identify the entry points, packages, tests, and operational boundaries.
+        - Separate observed facts from hypotheses.
+      validators: [required_output_exists, non_empty_markdown]
+    - id: challenge_findings
+      title: Challenge unsupported or risky conclusions
+      owner: risk-reviewer
+      inputs:
+        - reports/repository-map.md
+      outputs:
+        - reports/repository-findings.md
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - Record gaps, contradictory evidence, and assumptions that need operator review.
+      validators: [required_output_exists, non_empty_markdown]
+    - id: approve_survey_scope
+      title: Approve findings before publishing the survey
+      owner: research-lead
+      inputs:
+        - reports/repository-findings.md
+      outputs:
+        - reports/survey-scope-approval.md
+      requires_human_approval: true
+      review:
+        question: Are the findings sufficiently evidenced to publish this survey?
+        choices: [approve, revise, reject]
+        related_artifacts:
+          - reports/repository-map.md
+          - reports/repository-findings.md
+    - id: publish_survey
+      title: Publish a bounded repository survey
+      owner: report-writer
+      inputs:
+        - reports/repository-map.md
+        - reports/repository-findings.md
+      outputs:
+        - reports/repository-survey.md
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - State scope, evidence, risks, and unresolved questions.
+        - Do not claim a live integration was tested unless its evidence is present.
+      validators: [required_output_exists, non_empty_markdown]

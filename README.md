@@ -4,9 +4,12 @@
 
 For Claude Code, install the `malaclaw-skills` plugin from this repository. For
 Codex, Cursor, and compatible skill clients: `npx skills add gozhiyuan/MalaClaw`.
-The bundled skills cover workflow selection, workflow design, validators, and
-flow operations; they invoke the documented CLI rather than duplicating engine
-logic.
+The first-party instruction packages cover workflow selection, workflow design,
+validators, flow operations, and bounded research delegation. A workflow's
+`skills: [skills/.../SKILL.md]` field injects that document into a worker prompt;
+it never grants tools or runs code. Tool access remains an explicit
+`allowed_tools`/runtime contract. `templates/skills/` is separate: it contains
+legacy provisioning metadata for OpenClaw-oriented external skills.
 
 MalaClaw is a workflow and runtime control plane for long-running multi-agent
 projects.
@@ -83,7 +86,7 @@ resume, or trust.
 | Runtime smoke/eval | `malaclaw flow smoke-runtime --runtime <id>` runs a one-stage workflow and writes a Markdown report. |
 | Deterministic tools | `script` stages run structured commands without shell interpolation. |
 | Project adapters | Optional install/provisioning into OpenClaw, Claude Code, Codex, and ClawTeam workspaces. |
-| Teams and packs | Reusable agent/team templates, starter catalog, skill targeting, topology guidance, and telemetry. |
+| Legacy provisioning catalog | Reusable OpenClaw team/pack templates, starter cards, skill targeting, topology guidance, and telemetry. |
 
 ## Quick Start
 
@@ -119,7 +122,27 @@ The smoke command writes reports like:
 reports/runtime-smoke-codex-<timestamp>.md
 ```
 
-## Workflow Example
+## Current workflow examples
+
+Start new Claude Code/Codex projects from the durable-flow examples in
+[`examples/`](./examples/), not from the older team-provisioning cards. The
+examples are safe to validate and dry-run first, then you select a live harness
+only after inspecting the resulting flow contract:
+
+```bash
+cp -R examples/workflows/repository-survey /tmp/repository-survey
+cd /tmp/repository-survey
+malaclaw validate
+malaclaw flow run --runtime dry-run
+malaclaw flow run --reset --runtime codex       # or --runtime claude-code
+```
+
+Available examples cover a reviewed repository survey, a reviewed code-change
+pipeline, a bounded harness-native research crew, and typed SDK/module
+composition. See [`examples/README.md`](./examples/README.md) for their
+contracts and safety notes.
+
+## Minimal workflow
 
 Add a `workflow:` block to `malaclaw.yaml`:
 
@@ -204,7 +227,7 @@ tiers, budget approval gates, and the runtime capability rules that constrain
 workflow YAML fields such as `outputs`, `command`, `allowed_tools`, and
 `skills`.
 
-## Provisioning Adapters
+## Optional provisioning adapters
 
 Set top-level `runtime:` when you want MalaClaw to render/install team
 workspaces:
@@ -282,7 +305,7 @@ malaclaw install
 malaclaw diff
 malaclaw doctor
 
-# catalog and templates
+# legacy OpenClaw provisioning catalog
 malaclaw starter list
 malaclaw starter suggest "<idea>"
 malaclaw starter init <id> <dir>
@@ -329,10 +352,11 @@ src/lib/workflow/          # workflow engine, state, validators, runtime dispatc
 src/lib/workflow/runtimes/ # dry-run, script, claude-code, codex, OpenAI-compatible
 src/lib/adapters/          # install/provisioning adapters
 templates/                 # reusable agents, teams, and skill metadata
-packs/                     # reusable team bundles
-starters/                  # curated starter manifests
-demo-projects/             # generated starter catalog and cards
-skills/malaclaw-cook/      # optional OpenClaw-facing manager skill
+examples/                  # current durable Claude Code/Codex workflow examples
+packs/                     # legacy-compatible OpenClaw team bundles
+starters/                  # legacy-compatible OpenClaw provisioning starters
+demo-projects/             # legacy catalog cards; third-party setup required
+skills/                    # installable operator and workflow instruction packages
 dashboard/                 # optional web dashboard
 docs/                      # current docs and archived implementation plans
 ```
@@ -367,6 +391,7 @@ Still intentionally out of scope for now:
 ## Documentation
 
 - [docs/getting-started.md](./docs/getting-started.md)
+- [examples/README.md](./examples/README.md)
 - [docs/workflow-runtime.md](./docs/workflow-runtime.md)
 - [docs/patterns/operator-goal-loop.md](./docs/patterns/operator-goal-loop.md)
 - [docs/local-development.md](./docs/local-development.md)
