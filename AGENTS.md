@@ -8,8 +8,7 @@ repository. `CLAUDE.md` is only a pointer here.
 MalaClaw is a durable execution control plane for long-running, multi-agent
 projects. It turns a project-local `malaclaw.yaml` into a resumable flow with
 file-backed state, approval gates, validators, bounded retries, loops, fanout,
-and worker-runtime dispatch. It also provides optional project provisioners for
-OpenClaw, Claude Code, Codex, and ClawTeam.
+and worker-runtime dispatch.
 
 Keep `malaclaw.yaml` as the canonical workflow IR. Do not add a competing
 scheduler, state store, or detached execution path. A harness worker makes an
@@ -24,7 +23,6 @@ The public boundaries are:
   scheduling, and runtime dispatch.
 - `src/lib/workflow/runtimes/` owns the `WorkerRuntime` implementations.
 - `src/sdk/` is the typed authoring surface; emit schema-valid YAML only.
-- `src/lib/adapters/` owns optional workspace provisioning, not flow execution.
 - `dashboard/` is an optional Fastify + React observer/control surface. It must
   remain usable without MrMaLiang or another downstream extension.
 
@@ -40,9 +38,8 @@ MalaClaw. MrMaLiang is an application layer that consumes this runtime.
   interpolation for workflow commands.
 - Stage IDs and emitted IR are compatibility contracts. Protect SDK/compiler
   changes with golden manifests and structural validation.
-- `malaclaw.lock` is generated state; never hand-edit it.
-- Use existing path, loader, resolver, and adapter helpers. Do not construct
-  managed agent IDs or template paths by hand.
+- Use existing path, loader, and resolver helpers. Do not construct workflow
+  state paths by hand.
 - Keep worker capability declarations, output contracts, validator findings,
   approval records, and retry behavior explicit and fail closed.
 - A crew/harness delegation feature must remain bounded, catalog-driven,
@@ -52,10 +49,10 @@ MalaClaw. MrMaLiang is an application layer that consumes this runtime.
 
 ```text
 src/                       TypeScript CLI, schema, SDK, engine, runtimes
-templates/ packs/ starters/ Reusable agent/team/skill and starter definitions
+templates/scaffold/        SDK workflow/module/validator/Python scaffolds
 dashboard/                 Optional Fastify server and React control surface
 python/                    Schema-derived Python authoring SDK
-skills/                    Installable operator and workflow skills
+skills/                    Workflow instruction packages
 tests/                     Engine, SDK, and integration regression tests
 docs/                      Operator and architecture documentation
 ```

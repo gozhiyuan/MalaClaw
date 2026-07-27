@@ -49,39 +49,12 @@ export function useWs() {
       try {
         const event: WsEvent = JSON.parse(e.data);
         switch (event.type) {
-          case "projects:changed":
-            qc.invalidateQueries({ queryKey: ["projects"] });
-            qc.invalidateQueries({ queryKey: ["overview"] });
-            qc.invalidateQueries({ queryKey: ["runs"] });
-            break;
           case "manifest:changed":
-            qc.invalidateQueries({ queryKey: ["manifest"] });
-            qc.invalidateQueries({ queryKey: ["diff"] });
-            qc.invalidateQueries({ queryKey: ["overview"] });
-            qc.invalidateQueries({ queryKey: ["runs"] });
-            break;
-          case "lockfile:changed":
-            qc.invalidateQueries({ queryKey: ["projects"] });
-            qc.invalidateQueries({ queryKey: ["agents"] });
-            qc.invalidateQueries({ queryKey: ["skills"] });
-            qc.invalidateQueries({ queryKey: ["overview"] });
-            qc.invalidateQueries({ queryKey: ["runs"] });
-            break;
-          case "skills:changed":
-            qc.invalidateQueries({ queryKey: ["skills"] });
-            break;
-          case "memory:changed":
-            qc.invalidateQueries({ queryKey: ["kanban", event.projectId, event.teamId] });
-            qc.invalidateQueries({ queryKey: ["log", event.projectId, event.teamId] });
-            break;
-          case "install:progress":
-            break;
-          case "gateway:agent:status":
-            qc.invalidateQueries({ queryKey: ["agentStatuses"] });
-            break;
-          case "gateway:usage:update":
+          case "flow:changed":
             qc.invalidateQueries({ queryKey: ["usage"] });
             qc.invalidateQueries({ queryKey: ["overview"] });
+            qc.invalidateQueries({ queryKey: ["runs"] });
+            qc.invalidateQueries({ queryKey: ["reviews"] });
             break;
         }
         // Push every parsed event into the module-level store

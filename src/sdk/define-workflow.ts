@@ -8,9 +8,8 @@ export type ManifestOptions = {
   id?: string;
   name?: string;
   description?: string;
-  /** Provisioning target, not a worker runtime. */
-  runtime?: string;
-  packs?: readonly string[];
+  /** Explicit workflow owners. The engine validates owners without provisioning them. */
+  attachedAgents?: readonly string[];
 };
 
 export type DefinedWorkflow = {
@@ -47,7 +46,7 @@ function collectOwners(stages: readonly StageObject[], into: Set<string>): void 
  * mid-run failure after provider spend.
  */
 export function defineWorkflow(input: WorkflowInput): DefinedWorkflow {
-  const { id, name, description, runtime, packs, stages, tool_catalog, ...workflowFields } = input;
+  const { id, name, description, attachedAgents, stages, tool_catalog, ...workflowFields } = input;
 
   if (stages.length === 0) throw new Error("a workflow needs at least one stage");
 
@@ -75,12 +74,15 @@ export function defineWorkflow(input: WorkflowInput): DefinedWorkflow {
       const projectId = options.id ?? id;
       const projectName = options.name ?? name;
       const projectDescription = options.description ?? description;
-      const project = prune({ id: projectId, name: projectName, description: projectDescription });
+      const project = prune({
+        id: projectId,
+        name: projectName,
+        description: projectDescription,
+        attached_agents: options.attachedAgents ? [...options.attachedAgents] : attachedAgents ? [...attachedAgents] : undefined,
+      });
       return Manifest.parse(prune({
         version: 1,
-        runtime: options.runtime ?? runtime,
         project: Object.keys(project).length > 0 ? project : undefined,
-        packs: (options.packs ?? packs)?.map((packId) => ({ id: packId })),
         workflow: source,
       }));
     },

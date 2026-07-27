@@ -28,7 +28,7 @@ describe("malaclaw scaffold", () => {
     expect(source).toMatch(/runtime_policy:\s*\{\s*primary:\s*"dry-run"/s);
     expect(source).toMatch(/id: "repo-report"/);
     expect(source).toMatch(/name: "Repo Report"/);
-    expect(source).toMatch(/packs: \["dev-company"\]/);
+    expect(source).toMatch(/attachedAgents: \["pm"\]/);
     expect(source).toMatch(/from "malaclaw\/sdk"/);
   });
 

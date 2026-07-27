@@ -30,10 +30,8 @@ async function sweep(dir) {
     }
     if (keep.has(target)) continue;
     if (!suffixes.some((suffix) => entry.name.endsWith(suffix))) continue;
-    // Only delete when the TypeScript source it was built from is still present.
-    const base = target.replace(/\.(d\.ts|js)(\.map)?$/, "");
-    const hasSource = await Promise.all([`${base}.ts`, `${base}.tsx`].map((candidate) => fs.access(candidate).then(() => true, () => false)));
-    if (!hasSource.some(Boolean)) continue;
+    // Nothing under these source roots is an authored JS/declaration source.
+    // This also removes orphan output after a TypeScript source is deleted.
     await fs.rm(target, { force: true });
     removed += 1;
   }

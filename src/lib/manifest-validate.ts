@@ -11,9 +11,8 @@ export type ManifestValidation = {
   warnings: string[];
 };
 
-/** Validate the project's malaclaw.yaml: Zod shape + full resolution
- *  (pack/team/agent loading + workflow semantics). Safe to call when no
- *  manifest exists — returns found=false. */
+/** Validate the project's malaclaw.yaml: strict shape plus workflow semantics.
+ * Safe to call when no manifest exists — returns found=false. */
 export async function validateProjectManifest(projectDir?: string): Promise<ManifestValidation> {
   const manifestPath = resolveManifestPath(projectDir);
   try {

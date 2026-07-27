@@ -32,8 +32,8 @@ describe("validateProjectManifest", () => {
   it("accepts a valid workflow-enabled manifest", async () => {
     const dir = await makeProject(`
 version: 1
-packs:
-  - id: dev-company
+project:
+  attached_agents: [pm, tech-lead]
 workflow:
   stages:
     - id: plan
@@ -54,8 +54,8 @@ workflow:
   it("accepts a manifest with a foreach stage", async () => {
     const dir = await makeProject(`
 version: 1
-packs:
-  - id: dev-company
+project:
+  attached_agents: [pm, tech-lead]
 workflow:
   stages:
     - id: outline
@@ -83,8 +83,8 @@ workflow:
   it("rejects a manifest with an unknown stage owner", async () => {
     const dir = await makeProject(`
 version: 1
-packs:
-  - id: dev-company
+project:
+  attached_agents: [pm]
 workflow:
   stages:
     - id: plan
@@ -98,8 +98,8 @@ workflow:
   it("rejects a manifest with duplicate stage ids", async () => {
     const dir = await makeProject(`
 version: 1
-packs:
-  - id: dev-company
+project:
+  attached_agents: [pm]
 workflow:
   stages:
     - id: plan
@@ -115,8 +115,8 @@ workflow:
   it("rejects a manifest whose stage is missing required fields", async () => {
     const dir = await makeProject(`
 version: 1
-packs:
-  - id: dev-company
+project:
+  attached_agents: [pm]
 workflow:
   stages:
     - id: plan
@@ -129,8 +129,8 @@ workflow:
   it("surfaces provenance warnings for a valid manifest", async () => {
     const dir = await makeProject(`
 version: 1
-packs:
-  - id: dev-company
+project:
+  attached_agents: [tech-lead]
 workflow:
   stages:
     - id: build

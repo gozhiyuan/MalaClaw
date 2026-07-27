@@ -8,16 +8,6 @@
           "type": "number",
           "default": 1
         },
-        "runtime": {
-          "type": "string",
-          "enum": [
-            "openclaw",
-            "claude-code",
-            "codex",
-            "clawteam"
-          ],
-          "default": "openclaw"
-        },
         "project": {
           "type": "object",
           "properties": {
@@ -30,12 +20,6 @@
             "description": {
               "type": "string"
             },
-            "starter": {
-              "type": "string"
-            },
-            "entry_team": {
-              "type": "string"
-            },
             "attached_agents": {
               "type": "array",
               "items": {
@@ -44,75 +28,6 @@
             }
           },
           "additionalProperties": false
-        },
-        "packs": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "version": {
-                "type": "string"
-              },
-              "overrides": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                }
-              }
-            },
-            "required": [
-              "id"
-            ],
-            "additionalProperties": false
-          },
-          "default": []
-        },
-        "skills": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "env": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string",
-                  "enum": [
-                    "required",
-                    "optional"
-                  ]
-                }
-              },
-              "targets": {
-                "type": "object",
-                "properties": {
-                  "agents": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "teams": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  }
-                },
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "id"
-            ],
-            "additionalProperties": false
-          },
-          "default": []
         },
         "workflow": {
           "type": "object",

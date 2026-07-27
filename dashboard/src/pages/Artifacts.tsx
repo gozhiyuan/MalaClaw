@@ -21,7 +21,7 @@ export function Artifacts() {
 
   if (runs.isLoading) return <Skeleton rows={5} label="Loading runs" />;
   if (runs.isError) return <ErrorState title="Could not load runs" error={runs.error} onRetry={() => runs.refetch()} />;
-  if ((runs.data ?? []).length === 0) return <EmptyState title="No registered runs" hint="Artifacts are grouped by run; register a project first." />;
+  if ((runs.data ?? []).length === 0) return <EmptyState title="No local runs" hint="Artifacts are grouped by the durable flow in this workspace." />;
 
   const columns: Column<ArtifactRow>[] = [
     { key: "path", header: "Artifact", render: (row) => row.path, mono: true },

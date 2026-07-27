@@ -139,7 +139,7 @@ describe("SDK golden parity", () => {
 
   it("produces the same full manifest", async () => {
     const expected = await handAuthored();
-    const built = throughSdk().manifest({ packs: ["dev-company"] });
+    const built = throughSdk().manifest({ attachedAgents: ["architect", "pm", "writer", "reviewer", "researcher", "ml-engineer"] });
     expect(built).toEqual(expected);
   });
 });
@@ -153,7 +153,7 @@ describe("SDK YAML emitter", () => {
   });
 
   it("emits a manifest that parses and matches the hand-authored fixture", async () => {
-    const emitted = emitManifestYaml(throughSdk(), { banner: false, packs: ["dev-company"] });
+    const emitted = emitManifestYaml(throughSdk(), { banner: false, attachedAgents: ["architect", "pm", "writer", "reviewer", "researcher", "ml-engineer"] });
     expect(Manifest.parse(YAML.parse(emitted))).toEqual(await handAuthored());
   });
 

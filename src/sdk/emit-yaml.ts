@@ -58,10 +58,7 @@ export function emitManifestYaml(
   // drop empty defaulted collections so the output has no filler.
   const body = stringify(prune({
     version: manifest.version,
-    runtime: manifest.runtime,
     project: manifest.project,
-    packs: manifest.packs.length > 0 ? manifest.packs : undefined,
-    skills: manifest.skills.length > 0 ? manifest.skills : undefined,
     workflow: defined.source,
   }));
   verifyManifestRoundTrip(body, defined.workflow);

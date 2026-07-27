@@ -1,6 +1,6 @@
 {
   "name": "malaclaw",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "Workflow and runtime control plane for long-running multi-agent projects",
   "type": "module",
   "license": "MIT",
@@ -29,12 +29,8 @@
     "dashboard/dist/client/",
     "dashboard/server/**/*.js",
     "dashboard/server/**/*.d.ts",
-    "templates/",
-    "packs/",
-    "starters/",
-    "demo-projects/",
+    "templates/scaffold/",
     "examples/",
-    "partials/",
     "skills/",
     "LICENSE",
     "README.md"

@@ -143,20 +143,17 @@ If a runtime changes model, usage, cost, timeout, or quota behavior, update
 
 ## Template Contributions
 
-For agents, teams, packs, and legacy OpenClaw starters:
+For workflow additions:
 
-1. Add YAML under `templates/`, `packs/`, or `starters/`.
-2. Keep IDs lowercase and stable.
-3. Add enough description for `malaclaw starter list` and the legacy dashboard catalog.
+1. Add a durable example under `examples/workflows/` or an SDK module.
+2. Declare every stage owner in `project.attached_agents`.
+3. Keep IDs lowercase and stable.
 4. Run:
 
 ```bash
 node dist/cli.js validate
 npm test
 ```
-
-OpenClaw remains a supported adapter, but new docs and templates should describe
-MalaClaw as a workflow/runtime control plane first.
 
 For a new user-facing Claude Code/Codex workflow, add a durable example under
 `examples/workflows/` instead. It must declare artifact contracts, validators,

@@ -19,7 +19,7 @@ export function Experiments() {
 
   if (runs.isLoading) return <Skeleton rows={5} label="Loading runs" />;
   if (runs.isError) return <ErrorState title="Could not load runs" error={runs.error} onRetry={() => runs.refetch()} />;
-  if ((runs.data ?? []).length === 0) return <EmptyState title="No registered runs" hint="Experiment lineage is read from a registered project workspace." />;
+  if ((runs.data ?? []).length === 0) return <EmptyState title="No local runs" hint="Experiment lineage is read from this workspace." />;
 
   const champion = lineage.data?.lineage.champion_node_id;
   const nodes = (lineage.data?.lineage.nodes ?? []) as LineageRow[];

@@ -69,18 +69,13 @@ export async function preflightManifest(candidate: string, projectDir?: string):
 
   const diagnostics: StudioDiagnostic[] = [];
   if (manifest.workflow) {
-    // Owner existence is checked against *resolved packs* at install time,
-    // which needs a full manifest resolve. Seeding with the owners the
-    // workflow itself declares keeps this preflight fast and avoids reporting
-    // false "unknown owner" errors while still running every artifact,
-    // graph, and condition check.
-    const owners = collectDeclaredOwners(manifest.workflow);
+    const owners = new Set(manifest.project?.attached_agents ?? []);
     const semantics = validateWorkflowSemantics(manifest.workflow, owners);
     for (const message of semantics.errors) diagnostics.push({ severity: "error", message });
     for (const message of semantics.warnings) diagnostics.push({ severity: "warning", message });
     // A capability mismatch is a warning, not an error: the operator may be
     // authoring for a runtime that is not installed on this machine.
-    for (const message of findCapabilityMismatches(manifest.workflow, manifest.runtime ?? "openclaw")) {
+    for (const message of findCapabilityMismatches(manifest.workflow, manifest.workflow.runtime_policy?.primary ?? "dry-run")) {
       diagnostics.push({ severity: "warning", message });
     }
   }
@@ -94,22 +89,6 @@ export async function preflightManifest(candidate: string, projectDir?: string):
     diff: diffLines(current.split("\n"), normalized.split("\n")),
     ...(activeState ? { activeState } : {}),
   };
-}
-
-/** Every owner named anywhere in the workflow, including nested steps. */
-function collectDeclaredOwners(workflow: unknown): Set<string> {
-  const owners = new Set<string>();
-  const walk = (nodes: unknown) => {
-    if (!Array.isArray(nodes)) return;
-    for (const node of nodes) {
-      if (!node || typeof node !== "object") continue;
-      const stage = node as { owner?: unknown; stages?: unknown; steps?: unknown; actions?: unknown };
-      if (typeof stage.owner === "string") owners.add(stage.owner);
-      walk(stage.stages); walk(stage.steps); walk(stage.actions);
-    }
-  };
-  walk((workflow as { stages?: unknown }).stages);
-  return owners;
 }
 
 /** Editing a workflow that already has durable state is not a free action. */

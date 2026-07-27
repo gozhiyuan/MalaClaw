@@ -10,6 +10,7 @@ afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => fs.rm(dir,
 const VALID = `version: 1
 project:
   id: studio-fixture
+  attached_agents: [architect]
 workflow:
   stages:
     - id: analyze

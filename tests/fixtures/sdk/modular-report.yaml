@@ -5,14 +5,10 @@
 # structural workflow hash. If the SDK ever starts emitting something subtly
 # different from what a human would write by hand, that test fails.
 version: 1
-runtime: openclaw
-
 project:
   id: modular-report
   name: Modular Report
-
-packs:
-  - id: dev-company
+  attached_agents: [architect, pm, writer, reviewer, researcher, ml-engineer]
 
 workflow:
   external_inputs:
