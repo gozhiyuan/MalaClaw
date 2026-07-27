@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "candidates": [
+    {
+      "id": "harbor-view-hotel",
+      "name": "Harbor View Hotel",
+      "category": "hotel",
+      "estimated_total_usd": 3780,
+      "claims": [
+        {
+          "claim": "Private meeting room for up to 20 guests",
+          "source_url": "fixtures/harbor-view-hotel.html"
+        },
+        {
+          "claim": "12 minutes from downtown",
+          "source_url": "fixtures/harbor-view-hotel.html"
+        },
+        {
+          "claim": "Free cancellation until 72 hours before arrival",
+          "source_url": "fixtures/harbor-view-hotel.html"
+        },
+        {
+          "claim": "Rooms available on the requested dates",
+          "source_url": "fixtures/harbor-view-hotel.html"
+        }
+      ]
+    },
+    {
+      "id": "mission-loft-hotel",
+      "name": "Mission Loft Hotel",
+      "category": "hotel",
+      "estimated_total_usd": 2970,
+      "claims": [
+        {
+          "claim": "20 minutes from downtown",
+          "source_url": "fixtures/mission-loft-hotel.html"
+        },
+        {
+          "claim": "Private meeting room included",
+          "source_url": "fixtures/mission-loft-hotel.html"
+        }
+      ]
+    },
+    {
+      "id": "grand-central-hotel",
+      "name": "Grand Central Hotel",
+      "category": "hotel",
+      "estimated_total_usd": 7110,
+      "claims": [
+        {
+          "claim": "Six private meeting rooms",
+          "source_url": "fixtures/grand-central-hotel.html"
+        }
+      ]
+    },
+    {
+      "id": "garden-table",
+      "name": "The Garden Table",
+      "category": "restaurant",
+      "estimated_total_usd": 696,
+      "claims": [
+        {
+          "claim": "Full vegetarian tasting menu",
+          "source_url": "fixtures/garden-table.html"
+        },
+        {
+          "claim": "Private dining room seats 16",
+          "source_url": "fixtures/garden-table.html"
+        }
+      ]
+    },
+    {
+      "id": "pier-grill",
+      "name": "Pier Grill",
+      "category": "restaurant",
+      "estimated_total_usd": 480,
+      "claims": [
+        {
+          "claim": "Extensive vegetarian menu",
+          "source_url": "fixtures/pier-grill.html"
+        }
+      ]
+    },
+    {
+      "id": "headlands-hike",
+      "name": "Marin Headlands Guided Hike",
+      "category": "activity",
+      "estimated_total_usd": 540,
+      "claims": [
+        {
+          "claim": "Outdoor activity with transport included",
+          "source_url": "fixtures/headlands-hike.html"
+        }
+      ]
+    },
+    {
+      "id": "bay-sail",
+      "name": "Bay Sailing Charter",
+      "category": "activity",
+      "estimated_total_usd": 1850,
+      "claims": [
+        {
+          "claim": "Outdoor activity for up to 12 guests",
+          "source_url": "fixtures/bay-sail.html"
+        },
+        {
+          "claim": "Free cancellation up to 24 hours before",
+          "source_url": "fixtures/bay-sail.html"
+        }
+      ]
+    },
+    {
+      "id": "downtown-shuttle",
+      "name": "Downtown Shuttle Co",
+      "category": "transport",
+      "estimated_total_usd": 640,
+      "claims": [
+        {
+          "claim": "14 seat van with driver",
+          "source_url": "fixtures/downtown-shuttle.html"
+        }
+      ]
+    }
+  ]
+}

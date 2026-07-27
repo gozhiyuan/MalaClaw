@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "id": "harbor-view-hotel",
+  "price_basis": "stated",
+  "claims": [
+    {
+      "claim": "Private meeting room for up to 20 guests",
+      "status": "supported",
+      "evidence": "Facts list states a private meeting room for up to 20 guests."
+    },
+    {
+      "claim": "12 minutes from downtown",
+      "status": "supported",
+      "evidence": "Page states 12 minutes from downtown."
+    },
+    {
+      "claim": "Free cancellation until 72 hours before arrival",
+      "status": "supported",
+      "evidence": "Cancellation line states free cancellation until 72 hours before arrival."
+    },
+    {
+      "claim": "Rooms available on the requested dates",
+      "status": "unknown",
+      "evidence": "The page advertises nightly rates but does not publish availability for these dates."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+city: San Francisco
+dates:
+  start: 2026-09-18
+  end: 2026-09-20
+attendees: 12
+total_budget_usd: 8000
+requirements:
+  - hotel within 30 minutes of downtown
+  - private meeting room
+  - vegetarian dinner options
+  - one outdoor activity

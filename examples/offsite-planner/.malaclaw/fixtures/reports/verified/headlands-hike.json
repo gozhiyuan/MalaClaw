@@ -1,0 +1,2 @@
+{ "version": 1, "id": "headlands-hike", "price_basis": "stated", "claims": [
+  { "claim": "Outdoor activity with transport included", "status": "supported", "evidence": "Facts list states outdoor activity and transport included." } ] }

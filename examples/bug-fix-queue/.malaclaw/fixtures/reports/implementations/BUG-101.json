@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "issue": "BUG-101",
+  "changed_files": ["src/config.py"],
+  "summary": "Apply file settings after environment defaults so an explicit config wins."
+}

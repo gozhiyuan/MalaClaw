@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111318"/>
+      <stop offset="1" stop-color="#20242D"/>
+    </linearGradient>
+    <linearGradient id="shell" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#FF6B2C"/>
+      <stop offset="0.48" stop-color="#EF3E2E"/>
+      <stop offset="1" stop-color="#B81F2D"/>
+    </linearGradient>
+    <linearGradient id="shell2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#B81F2D"/>
+      <stop offset="1" stop-color="#FF6B2C"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFE07A"/>
+      <stop offset="1" stop-color="#F4A62A"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="24" stdDeviation="28" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+    <filter id="glow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="16" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect x="36" y="36" width="952" height="952" rx="214" fill="url(#bg)"/>
+  <rect x="61" y="61" width="902" height="902" rx="190" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="3"/>
+
+  <g filter="url(#shadow)">
+    <!-- left claw -->
+    <path d="M406 405
+             C346 384 296 350 268 307
+             C237 260 236 210 268 172
+             C300 134 352 124 399 143
+             C439 159 468 193 478 232
+             C445 213 411 214 387 234
+             C362 255 357 289 373 316
+             C389 343 423 355 455 346
+             C447 376 430 395 406 405Z"
+          fill="url(#shell)"/>
+    <path d="M274 174
+             C229 156 180 166 151 201
+             C119 240 121 296 155 333
+             C189 370 246 377 288 351
+             C247 341 219 313 217 278
+             C215 242 238 202 274 174Z"
+          fill="#FF6B2C"/>
+    <path d="M405 401 C360 432 324 477 309 530"
+          fill="none" stroke="url(#shell2)" stroke-width="66" stroke-linecap="round"/>
+
+    <!-- right claw -->
+    <path d="M618 405
+             C678 384 728 350 756 307
+             C787 260 788 210 756 172
+             C724 134 672 124 625 143
+             C585 159 556 193 546 232
+             C579 213 613 214 637 234
+             C662 255 667 289 651 316
+             C635 343 601 355 569 346
+             C577 376 594 395 618 405Z"
+          fill="url(#shell)"/>
+    <path d="M750 174
+             C795 156 844 166 873 201
+             C905 240 903 296 869 333
+             C835 370 778 377 736 351
+             C777 341 805 313 807 278
+             C809 242 786 202 750 174Z"
+          fill="#EF3E2E"/>
+    <path d="M619 401 C664 432 700 477 715 530"
+          fill="none" stroke="url(#shell2)" stroke-width="66" stroke-linecap="round"/>
+
+    <!-- body -->
+    <path d="M512 334
+             C446 334 397 388 397 460
+             L397 650
+             C397 725 449 780 512 780
+             C575 780 627 725 627 650
+             L627 460
+             C627 388 578 334 512 334Z"
+          fill="url(#shell)"/>
+    <path d="M512 367
+             C468 367 436 405 436 457
+             L436 641
+             C436 696 468 737 512 737
+             C556 737 588 696 588 641
+             L588 457
+             C588 405 556 367 512 367Z"
+          fill="#141820" fill-opacity="0.88"/>
+
+    <!-- workflow spine -->
+    <path d="M512 419 L512 680" stroke="#FFF3D6" stroke-opacity="0.75" stroke-width="14" stroke-linecap="round"/>
+    <circle cx="512" cy="434" r="28" fill="url(#gold)"/>
+    <circle cx="512" cy="520" r="28" fill="url(#gold)"/>
+    <circle cx="512" cy="606" r="28" fill="url(#gold)"/>
+    <circle cx="512" cy="692" r="28" fill="url(#gold)"/>
+    <path d="M499 434 l10 11 21 -24" fill="none" stroke="#171A20" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M499 520 l10 11 21 -24" fill="none" stroke="#171A20" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M499 606 l10 11 21 -24" fill="none" stroke="#171A20" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M499 692 l10 11 21 -24" fill="none" stroke="#171A20" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- legs / dispatch -->
+    <path d="M405 504 C355 520 330 551 321 586" fill="none" stroke="#D92E2F" stroke-width="34" stroke-linecap="round"/>
+    <path d="M404 583 C354 602 338 634 333 668" fill="none" stroke="#C52430" stroke-width="32" stroke-linecap="round"/>
+    <path d="M619 504 C669 520 694 551 703 586" fill="none" stroke="#E6402F" stroke-width="34" stroke-linecap="round"/>
+    <path d="M620 583 C670 602 686 634 691 668" fill="none" stroke="#D1302F" stroke-width="32" stroke-linecap="round"/>
+
+    <!-- tail -->
+    <path d="M512 754 L431 828 L512 884 L593 828Z" fill="url(#shell)"/>
+    <path d="M512 779 L458 829 L512 866 L566 829Z" fill="#FF7C2E" fill-opacity="0.72"/>
+    <path d="M431 828 L356 868 L459 902 L512 884Z" fill="#C32531"/>
+    <path d="M593 828 L668 868 L565 902 L512 884Z" fill="#EF3E2E"/>
+  </g>
+
+  <!-- spice spark -->
+  <g filter="url(#glow)">
+    <path d="M512 102 L529 141 L571 145 L539 172 L548 214 L512 192 L476 214 L485 172 L453 145 L495 141Z"
+          fill="url(#gold)"/>
+  </g>
+</svg>

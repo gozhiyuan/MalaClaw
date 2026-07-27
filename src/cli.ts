@@ -71,9 +71,10 @@ flow
   .description("Run the workflow from current state (resumes automatically)")
   .option("--runtime <id>", "Worker runtime to use (default: workflow runtime_policy or dry-run)")
   .option("--reset", "Reinitialize state after a workflow definition change")
+  .option("--simulate", "Rehearse without spend: model/API/remote units run as dry-run; script units still execute")
   .action(async (opts) => {
     const { runFlowRun } = await import("./commands/flow.js");
-    await runFlowRun({ runtime: opts.runtime, reset: opts.reset });
+    await runFlowRun({ runtime: opts.runtime, reset: opts.reset, simulate: opts.simulate });
   });
 
 flow
@@ -150,9 +151,10 @@ flow
   .command("continue")
   .description("Continue a workflow after approvals or blockers are cleared")
   .option("--runtime <id>", "Worker runtime to use (default: workflow runtime_policy or dry-run)")
+  .option("--simulate", "Rehearse without spend: model/API/remote units run as dry-run; script units still execute")
   .action(async (opts) => {
     const { runFlowRun } = await import("./commands/flow.js");
-    await runFlowRun({ runtime: opts.runtime });
+    await runFlowRun({ runtime: opts.runtime, simulate: opts.simulate });
   });
 
 flow
@@ -185,9 +187,10 @@ flow
   .command("resume")
   .description("Clear an operator pause/cancellation and continue from preserved checkpoints")
   .option("--runtime <id>", "Worker runtime to use (default: workflow runtime_policy or dry-run)")
+  .option("--simulate", "Rehearse without spend: model/API/remote units run as dry-run; script units still execute")
   .action(async (opts) => {
     const { runFlowResume } = await import("./commands/flow.js");
-    await runFlowResume({ runtime: opts.runtime });
+    await runFlowResume({ runtime: opts.runtime, simulate: opts.simulate });
   });
 
 flow

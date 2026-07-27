@@ -1,0 +1,2 @@
+{ "version": 1, "id": "downtown-shuttle", "price_basis": "stated", "claims": [
+  { "claim": "14 seat van with driver", "status": "supported", "evidence": "Facts list states a 14 seat van with driver included." } ] }

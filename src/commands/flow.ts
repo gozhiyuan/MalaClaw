@@ -7,7 +7,7 @@ import { getWorkerRuntime, listWorkerRuntimes } from "../lib/workflow/runtimes/r
 import { runRuntimeSmoke } from "../lib/workflow/runtime-smoke.js";
 import { isFlowLockAlive, readFlowLock } from "../lib/workflow/lock.js";
 
-export async function runFlowRun(opts: { runtime?: string; reset?: boolean }): Promise<void> {
+export async function runFlowRun(opts: { runtime?: string; reset?: boolean; simulate?: boolean }): Promise<void> {
   const workspaceDir = process.cwd();
   const manifest = await loadManifest(workspaceDir);
   const resolved = await resolveManifest(manifest, { projectDir: workspaceDir });
@@ -17,17 +17,46 @@ export async function runFlowRun(opts: { runtime?: string; reset?: boolean }): P
   }
   for (const w of resolved.workflowWarnings) console.log(`⚠ ${w}`);
 
-  const runtime = getWorkerRuntime(opts.runtime ?? resolved.workflow.runtime_policy?.primary ?? "dry-run");
+  const selection = runtimeSelection(opts, resolved.workflow.runtime_policy?.primary);
+  const runtime = getWorkerRuntime(selection.baseRuntimeId);
   const health = await runtime.checkAvailable();
   if (!health.available) {
     console.log(`✗ Runtime "${runtime.id}" is not available${health.detail ? `: ${health.detail}` : ""}`);
     process.exit(1);
   }
+  if (selection.simulate) console.log(SIMULATE_NOTICE);
 
-  const state = await runFlow({ workflow: resolved.workflow, workspaceDir, runtime, reset: opts.reset });
+  const state = await runFlow({
+    workflow: resolved.workflow,
+    workspaceDir,
+    runtime,
+    reset: opts.reset,
+    explicitRuntimeId: selection.explicitRuntimeId,
+    simulate: selection.simulate,
+  });
   printState(state);
   await printUsageSummary(workspaceDir);
   if (state.status === "failed") process.exit(1);
+}
+
+const SIMULATE_NOTICE =
+  "◐ Simulating: model, API, and remote-job units are served by dry-run; script units still execute.";
+
+/** Separate "the operator named a runtime" from "the manifest defaulted to one".
+ *  The engine needs both: an explicit flag outranks `runtime_policy.primary`,
+ *  while the base runtime is only what gets health-checked up front. */
+function runtimeSelection(
+  opts: { runtime?: string; simulate?: boolean },
+  policyPrimary: string | undefined,
+): { baseRuntimeId: string; explicitRuntimeId?: string; simulate?: boolean } {
+  if (opts.simulate) {
+    // Health-check dry-run, not a harness the rehearsal will never call.
+    return { baseRuntimeId: "dry-run", explicitRuntimeId: opts.runtime, simulate: true };
+  }
+  return {
+    baseRuntimeId: opts.runtime ?? policyPrimary ?? "dry-run",
+    explicitRuntimeId: opts.runtime,
+  };
 }
 
 export async function runFlowStatus(): Promise<void> {
@@ -145,11 +174,11 @@ export async function runFlowRecoverOrphan(): Promise<void> {
   printState(state);
 }
 
-export async function runFlowResume(opts: { runtime?: string }): Promise<void> {
+export async function runFlowResume(opts: { runtime?: string; simulate?: boolean }): Promise<void> {
   const state = await resumeFlow(process.cwd());
   console.log("✓ Operator control cleared; resuming from preserved state.");
   printState(state);
-  await runFlowRun({ runtime: opts.runtime });
+  await runFlowRun({ runtime: opts.runtime, simulate: opts.simulate });
 }
 
 export async function runFlowRetry(): Promise<void> {
@@ -259,6 +288,7 @@ export async function runFlowSupervise(opts: {
     workflow: resolved.workflow,
     workspaceDir,
     runtime,
+    explicitRuntimeId: opts.runtime,
     baseRetryMs: opts.retryMinutes * 60_000,
     maxRetryMs: opts.maxRetryMinutes * 60_000,
     maxDurationMs: opts.maxHours * 60 * 60_000,

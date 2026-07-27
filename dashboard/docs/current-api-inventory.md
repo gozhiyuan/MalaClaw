@@ -1,8 +1,15 @@
-# Current dashboard API inventory (UI-0.2)
+# Dashboard API inventory at UI-0.2 (historical baseline)
 
-Baseline captured before the operator-first redesign. Every endpoint the SPA
-depends on today, how it is refreshed, and what the redesign intends to do with
-it.
+Baseline captured *before* the operator-first redesign: every endpoint the SPA
+depended on at that point, how it was refreshed, and what the redesign intended
+to do with it.
+
+> **This is a snapshot, not current state.** It is deliberately left as captured
+> so the migration record stays readable. Some endpoints listed here no longer
+> exist — in particular the provisioning surfaces (`/api/starters`,
+> `/api/starters/:id/init`) were removed in 2.0.0 along with the `starters/`,
+> `demo-projects/`, and `packs/` catalog. For what the server serves today, read
+> `dashboard/server/routes/`.
 
 **Why this exists:** UI-3.1 introduces a normalized run API and UI-3.6 retires
 the Flow page. This document is the record of what must keep working during

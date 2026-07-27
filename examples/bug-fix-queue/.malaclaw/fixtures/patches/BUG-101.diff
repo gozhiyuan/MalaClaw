@@ -1,0 +1,12 @@
+diff --git a/src/config.py b/src/config.py
+--- a/src/config.py
++++ b/src/config.py
+@@ -7,6 +7,6 @@ outranks the environment defaults a deployment happens to inherit.
+ 
+ def resolve_settings(env_defaults, file_settings):
+     """Merge environment defaults with file settings, file winning."""
+-    resolved = dict(file_settings)
+-    resolved.update(env_defaults)
++    resolved = dict(env_defaults)
++    resolved.update(file_settings)
+     return resolved

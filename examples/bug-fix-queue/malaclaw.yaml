@@ -1,0 +1,135 @@
+version: 1
+project:
+  id: bug-fix-queue
+  name: Overnight bug-fix queue
+  attached_agents:
+    - maintainer
+    - fixer
+    - release-manager
+workflow:
+  external_inputs:
+    - issues.json
+    - src
+    - tests
+    - scripts
+    - schemas
+  max_parallel: 2
+  stages:
+    # 1. Evidence first. The only stage allowed to decide what "failing" means,
+    #    and it decides before any model has seen the code.
+    - id: inspect
+      title: Run the suite and record objective failure evidence
+      owner: maintainer
+      runtime: script
+      command: { cmd: python3, args: [scripts/inspect_repository.py] }
+      outputs:
+        - path: reports/baseline.json
+          schema_ref: schemas/baseline.schema.json
+        - reports/failures.json
+        - reports/repository-map.json
+      validators: [required_output_exists, json_parseable]
+
+    # 2. Judgment. Investigating three unrelated failures and naming their root
+    #    causes is exactly what a harness worker is good at.
+    - id: plan
+      title: Investigate every failure and propose a bounded repair plan
+      owner: maintainer
+      runtime: claude-code
+      inputs:
+        - issues.json
+        - reports/baseline.json
+        - reports/failures.json
+        - reports/repository-map.json
+      allowed_tools: [Read, Glob, Grep, Bash]
+      instructions:
+        - Write ONLY reports/plan.json.
+        - Investigate each failing test in reports/failures.json and identify the
+          real root cause in src/. Do not edit any file in this stage.
+        - Every issue id must come from issues.json, suspected_files must be
+          paths under src/, and acceptance_tests must name real test modules.
+        - State the root cause as a mechanism, not a restatement of the symptom.
+      outputs:
+        - path: reports/plan.json
+          schema_ref: schemas/plan.schema.json
+      validators: [required_output_exists, json_parseable]
+      retry: { max_attempts: 2 }
+      requires_human_approval: true
+      review:
+        question: Approve this repair plan before any code is modified?
+        choices: [approve, revise, reject]
+        related_artifacts: [reports/failures.json]
+
+    # 3. One bounded unit per issue. Each gets its own attempts, logs, prompt,
+    #    and output contract — so a crash after two repairs resumes at the third
+    #    instead of asking one agent to reconstruct the whole session.
+    - id: repair
+      type: foreach
+      foreach: reports/plan.issues
+      item_name: issue
+      max_parallel: 2
+      steps:
+        - id: patch
+          title: Produce a minimal patch for one issue
+          owner: fixer
+          runtime: codex
+          inputs: [reports/plan.json]
+          allowed_tools: [Read, Glob, Grep, Bash, Edit, Write]
+          instructions:
+            - "You are fixing exactly one issue: {{issue.id}}. Ignore the others."
+            - Read reports/plan.json for its root cause and acceptance tests.
+            - "Write a unified diff to patches/{{issue.id}}.diff in git diff format,\n               with a/ and b/ path prefixes, so it applies with `git apply -p1`."
+            - Change only files under src/. Never edit tests — they are the
+              contract you are being measured against.
+            - "Also write reports/implementations/{{issue.id}}.json describing\n               what you changed and why."
+          outputs:
+            - patches/{{issue.id}}.diff
+            - path: reports/implementations/{{issue.id}}.json
+              schema_ref: schemas/implementation.schema.json
+          validators: [required_output_exists]
+          retry: { max_attempts: 2 }
+
+    # 4. Certification. A script re-derives the truth on a clean copy; a patch
+    #    that does not fix the bug is recorded as a verdict, never as a crash.
+    - id: verify
+      type: foreach
+      foreach: reports/plan.issues
+      item_name: issue
+      max_parallel: 2
+      steps:
+        - id: certify
+          title: Apply one patch to a clean tree and re-run the tests
+          owner: fixer
+          runtime: script
+          inputs: [reports/plan.json]
+          command:
+            cmd: python3
+            args: [scripts/apply_and_verify.py, --issue, "{{issue.id}}"]
+          outputs:
+            - path: reports/verified/{{issue.id}}.json
+              schema_ref: schemas/verdict.schema.json
+          validators: [required_output_exists, json_parseable]
+
+    # 5. Judgment again, over evidence it did not produce — then a human owns
+    #    the decision to ship.
+    - id: release
+      title: Review the certified patches and propose a merge order
+      owner: release-manager
+      runtime: claude-code
+      inputs: [reports/plan.json]
+      allowed_tools: [Read, Glob, Grep]
+      instructions:
+        - Read every verdict in reports/verified/ before writing anything.
+        - Write reports/release-review.md and reports/release-notes.md.
+        - A verdict whose accepted field is false is blocked. Never describe a
+          blocked issue as fixed, and never state a test result that does not
+          appear in a verdict file.
+        - Say whether the accepted patches overlap, and recommend a merge order.
+      outputs:
+        - reports/release-review.md
+        - reports/release-notes.md
+      validators: [required_output_exists, non_empty_markdown]
+      requires_human_approval: true
+      review:
+        question: Apply the accepted patches and leave any blocked issue open?
+        choices: [approve, revise, reject]
+        related_artifacts: [reports/release-review.md]

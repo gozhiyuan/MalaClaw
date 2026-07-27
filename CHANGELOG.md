@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `malaclaw flow run|continue|resume --simulate`: rehearse a workflow whose
+  stages pin expensive runtimes. Every unit that would reach a model, an API, or
+  a remote adapter is served by `dry-run`, while `script` units still execute,
+  so validators, artifact contracts, approval gates, and durable state are all
+  exercised for real. It applies last and only ever downgrades — a rehearsal
+  cannot start spending.
+- `examples/bug-fix-queue/`: a runnable quick start. A Python repository with
+  three real bugs, planned by Claude Code, repaired by Codex one bounded unit
+  per issue, and certified by a script that checks for regressions against the
+  recorded baseline rather than demanding a fully green suite.
+- `examples/offsite-planner/`: a non-coding quick start. Freeze constraints,
+  research candidates, independently verify every claim, enforce budget ceilings
+  arithmetically, and stop for human approval before anything is sent. Ships
+  local HTML fixtures so it runs with no network, accounts, or API keys.
+- The execution smoke now rehearses both quick-start examples end to end under
+  `--simulate` and asserts they reach their approval gates and spend no tokens.
+
+### Fixed
+
+- **An explicit `--runtime` was silently ignored when the manifest set
+  `runtime_policy.primary`.** Resolution returned the policy default ahead of
+  the operator's flag, so `malaclaw flow run --runtime codex` against a manifest
+  pinned to `dry-run` quietly kept simulating — including in three shipped
+  examples whose READMEs documented exactly that command. Precedence is now
+  stage pin → `model_tier` → `--runtime` → `runtime_policy.primary` → default.
+
 ## 1.1.0 — 2026-07-26
 
 ### Added

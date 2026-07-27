@@ -67,7 +67,22 @@ import {
   validationFailureClassFromItems,
 } from "./failures.js";
 
-export type RunFlowOptions = {
+/** How this invocation may deviate from the runtimes written in the manifest.
+ *
+ * Stage pins stay absolute: a `script` verifier must never be silently promoted
+ * to a model. The only two legitimate deviations are an operator naming a
+ * runtime for one run, and `--simulate` standing in for spend. */
+export type RuntimeSelection = {
+  /** Runtime the operator named explicitly for this invocation (`--runtime`).
+   * Outranks `runtime_policy.primary`, which is only the manifest's default —
+   * a flag the operator typed is newer intent than a file. */
+  explicitRuntimeId?: string;
+  /** Rehearsal: serve every unit that would reach a model, an API, or a remote
+   * adapter from `dry-run`, while `script` units still execute for real. */
+  simulate?: boolean;
+};
+
+export type RunFlowOptions = RuntimeSelection & {
   workflow: WorkflowDef;
   workspaceDir: string;
   runtime: WorkerRuntime;
@@ -78,6 +93,9 @@ export type RunFlowOptions = {
   /** Label recorded in the workspace lock (cli/dashboard/supervisor). */
   lockHolder?: string;
 };
+
+/** Stand-in runtime for `--simulate`. */
+const SIMULATION_RUNTIME_ID = "dry-run";
 
 const MAX_BACKOFFS = 5;
 // Skill documents are prompt context, not an unbounded workspace dump. These
@@ -266,12 +284,35 @@ async function missingRequiredInputFindings(workspaceDir: string, inputs: string
   return findings;
 }
 
-function resolveRuntimeId(spec: WorkUnitSpec, workflow: WorkflowDef, fallback: string): string {
-  if (spec.runtime) return spec.runtime;
-  if (spec.model_tier && workflow.model_tiers?.[spec.model_tier]) {
-    return workflow.model_tiers[spec.model_tier].runtime;
-  }
-  return workflow.runtime_policy?.primary ?? fallback;
+/** Resolve the runtime for one unit.
+ *
+ * Precedence, strongest first:
+ *   1. the stage's own `runtime:`   — a contract the author pinned
+ *   2. `model_tier`                 — an indirection over the same thing
+ *   3. `--runtime` from the operator — explicit intent for THIS invocation
+ *   4. `runtime_policy.primary`      — the manifest's default
+ *   5. the built-in fallback
+ *
+ * `--simulate` then applies on top, replacing anything that would spend with
+ * `dry-run`. It deliberately runs last and only ever downgrades: rehearsing
+ * must never turn a cheap unit into an expensive one.
+ */
+function resolveRuntimeId(
+  spec: WorkUnitSpec,
+  workflow: WorkflowDef,
+  fallback: string,
+  selection: RuntimeSelection = {},
+): string {
+  const declared =
+    spec.runtime ??
+    (spec.model_tier ? workflow.model_tiers?.[spec.model_tier]?.runtime : undefined) ??
+    selection.explicitRuntimeId ??
+    workflow.runtime_policy?.primary ??
+    fallback;
+  // `script` still executes: its determinism is what makes a rehearsal worth
+  // anything, and it costs nothing to run.
+  if (selection.simulate && declared !== "script") return SIMULATION_RUNTIME_ID;
+  return declared;
 }
 
 function resolveModel(spec: WorkUnitSpec, workflow: WorkflowDef): string | undefined {
@@ -318,8 +359,9 @@ function unitCapabilityFindings(
   spec: WorkUnitSpec,
   workflow: WorkflowDef,
   fallbackRuntimeId: string,
+  selection: RuntimeSelection = {},
 ): string[] {
-  const runtimeId = resolveRuntimeId(spec, workflow, fallbackRuntimeId);
+  const runtimeId = resolveRuntimeId(spec, workflow, fallbackRuntimeId, selection);
   let capabilities;
   try {
     capabilities = getWorkerRuntime(runtimeId).capabilities;
@@ -354,7 +396,11 @@ function unitCapabilityFindings(
 
 /** Pre-execution check: every unit's declared needs vs its resolved runtime's
  *  capabilities. Returns human-readable mismatches; empty means safe to run. */
-export function findCapabilityMismatches(workflow: WorkflowDef, fallbackRuntimeId: string): string[] {
+export function findCapabilityMismatches(
+  workflow: WorkflowDef,
+  fallbackRuntimeId: string,
+  selection: RuntimeSelection = {},
+): string[] {
   const findings: string[] = [];
   const visit = (stage: WorkflowStage): void => {
     if (!stage.enabled) return;
@@ -365,7 +411,7 @@ export function findCapabilityMismatches(workflow: WorkflowDef, fallbackRuntimeI
     if ("steps" in stage) {
       for (const step of stage.steps) {
         if (!step.enabled) continue;
-        findings.push(...unitCapabilityFindings(stepToSpec(stage, step, "item"), workflow, fallbackRuntimeId));
+        findings.push(...unitCapabilityFindings(stepToSpec(stage, step, "item"), workflow, fallbackRuntimeId, selection));
       }
       return;
     }
@@ -373,11 +419,11 @@ export function findCapabilityMismatches(workflow: WorkflowDef, fallbackRuntimeI
       const allowed = stage.allowed_actions.length > 0 ? new Set(stage.allowed_actions) : null;
       for (const action of workflow.tool_catalog) {
         if (allowed && !allowed.has(action.id)) continue;
-        findings.push(...unitCapabilityFindings(actionToSpec(stage, action, { id: `capability-${action.id}`, tool: action.id, finding_ids: [], rationale: "capability preflight", acceptance_criteria: [] }), workflow, fallbackRuntimeId));
+        findings.push(...unitCapabilityFindings(actionToSpec(stage, action, { id: `capability-${action.id}`, tool: action.id, finding_ids: [], rationale: "capability preflight", acceptance_criteria: [] }), workflow, fallbackRuntimeId, selection));
       }
       return;
     }
-    findings.push(...unitCapabilityFindings(stageToSpec(stage), workflow, fallbackRuntimeId));
+    findings.push(...unitCapabilityFindings(stageToSpec(stage), workflow, fallbackRuntimeId, selection));
   };
   for (const stage of workflow.stages) visit(stage);
   return findings;
@@ -658,7 +704,7 @@ async function runUnit(
   }
 
   const maxAttempts = spec.retry?.max_attempts ?? 2;
-  const requestedRuntimeId = resolveRuntimeId(spec, workflow, runtime.id);
+  const requestedRuntimeId = resolveRuntimeId(spec, workflow, runtime.id, opts);
   const unitRuntime = requestedRuntimeId === runtime.id ? runtime : getWorkerRuntime(requestedRuntimeId);
   const requestedModel = resolveModel(spec, workflow);
   unit.requestedRuntime = requestedRuntimeId;
@@ -1835,7 +1881,7 @@ export async function runFlow(opts: RunFlowOptions): Promise<FlowState> {
 export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> {
   const { workflow, workspaceDir } = opts;
 
-  const mismatches = findCapabilityMismatches(workflow, opts.runtime.id);
+  const mismatches = findCapabilityMismatches(workflow, opts.runtime.id, opts);
   if (mismatches.length > 0) {
     throw new Error(
       "Stage/runtime capability mismatches (fix the manifest or pick another --runtime):\n" +

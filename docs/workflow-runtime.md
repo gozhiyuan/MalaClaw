@@ -312,12 +312,39 @@ resume and are distinct from post-success review gates
 
 ## Stage Runtime Selection
 
-Resolution order:
+Resolution order, strongest first:
 
-1. stage or step `runtime:`,
-2. stage or step `model_tier:`,
-3. `workflow.runtime_policy.primary`,
-4. CLI fallback passed to `malaclaw flow run --runtime <id>`.
+1. stage or step `runtime:` — a contract the author pinned,
+2. stage or step `model_tier:` — an indirection over the same thing,
+3. `malaclaw flow run --runtime <id>` — explicit operator intent for this invocation,
+4. `workflow.runtime_policy.primary` — the manifest's default,
+5. the built-in fallback (`dry-run`).
+
+An explicit `--runtime` outranks `runtime_policy.primary`: a flag the operator
+typed now is newer intent than a default written in a file. A stage's own pin
+outranks both, so a deterministic `script` verifier can never be promoted to a
+model by a flag.
+
+### Rehearsing a pinned workflow: `--simulate`
+
+Because pins are absolute, a workflow that pins its agent stages has no way to
+be rehearsed by choosing a different runtime. `--simulate` is the one switch
+that relaxes them:
+
+```bash
+malaclaw flow run --simulate
+malaclaw flow continue --simulate
+```
+
+Every unit that would reach a model, an API, or a remote adapter is served by
+`dry-run`; `script` units still execute for real, so validators, artifact
+contracts, gates, and durable state are all exercised. It applies last and only
+ever downgrades — a rehearsal cannot start spending, even if `--runtime codex`
+is also passed.
+
+Pair it with `.malaclaw/fixtures/<output path>` to give the simulated stages
+realistic content, so downstream scripts run against believable input rather
+than a generic placeholder.
 
 Example:
 

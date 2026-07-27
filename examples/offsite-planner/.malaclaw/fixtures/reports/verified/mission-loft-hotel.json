@@ -1,0 +1,3 @@
+{ "version": 1, "id": "mission-loft-hotel", "price_basis": "stated", "claims": [
+  { "claim": "20 minutes from downtown", "status": "supported", "evidence": "Page states 20 minutes from downtown." },
+  { "claim": "Private meeting room included", "status": "contradicted", "evidence": "The page advertises a shared co-working lounge, not a private meeting room." } ] }
