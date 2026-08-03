@@ -5,7 +5,7 @@ import path from "node:path";
 import { WorkflowDef } from "../src/lib/schema.js";
 import { runFlow, approveFlow, cancelFlow, recoverOrphanedFlow, getFlowStatus, pauseFlow, resumeFlow, retryFailedFlow, migrateFlow, reopenFlowFrom } from "../src/lib/workflow/engine.js";
 import { DryRunRuntime } from "../src/lib/workflow/runtimes/dry-run.js";
-import { readEvents } from "../src/lib/workflow/state.js";
+import { readEvents, readFlowControl } from "../src/lib/workflow/state.js";
 import { readFlowFailures } from "../src/lib/workflow/failures.js";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "../src/lib/workflow/runtimes/base.js";
 import { CLI_HARNESS_CAPABILITIES } from "../src/lib/workflow/runtimes/base.js";
@@ -407,6 +407,17 @@ describe("runFlow", () => {
     expect(reset.units.plan.attempts).toBe(1);
     const events = await readEvents(ws);
     expect(events.filter((event) => event.type === "flow_initialized")).toHaveLength(2);
+  });
+
+  it("clears a durable cancellation request before resetting the graph", async () => {
+    const ws = await makeWorkspace();
+    await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
+    await cancelFlow(ws);
+    expect(await readFlowControl(ws)).toMatchObject({ action: "cancel" });
+
+    const reset = await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime(), reset: true });
+    expect(reset.status).toBe("completed");
+    expect(await readFlowControl(ws)).toBeNull();
   });
 
   it("runs a foreach stage after a producer emits an item artifact", async () => {
