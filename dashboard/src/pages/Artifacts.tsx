@@ -16,7 +16,12 @@ export function Artifacts() {
   const artifacts = useRunArtifacts(activeRun);
   const [selected, setSelected] = useState<string>();
   const [compareWith, setCompareWith] = useState<string>();
-  const preview = useArtifactPreview(activeRun, selected);
+  const selectedArtifact = (artifacts.data ?? []).find((artifact) => artifact.id === selected);
+  const selectedIsBinary = selectedArtifact?.kind === "pdf" || selectedArtifact?.kind === "image";
+  // The preview API correctly refuses binary data.  Do not make that request
+  // for a selected PDF/image, otherwise the dashboard renders its safety guard
+  // as a misleading preview failure.
+  const preview = useArtifactPreview(activeRun, selectedIsBinary ? undefined : selected);
   const comparison = useArtifactPreview(activeRun, compareWith);
 
   if (runs.isLoading) return <Skeleton rows={5} label="Loading runs" />;
@@ -29,6 +34,7 @@ export function Artifacts() {
     { key: "bytes", header: "Size", render: (row) => `${row.bytes.toLocaleString()} B` },
   ];
   const downloadHref = (id: string) => `/api/runs/${encodeURIComponent(activeRun)}/artifacts/${encodeURIComponent(id)}/download`;
+  const viewHref = (id: string) => `/api/runs/${encodeURIComponent(activeRun)}/artifacts/${encodeURIComponent(id)}/view`;
 
   return (
     <div>
@@ -67,7 +73,13 @@ export function Artifacts() {
                 {(artifacts.data ?? []).filter((row) => row.id !== selected).map((row) => <option key={row.id} value={row.id}>Compare with {row.path}</option>)}
               </select>
             </label>
-            {preview.isError
+            {selectedIsBinary && selectedArtifact
+              ? <ArtifactPreview
+                  name={selectedArtifact.path}
+                  kind={selectedArtifact.kind as ArtifactKind}
+                  viewHref={viewHref(selectedArtifact.id)}
+                />
+              : preview.isError
               ? <ErrorState title="This artifact cannot be previewed" error={preview.error} />
               : compareWith && comparison.data && preview.data
                 ? <TextDiff before={preview.data.content} after={comparison.data.content} labels={[preview.data.artifact.path, comparison.data.artifact.path]} />
