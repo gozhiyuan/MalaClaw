@@ -1910,6 +1910,11 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // must not depend on a manifest-hash change; otherwise a stopped or
   // partially completed run cannot re-execute corrected deterministic stages.
   let state = opts.reset ? null : await loadFlowState(workspaceDir);
+  // Reset means "start this graph again", including after an operator
+  // cancellation. Controls intentionally live outside state.json so they can
+  // interrupt a running scheduler; discard an old pause/cancel request here
+  // or the newly initialized flow would immediately stop at its first unit.
+  if (opts.reset) await clearFlowControl(workspaceDir);
   // An IR-generation change alters what existing unit records MEAN, so it is
   // reset-class and checked before the structural hash — otherwise the operator
   // gets the vaguer "definition changed" message for a categorically different

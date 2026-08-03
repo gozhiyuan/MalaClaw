@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.2.0 — 2026-08-03
+
+### Added
+
+- Dashboard: **view a PDF or image artifact in the browser.** A new
+  `/api/runs/:runId/artifacts/:artifactId/view` endpoint serves those two kinds
+  inline, through the same declared-output allowlist as preview and download.
+  Because an artifact is worker output, `/view` treats it as untrusted: a
+  concrete media type per extension (never a `image/*` wildcard, which `nosniff`
+  makes unrenderable), `Content-Security-Policy: sandbox` so a scriptable SVG or
+  a JavaScript-bearing PDF cannot execute against the dashboard origin that owns
+  the flow control APIs, `default-src 'none'` on SVG, and
+  `Cross-Origin-Resource-Policy: same-origin`. The bounded text-preview API is
+  unchanged and still refuses binary kinds.
+
+### Fixed
+
+- **Selecting a PDF or image reported a preview failure.** The Artifacts page
+  requested a text preview for every selection, so the preview API's deliberate
+  refusal of binary content surfaced as "This artifact cannot be previewed".
+  The page no longer makes a request it knows will be rejected.
+- **A flow reset after a cancellation stopped again immediately.** The
+  pause/cancel control lives outside `state.json` so it can interrupt a running
+  scheduler, and `--reset` rebuilt the flow state without clearing it. A reset
+  graph initialized cleanly and then halted at its first unit, recoverable only
+  by deleting the control file by hand. Reset now clears the control first, as
+  `approveFlow` and `resumeFlow` already do.
+
 ## 2.1.0 — 2026-07-26
 
 ### Added

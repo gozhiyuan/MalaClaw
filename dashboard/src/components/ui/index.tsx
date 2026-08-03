@@ -193,17 +193,17 @@ export function RawData({ name, text }: { name: string; text: string }) {
 export type ArtifactKind = "markdown" | "json" | "jsonl" | "image" | "pdf" | "csv" | "text";
 
 /**
- * Render a bounded artifact preview. Binary kinds are never inlined — they are
- * offered as an explicit download, matching the server, which refuses to send
- * them through the preview endpoint at all.
+ * Render a bounded artifact preview. Binary kinds are never sent through the
+ * text-preview endpoint; PDFs/images use a separately allowlisted view URL.
  */
-export function ArtifactPreview({ name, kind, content, truncated, downloadHref }: {
-  name: string; kind: ArtifactKind; content?: string; truncated?: boolean; downloadHref?: string;
+export function ArtifactPreview({ name, kind, content, truncated, downloadHref, viewHref }: {
+  name: string; kind: ArtifactKind; content?: string; truncated?: boolean; downloadHref?: string; viewHref?: string;
 }) {
   if (kind === "image" || kind === "pdf") {
     return (
       <div className="ui-artifact">
-        <p className="ui-state-hint">{kind === "pdf" ? "PDF" : "Image"} artifacts open on demand rather than inline.</p>
+        <p className="ui-state-hint">{kind === "pdf" ? "PDF" : "Image"} artifacts open on demand in a separate tab.</p>
+        {viewHref && <a className="shell-button" href={viewHref} target="_blank" rel="noreferrer">View {name}</a>}
         {downloadHref && <a className="shell-button" href={downloadHref}>Open {name}</a>}
       </div>
     );
