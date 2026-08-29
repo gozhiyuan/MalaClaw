@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.3.0 — 2026-08-29
+
+### Added
+
+- Workflow stages and dispatched actions can declare a semantic `phase`, which
+  is persisted in run state and grouped by the dashboard into an explicit
+  phase graph without coupling MalaClaw to any one writing workflow.
+- Runtime policies, model tiers, stages, and dispatched actions support Codex
+  `model_reasoning_effort`; run state and the dashboard expose the requested
+  and actual model/effort for each unit.
+- The dashboard can reopen the smallest failed top-level stage while applying
+  an explicit per-unit or active-run limit increase, with auditable control
+  events and race-safe continuation.
+
+### Fixed
+
+- Recoverable action failures can continue through an action-dispatch stage,
+  and focused repairs no longer fail freshness validation merely because an
+  unrelated sibling output was intentionally unchanged.
+- Dashboard server packaging now copies its runtime dependencies reliably, and
+  active-run controls no longer lose a continuation request to stale state.
+
 ## 2.2.0 — 2026-08-03
 
 ### Added
