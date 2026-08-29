@@ -43,6 +43,31 @@
             "artifact_type": {
               "type": "string"
             },
+            "phase_catalog": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "id",
+                  "title"
+                ],
+                "additionalProperties": false
+              }
+            },
             "external_inputs": {
               "type": "array",
               "items": {
@@ -62,6 +87,14 @@
                   "type": "string",
                   "minLength": 1,
                   "default": "dry-run"
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "model_reasoning_effort": {
+                  "type": "string",
+                  "minLength": 1
                 },
                 "fallback": {
                   "type": "array",
@@ -184,6 +217,10 @@
                   },
                   "title": {
                     "type": "string"
+                  },
+                  "phase": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
                   },
                   "owner": {
                     "type": "string",
@@ -375,6 +412,10 @@
                   "model": {
                     "type": "string"
                   },
+                  "model_reasoning_effort": {
+                    "type": "string",
+                    "minLength": 1
+                  },
                   "model_tier": {
                     "type": "string"
                   },
@@ -416,6 +457,10 @@
                       },
                       "title": {
                         "type": "string"
+                      },
+                      "phase": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]*$"
                       },
                       "max_rounds": {
                         "type": "integer",
@@ -486,6 +531,10 @@
                                 "title": {
                                   "type": "string"
                                 },
+                                "phase": {
+                                  "type": "string",
+                                  "pattern": "^[a-z][a-z0-9_-]*$"
+                                },
                                 "foreach": {
                                   "type": "string",
                                   "minLength": 1
@@ -521,6 +570,9 @@
                                       },
                                       "title": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/title"
+                                      },
+                                      "phase": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/phase"
                                       },
                                       "owner": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/owner"
@@ -585,6 +637,9 @@
                                       "model": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model"
                                       },
+                                      "model_reasoning_effort": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model_reasoning_effort"
+                                      },
                                       "model_tier": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model_tier"
                                       },
@@ -622,6 +677,10 @@
                                 "title": {
                                   "type": "string"
                                 },
+                                "phase": {
+                                  "type": "string",
+                                  "pattern": "^[a-z][a-z0-9_-]*$"
+                                },
                                 "owner": {
                                   "type": "string",
                                   "minLength": 1
@@ -650,6 +709,9 @@
                                     "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
                                   },
                                   "default": []
+                                },
+                                "continue_on_recoverable_failure": {
+                                  "type": "boolean"
                                 },
                                 "skippable": {
                                   "type": "boolean",
@@ -683,6 +745,9 @@
                                 },
                                 "title": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/title"
+                                },
+                                "phase": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/phase"
                                 },
                                 "owner": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/owner"
@@ -746,6 +811,9 @@
                                 },
                                 "model": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model"
+                                },
+                                "model_reasoning_effort": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model_reasoning_effort"
                                 },
                                 "model_tier": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/model_tier"

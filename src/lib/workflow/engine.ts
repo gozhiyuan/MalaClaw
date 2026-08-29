@@ -115,6 +115,7 @@ const PAUSE_OUTCOMES = new Set([
 
 export type WorkUnitSpec = {
   key: string;
+  phase?: string;
   title?: string;
   owner: string;
   inputs: string[];
@@ -137,6 +138,7 @@ export type WorkUnitSpec = {
   retry?: { max_attempts: number };
   runtime?: string;
   model?: string;
+  model_reasoning_effort?: string;
   model_tier?: string;
   command?: { cmd: string; args: string[] };
   enabled: boolean;
@@ -315,10 +317,18 @@ function resolveRuntimeId(
   return declared;
 }
 
-function resolveModel(spec: WorkUnitSpec, workflow: WorkflowDef): string | undefined {
+function resolveModel(spec: WorkUnitSpec, workflow: WorkflowDef, runtimeId: string): string | undefined {
   if (spec.model) return spec.model;
-  if (spec.model_tier) return workflow.model_tiers?.[spec.model_tier]?.model;
-  return undefined;
+  const tierModel = spec.model_tier ? workflow.model_tiers?.[spec.model_tier]?.model : undefined;
+  if (tierModel) return tierModel;
+  return runtimeId === workflow.runtime_policy?.primary ? workflow.runtime_policy?.model : undefined;
+}
+
+function resolveModelReasoningEffort(spec: WorkUnitSpec, workflow: WorkflowDef, runtimeId: string): string | undefined {
+  if (spec.model_reasoning_effort) return spec.model_reasoning_effort;
+  return runtimeId === workflow.runtime_policy?.primary
+    ? workflow.runtime_policy?.model_reasoning_effort
+    : undefined;
 }
 
 function normalizeFallback(candidate: RuntimeFallbackCandidate): { runtime: string; model?: string } {
@@ -502,23 +512,55 @@ async function staleAttemptFindings(
   allowUnchangedOutputs: string[],
   before: Map<string, OutputSnapshot | null>,
 ): Promise<ValidatorFinding[]> {
-  const findings: ValidatorFinding[] = [];
   const after = await outputSnapshots(workspaceDir, outputs);
   const allowed = new Set(allowUnchangedOutputs);
-  for (const output of concreteOutputs(outputs)) {
-    if (allowed.has(output)) continue;
+  // A glob output (for example chapters/*.md) represents the real mutable
+  // artifact set, but is intentionally excluded from per-file snapshots.
+  // Do not then infer that a focused repair made no change merely because an
+  // unrelated concrete sibling (such as paper/abstract.md) was untouched.
+  // The stage's regular output and domain validators still verify wildcard
+  // artifacts; freshness remains strict for stages with only concrete paths.
+  const hasPatternOutput = outputs.some((output) => output.includes("*") || output.includes("{{"));
+  const freshnessCandidates = hasPatternOutput
+    ? []
+    : concreteOutputs(outputs).filter((output) => !allowed.has(output));
+  // A unit can legitimately own several artifacts while making a focused
+  // repair to only one of them (for example, revising chapters without
+  // rewriting an already-valid abstract).  Requiring *every* declared output
+  // to change turns that safe, minimal edit into an expensive retry.  Still
+  // require a material change to at least one non-pass-through output, so a
+  // worker cannot satisfy the contract solely with artifacts from an earlier
+  // attempt.
+  const refreshed = freshnessCandidates.some((output) => {
     const previous = before.get(output) ?? null;
     const current = after.get(output) ?? null;
-    if (!current) continue; // required_output_exists reports the clearer finding.
-    if (previous && previous.size === current.size && previous.mtimeMs === current.mtimeMs && previous.ctimeMs === current.ctimeMs) {
-      findings.push(validatorFinding(
-        "stale_attempt_output",
-        `stale_attempt_output: "${output}" was not updated by the current attempt`,
-        { artifact: output, source: "stale_attempt_output" },
-      ));
-    }
+    if (!current) return false; // required_output_exists gives the clearer finding.
+    return !previous
+      || previous.size !== current.size
+      || previous.mtimeMs !== current.mtimeMs
+      || previous.ctimeMs !== current.ctimeMs;
+  });
+
+  if (freshnessCandidates.length === 0 || refreshed) return [];
+  const unchanged = freshnessCandidates.filter((output) => {
+    const previous = before.get(output) ?? null;
+    const current = after.get(output) ?? null;
+    return Boolean(previous && current
+      && previous.size === current.size
+      && previous.mtimeMs === current.mtimeMs
+      && previous.ctimeMs === current.ctimeMs);
+  });
+  if (unchanged.length > 0) {
+    return [validatorFinding(
+      "stale_attempt_output",
+      `stale_attempt_output: no required output was updated by the current attempt (${unchanged.map((output) => `"${output}"`).join(", ")})`,
+      { artifact: unchanged.join(", "), source: "stale_attempt_output" },
+    )];
   }
-  return findings;
+
+  // Missing outputs are reported by required_output_exists, and should not be
+  // reclassified as a freshness issue.
+  return [];
 }
 
 async function writeAttemptReceipt(
@@ -664,6 +706,7 @@ async function runUnit(
   const unitKey = spec.key;
   state.units[unitKey] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
   const unit = state.units[unitKey];
+  unit.phase ??= spec.phase;
 
   // Controls deliberately live outside state.json: a dashboard can request a
   // pause or cancellation while this engine is saving progress without either
@@ -706,11 +749,14 @@ async function runUnit(
   const maxAttempts = spec.retry?.max_attempts ?? 2;
   const requestedRuntimeId = resolveRuntimeId(spec, workflow, runtime.id, opts);
   const unitRuntime = requestedRuntimeId === runtime.id ? runtime : getWorkerRuntime(requestedRuntimeId);
-  const requestedModel = resolveModel(spec, workflow);
+  const requestedModel = resolveModel(spec, workflow, requestedRuntimeId);
+  const requestedModelReasoningEffort = resolveModelReasoningEffort(spec, workflow, requestedRuntimeId);
   unit.requestedRuntime = requestedRuntimeId;
   unit.actualRuntime = unitRuntime.id;
   unit.requestedModel = requestedModel;
   unit.actualModel = requestedModel;
+  unit.requestedModelReasoningEffort = requestedModelReasoningEffort;
+  unit.actualModelReasoningEffort = requestedModelReasoningEffort;
 
   // Required inputs are a stage precondition, not something a worker should
   // discover after spending model/runtime budget. Optional inputs remain
@@ -838,6 +884,7 @@ async function runUnit(
           allowedTools: spec.allowed_tools.length > 0 ? spec.allowed_tools : undefined,
           imagePaths,
           model: requestedModel, promptPath, logPath,
+          modelReasoningEffort: requestedModelReasoningEffort,
           abortSignal: abortController.signal,
           remoteJob: unit.remoteJob,
         });
@@ -879,6 +926,7 @@ async function runUnit(
       allowedTools: spec.allowed_tools.length > 0 ? spec.allowed_tools : undefined,
         imagePaths,
         model: requestedModel, promptPath, logPath,
+        modelReasoningEffort: requestedModelReasoningEffort,
         abortSignal: abortController.signal,
       });
       await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel);
@@ -908,6 +956,9 @@ async function runUnit(
         // id. Bare cross-runtime fallbacks use their runtime default; same-
         // runtime fallbacks keep the selected model unless overridden.
         const fallbackModel = fallback.model ?? (fallback.runtime === unitRuntime.id ? requestedModel : undefined);
+        const fallbackModelReasoningEffort = fallback.runtime === unitRuntime.id
+          ? requestedModelReasoningEffort
+          : undefined;
         await appendEvent(workspaceDir, {
           type: "runtime_fallback", key: unitKey,
           from: unitRuntime.id, to: fallback.runtime, fromModel: requestedModel,
@@ -915,6 +966,7 @@ async function runUnit(
         });
         unit.actualRuntime = fallback.runtime;
         unit.actualModel = fallbackModel;
+        unit.actualModelReasoningEffort = fallbackModelReasoningEffort;
         const fallbackStartedAt = Date.now();
         result = await fallbackRuntime.runStage({
           owner: spec.owner, instructions: prompt,
@@ -924,6 +976,7 @@ async function runUnit(
           allowedTools: spec.allowed_tools.length > 0 ? spec.allowed_tools : undefined,
           imagePaths,
           model: fallbackModel, promptPath, logPath,
+          modelReasoningEffort: fallbackModelReasoningEffort,
           abortSignal: abortController.signal,
         });
         await recordAttemptTelemetry(workspaceDir, state, unitKey, result, fallbackStartedAt, fallback.runtime, fallbackModel);
@@ -1037,6 +1090,7 @@ async function runStandardStage(
   const spec = stageToSpec(stage);
   state.units[spec.key] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
   const unit = state.units[spec.key];
+  unit.phase ??= spec.phase;
   // An operator `revise` grants one extra round beyond the declared budget.
   const maxRounds = (stage.max_rounds ?? 1) + (unit.extraRounds ?? 0);
   let lastCurrent: number | undefined;
@@ -1134,6 +1188,7 @@ function mapContractKeys(
 function stageToSpec(stage: StandardStage): WorkUnitSpec {
   return {
     key: stage.id,
+    phase: stage.phase,
     stageId: stage.id,
     title: stage.title,
     owner: stage.owner,
@@ -1154,6 +1209,7 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     retry: stage.retry,
     runtime: stage.runtime,
     model: stage.model,
+    model_reasoning_effort: stage.model_reasoning_effort,
     model_tier: stage.model_tier,
     command: stage.command,
     enabled: stage.enabled,
@@ -1196,6 +1252,7 @@ type ActionPlan = z.infer<typeof ActionPlan>;
 function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, planned: PlannedAction): WorkUnitSpec {
   return {
     key: `${dispatch.id}.${action.id}[${planned.id}]`,
+    phase: action.phase ?? dispatch.phase,
     stageId: dispatch.id,
     stepId: action.id,
     itemId: planned.id,
@@ -1227,6 +1284,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     retry: action.retry,
     runtime: action.runtime,
     model: action.model,
+    model_reasoning_effort: action.model_reasoning_effort,
     model_tier: action.model_tier,
     command: action.command,
     enabled: action.enabled,
@@ -1254,7 +1312,7 @@ async function runActionDispatchStage(
   opts: RunFlowOptions,
   state: FlowState,
 ): Promise<StageOutcome> {
-  state.units[stage.id] ??= UnitState.parse({});
+  state.units[stage.id] ??= UnitState.parse({ phase: stage.phase });
   const dispatcher = state.units[stage.id];
   if (!stage.enabled) {
     await markSkipped(opts.workspaceDir, state, stage.id, stage.disabled_reason);
@@ -1302,10 +1360,12 @@ async function runActionDispatchStage(
   dispatcher.status = "running";
   await saveFlowState(opts.workspaceDir, state);
   const executions: Array<Record<string, unknown>> = [];
+  let continuedRecoverableFailure = false;
   for (const planned of plan.actions) {
     const action = catalog.get(planned.tool)!;
     const spec = actionToSpec(stage, action, planned);
-    state.units[spec.key] ??= UnitState.parse({});
+    state.units[spec.key] ??= UnitState.parse({ phase: spec.phase });
+    state.units[spec.key].phase ??= spec.phase;
     const unit = state.units[spec.key];
     if (unit.status === "succeeded" || unit.status === "skipped") {
       if (action.requires_operator_response && !unit.approvalGranted) {
@@ -1340,6 +1400,22 @@ async function runActionDispatchStage(
     const outcome = await runUnit(spec, opts, state);
     executions.push({ id: planned.id, tool: planned.tool, status: outcome, rationale: planned.rationale, finding_ids: planned.finding_ids });
     if (outcome !== "succeeded") {
+      const recoverable = unit.lastOutcome === "timeout" || unit.lastOutcome === "rate_limited";
+      if (outcome === "failed" && stage.continue_on_recoverable_failure === true && recoverable) {
+        continuedRecoverableFailure = true;
+        executions[executions.length - 1] = {
+          ...executions[executions.length - 1],
+          status: "failed_recoverable",
+          remediation: "Action was left failed for explicit retry; independent actions continued.",
+        };
+        await appendEvent(opts.workspaceDir, {
+          type: "action_dispatch_recoverable_failure_continued",
+          key: spec.key,
+          action: planned.tool,
+          outcome: unit.lastOutcome,
+        });
+        continue;
+      }
       dispatcher.status = outcome === "failed" ? "failed" : "pending";
       if (outcome === "failed") dispatcher.lastError = `action ${planned.id} (${planned.tool}) failed`;
       await writeActionDispatchReport(opts.workspaceDir, stage, { version: 1, status: outcome, plan_path: stage.plan_path, executions });
@@ -1354,7 +1430,7 @@ async function runActionDispatchStage(
     }
   }
   dispatcher.status = "succeeded";
-  await writeActionDispatchReport(opts.workspaceDir, stage, { version: 1, status: "completed", plan_path: stage.plan_path, executions });
+  await writeActionDispatchReport(opts.workspaceDir, stage, { version: 1, status: continuedRecoverableFailure ? "partial_failure" : "completed", plan_path: stage.plan_path, executions });
   await appendEvent(opts.workspaceDir, { type: "action_dispatch_completed", key: stage.id, actions: executions.map((entry) => entry.tool) });
   return "succeeded";
 }
@@ -1368,6 +1444,7 @@ function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): Wo
     (command ? { ...command, cmd: mapPath(command.cmd), args: command.args.map(mapPath) } : command) as T;
   return {
     key: `${stage.id}.${step.id}[${itemId}]`,
+    phase: step.phase ?? stage.phase,
     stageId: stage.id,
     stepId: step.id,
     itemId,
@@ -1392,6 +1469,7 @@ function stepToSpec(stage: ForeachStage, step: WorkflowStep, itemId: string): Wo
     retry: step.retry,
     runtime: step.runtime,
     model: step.model,
+    model_reasoning_effort: step.model_reasoning_effort,
     model_tier: step.model_tier,
     command: mapCommand(step.command),
     enabled: stage.enabled && step.enabled,
@@ -1470,7 +1548,7 @@ async function ensureForeachExpansion(
         if (!step.enabled) {
           await markSkipped(opts.workspaceDir, state, key, step.disabled_reason);
         } else {
-          state.units[key] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
+          state.units[key] ??= { status: "pending", phase: step.phase ?? stage.phase, attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
         }
       }
     }
@@ -1592,6 +1670,7 @@ function ensureLoopRoundUnits(stage: LoopStage, state: FlowState, roundNumber: n
     const key = `${roundPrefix}-${child.id}`;
     state.units[key] ??= {
       status: "pending",
+      phase: child.phase ?? stage.phase,
       attempts: 0,
       rounds: 0,
       approvalGranted: false,
@@ -1608,6 +1687,7 @@ async function runExecutableStage(
 ): Promise<StageOutcome> {
   state.units[stage.id] ??= {
     status: "pending",
+    phase: stage.phase,
     attempts: 0,
     rounds: 0,
     approvalGranted: false,
@@ -1668,6 +1748,7 @@ async function runLoopStage(
 ): Promise<StageOutcome> {
   state.units[stage.id] ??= {
     status: "pending",
+    phase: stage.phase,
     attempts: 0,
     rounds: 0,
     approvalGranted: false,
@@ -1955,6 +2036,12 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
     const unit = state.units[stage.id];
     if (unit.status === "succeeded" || unit.status === "skipped") continue;
 
+    if (stage.phase && state.phases[stage.phase] !== "running") {
+      state.phases[stage.phase] = "running";
+      await appendEvent(workspaceDir, { type: "phase_started", phase: stage.phase, key: stage.id });
+      await saveFlowState(workspaceDir, state);
+    }
+
     if (state.pendingApprovals.length > 0) {
       state.status = "paused_for_approval";
       await saveFlowState(workspaceDir, state);
@@ -1967,6 +2054,7 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
     await saveFlowState(workspaceDir, state);
 
     if (outcome === "failed") {
+      if (stage.phase) state.phases[stage.phase] = "failed";
       state.status = "failed";
       await appendEvent(workspaceDir, { type: "flow_failed", key: stage.id });
       await saveFlowState(workspaceDir, state);
@@ -1990,8 +2078,30 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
       await saveFlowState(workspaceDir, state);
       return state;
     }
+
+    if (stage.phase) {
+      const phaseHasRemaining = workflow.stages.some((candidate) =>
+        candidate.phase === stage.phase &&
+        !["succeeded", "skipped"].includes(state.units[candidate.id]?.status ?? "pending")
+      );
+      if (!phaseHasRemaining) {
+        state.phases[stage.phase] = "succeeded";
+        await appendEvent(workspaceDir, { type: "phase_completed", phase: stage.phase, key: stage.id });
+        await saveFlowState(workspaceDir, state);
+      }
+    }
   }
 
+  for (const phase of Object.keys(state.phases)) {
+    if (state.phases[phase] === "succeeded") continue;
+    const complete = workflow.stages
+      .filter((stage) => stage.phase === phase)
+      .every((stage) => ["succeeded", "skipped"].includes(state.units[stage.id]?.status ?? "pending"));
+    if (complete) {
+      state.phases[phase] = "succeeded";
+      await appendEvent(workspaceDir, { type: "phase_completed", phase });
+    }
+  }
   state.status = "completed";
   await appendEvent(workspaceDir, { type: "flow_completed" });
   await saveFlowState(workspaceDir, state);
@@ -2268,6 +2378,9 @@ export async function retryFailedFlow(workspaceDir: string): Promise<FlowState> 
     retried.push(key);
   }
   if (retried.length === 0) throw new Error("Flow is failed but has no failed units to retry.");
+  for (const [phase, status] of Object.entries(state.phases)) {
+    if (status === "failed") state.phases[phase] = "pending";
+  }
   state.status = "idle";
   await appendEvent(workspaceDir, { type: "flow_retry_requested", keys: retried });
   await saveFlowState(workspaceDir, state);
@@ -2302,12 +2415,14 @@ export async function migrateFlow(workspaceDir: string, workflow: WorkflowDef): 
 
   const added: string[] = [];
   for (const stage of workflow.stages) {
+    if (stage.phase && state.phases[stage.phase] === undefined) state.phases[stage.phase] = "pending";
     if (state.units[stage.id]) continue;
-    state.units[stage.id] = UnitState.parse({});
+    state.units[stage.id] = UnitState.parse({ phase: stage.phase });
     added.push(stage.id);
   }
   const previousHash = state.workflowHash;
   state.workflowHash = nextHash;
+  state.phaseCatalog = workflow.phase_catalog ?? [];
   if (state.status === "completed" && added.length > 0) state.status = "idle";
   await appendEvent(workspaceDir, {
     type: "flow_migrated",
@@ -2335,11 +2450,15 @@ export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef
   const reopened = workflow.stages.slice(start).map((stage) => stage.id);
   const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
   for (const id of reopened) {
-    state.units[id] = UnitState.parse({});
+    const stage = workflow.stages.find((candidate) => candidate.id === id);
+    state.units[id] = UnitState.parse({ phase: stage?.phase });
     for (const key of Object.keys(state.units)) {
       if (key !== id && belongsTo(key, id)) delete state.units[key];
     }
     delete state.foreachItems[id];
+  }
+  for (const stage of workflow.stages.slice(start)) {
+    if (stage.phase) state.phases[stage.phase] = "pending";
   }
   const reopenedSet = new Set(reopened);
   state.pendingApprovals = state.pendingApprovals.filter((approval) => !reopenedSet.has(approval.stageId));
@@ -2465,11 +2584,15 @@ export async function forkFlow(
   const resetSet = new Set(partition.reset);
   const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
   for (const id of partition.reset) {
-    forkState.units[id] = UnitState.parse({});
+    const stage = workflow.stages.find((candidate) => candidate.id === id);
+    forkState.units[id] = UnitState.parse({ phase: stage?.phase });
     for (const key of Object.keys(forkState.units)) {
       if (key !== id && belongsTo(key, id)) delete forkState.units[key];
     }
     delete forkState.foreachItems[id];
+  }
+  for (const stage of workflow.stages) {
+    if (resetSet.has(stage.id) && stage.phase) forkState.phases[stage.phase] = "pending";
   }
   forkState.pendingApprovals = state.pendingApprovals.filter((a) => !resetSet.has(a.stageId));
 

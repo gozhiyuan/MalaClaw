@@ -67,6 +67,31 @@ function quotaThenSuccess(unitKey: string, blockedRounds: number) {
 }
 
 describe("superviseFlow", () => {
+  it("persists the workflow default model and reasoning effort for dashboard inspection", async () => {
+    const ws = await makeWorkspace();
+    let received: Pick<StageRunRequest, "model" | "modelReasoningEffort"> | undefined;
+    const runtime = {
+      id: "dry-run",
+      capabilities: new DryRunRuntime().capabilities,
+      checkAvailable: () => new DryRunRuntime().checkAvailable(),
+      async runStage(req: StageRunRequest): Promise<StageRunResult> {
+        received = { model: req.model, modelReasoningEffort: req.modelReasoningEffort };
+        return new DryRunRuntime().runStage(req);
+      },
+    };
+    const wf = WorkflowDef.parse({
+      runtime_policy: { primary: "dry-run", model: "gpt-5.6-luna", model_reasoning_effort: "medium" },
+      stages: [{ id: "a", owner: "pm", outputs: ["a.md"], model: "gpt-5.6-terra", model_reasoning_effort: "high" }],
+    });
+
+    const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime });
+    expect(received).toEqual({ model: "gpt-5.6-terra", modelReasoningEffort: "high" });
+    expect(state.units.a).toMatchObject({
+      requestedModel: "gpt-5.6-terra", actualModel: "gpt-5.6-terra",
+      requestedModelReasoningEffort: "high", actualModelReasoningEffort: "high",
+    });
+  });
+
   it("retries through quota blockers with backoff and completes", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({

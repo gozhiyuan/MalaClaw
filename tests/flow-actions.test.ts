@@ -6,6 +6,7 @@ import { WorkflowDef } from "../src/lib/schema.js";
 import { runFlow } from "../src/lib/workflow/engine.js";
 import { DryRunRuntime } from "../src/lib/workflow/runtimes/dry-run.js";
 import { readEvents } from "../src/lib/workflow/state.js";
+import type { WorkerRuntime } from "../src/lib/workflow/runtimes/base.js";
 
 const tempDirs: string[] = [];
 async function workspace(): Promise<string> {
@@ -17,8 +18,10 @@ afterEach(async () => { while (tempDirs.length) await fs.rm(tempDirs.pop()!, { r
 
 function workflow() {
   return WorkflowDef.parse({
+    phase_catalog: [{ id: "specify", title: "Specify" }, { id: "improve", title: "Improve" }],
     tool_catalog: [{
       id: "revise_sections",
+      phase: "improve",
       owner: "editor",
       inputs: ["reviews/action-plan.json"],
       outputs: ["chapters/revised.md"],
@@ -26,10 +29,11 @@ function workflow() {
       validators: ["required_output_exists"],
     }],
     stages: [
-      { id: "planner", owner: "reviewer", outputs: ["reviews/action-plan.json"] },
+      { id: "planner", phase: "specify", owner: "reviewer", outputs: ["reviews/action-plan.json"] },
       {
         type: "action_dispatch",
         id: "dispatch",
+        phase: "improve",
         owner: "orchestrator",
         plan_path: "reviews/action-plan.json",
         allowed_actions: ["revise_sections"],
@@ -52,6 +56,7 @@ describe("action_dispatch", () => {
     const state = await runFlow({ workflow: workflow(), workspaceDir: ws, runtime });
     expect(state.status).toBe("completed");
     expect(state.units["dispatch.revise_sections[expand-intro]"].status).toBe("succeeded");
+    expect(state.units["dispatch.revise_sections[expand-intro]"].phase).toBe("improve");
     await fs.access(path.join(ws, "chapters", "revised.md"));
     const report = JSON.parse(await fs.readFile(path.join(ws, "reports", "action-dispatch.json"), "utf-8"));
     expect(report.executions[0]).toMatchObject({ tool: "revise_sections", finding_ids: ["short-intro"] });
@@ -74,6 +79,44 @@ describe("action_dispatch", () => {
     const report = JSON.parse(await fs.readFile(path.join(ws, "reports", "action-dispatch.json"), "utf-8"));
     expect(report.status).toBe("rejected");
     await expect(fs.access(path.join(ws, "chapters", "revised.md"))).rejects.toThrow();
+  });
+
+  it("continues independent actions after a configured recoverable dispatch failure", async () => {
+    const ws = await workspace();
+    const continued = WorkflowDef.parse({
+      tool_catalog: [
+        { id: "retrieve", owner: "editor", inputs: ["reviews/action-plan.json"], outputs: ["reports/retrieval.md"], instructions: ["Retrieve."] },
+        { id: "revise_sections", owner: "editor", inputs: ["reviews/action-plan.json"], outputs: ["chapters/revised.md"], instructions: ["Revise."], model: "gpt-5.6-terra", model_reasoning_effort: "high" },
+      ],
+      stages: [
+        { id: "planner", owner: "reviewer", outputs: ["reviews/action-plan.json"] },
+        { type: "action_dispatch", id: "dispatch", owner: "orchestrator", plan_path: "reviews/action-plan.json", continue_on_recoverable_failure: true },
+      ],
+    });
+    const dryRun = new DryRunRuntime({ fixtures: {
+      "reviews/action-plan.json": JSON.stringify({ version: 1, findings: [{ id: "f1", severity: "major", summary: "Repair." }], actions: [
+        { id: "retrieve", tool: "retrieve", finding_ids: ["f1"], rationale: "Retrieve." },
+        { id: "revise", tool: "revise_sections", finding_ids: ["f1"], rationale: "Revise." },
+      ] }),
+    } });
+    let revisionEffort: string | undefined;
+    const runtime: WorkerRuntime = {
+      id: "dry-run",
+      capabilities: dryRun.capabilities,
+      checkAvailable: () => dryRun.checkAvailable(),
+      async runStage(request) {
+        if (request.unitKey.includes("dispatch.retrieve")) return { outcome: "timeout", producedFiles: [], message: "network timeout" };
+        if (request.unitKey.includes("dispatch.revise_sections")) revisionEffort = request.modelReasoningEffort;
+        return dryRun.runStage(request);
+      },
+    };
+    const state = await runFlow({ workflow: continued, workspaceDir: ws, runtime });
+    expect(state.status).toBe("completed");
+    expect(state.units["dispatch.retrieve[retrieve]"].status).toBe("failed");
+    expect(state.units["dispatch.revise_sections[revise]"].status).toBe("succeeded");
+    expect(revisionEffort).toBe("high");
+    const report = JSON.parse(await fs.readFile(path.join(ws, "reports", "action-dispatch.json"), "utf-8"));
+    expect(report.status).toBe("partial_failure");
   });
 
   it("requires budget approval for the selected catalog action, not the whole dispatcher", async () => {

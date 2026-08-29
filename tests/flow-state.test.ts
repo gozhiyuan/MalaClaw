@@ -102,6 +102,31 @@ describe("workflow IR version", () => {
     expect((await loadFlowState(ws))?.irVersion).toBe(2);
   });
 
+  it("initializes declared lifecycle phases", async () => {
+    const ws = await makeWorkspace();
+    const workflow = WorkflowDef.parse({
+      phase_catalog: [
+        { id: "specify", title: "Specify", description: "Define the work." },
+        { id: "write", title: "Write" },
+      ],
+      stages: [
+      { id: "plan", phase: "specify", owner: "pm" },
+      { id: "draft", phase: "write", owner: "writer" },
+    ] });
+    const state = await initFlowState(workflow, ws);
+    expect(state.phases).toEqual({ specify: "pending", write: "pending" });
+    expect(state.phaseCatalog).toEqual(workflow.phase_catalog);
+    expect(state.units.plan.phase).toBe("specify");
+    expect(state.units.draft.phase).toBe("write");
+  });
+
+  it("rejects a stage phase missing from a declared phase catalog", () => {
+    expect(() => WorkflowDef.parse({
+      phase_catalog: [{ id: "write", title: "Write" }],
+      stages: [{ id: "plan", phase: "specify", owner: "pm" }],
+    })).toThrow(/Unknown phase/);
+  });
+
   it("defaults irVersion to 1 for state files written before the field existed", async () => {
     const ws = await makeWorkspace();
     await initFlowState(wf, ws);

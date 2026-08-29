@@ -40,6 +40,20 @@ export function parseCodexTokensUsed(output: string): number | undefined {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+export function buildCodexArgs(req: StageRunRequest, options: CodexOptions = {}): string[] {
+  return options.argsOverride ?? [
+    "exec",
+    "--sandbox", "workspace-write",
+    "--skip-git-repo-check",
+    "--ephemeral",
+    ...(req.model ? ["-m", req.model] : []),
+    ...(req.modelReasoningEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(req.modelReasoningEffort)}`] : []),
+    ...(options.extraArgs ?? []),
+    ...(req.imagePaths ?? []).flatMap((image) => ["--image", image]),
+    "-", // read the prompt from stdin
+  ];
+}
+
 /** Headless Codex worker: `codex exec` (non-interactive by design) with a
  *  workspace-write sandbox. The stage contract goes in via stdin. Flags
  *  current as of 2026-07 — adjust via options if the CLI changes. */
@@ -79,16 +93,7 @@ export class CodexRuntime implements WorkerRuntime {
   async runStage(req: StageRunRequest): Promise<StageRunResult> {
     const logPath =
       req.logPath ?? path.join(req.workspaceDir, ".malaclaw", "flow", "logs", `${req.unitKey}.log`);
-    const args = this.options.argsOverride ?? [
-      "exec",
-      "--sandbox", "workspace-write",
-      "--skip-git-repo-check",
-      "--ephemeral",
-      ...(req.model ? ["-m", req.model] : []),
-      ...(this.options.extraArgs ?? []),
-      ...(req.imagePaths ?? []).flatMap((image) => ["--image", image]),
-      "-", // read the prompt from stdin
-    ];
+    const args = buildCodexArgs(req, this.options);
 
     const result = await runSubprocess({
       bin: this.bin(),

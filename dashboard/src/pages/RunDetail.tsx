@@ -20,6 +20,7 @@ export function RunDetail() {
   const [selected, setSelected] = useState<string>();
   const [view, setView] = useState<"graph" | "timeline">("graph");
   const [hideSettled, setHideSettled] = useState(false);
+  const [selectedPhase, setSelectedPhase] = useState<string>();
   const [selectedArtifact, setSelectedArtifact] = useState<string>();
   const preview = useArtifactPreview(runId, selectedArtifact);
 
@@ -56,6 +57,21 @@ export function RunDetail() {
         </Disclosure>
       </section>
 
+      {run.data.phaseSummaries.length > 0 && (
+        <section className="run-phases" aria-label="Workflow phases">
+          {run.data.phaseSummaries.map((phase, index) => (
+            <div className="run-phase" key={phase.id}>
+              {index > 0 && <span className="run-phase-connector" aria-hidden="true">→</span>}
+              <button type="button" className="run-phase-button" aria-pressed={selectedPhase === phase.id} onClick={() => setSelectedPhase((current) => current === phase.id ? undefined : phase.id)} title={phase.description}>
+                <span className="run-phase-name">{phase.title}</span>
+                <span className="run-phase-progress">{phase.completedUnits}/{phase.totalUnits} units</span>
+                <StatusBadge status={phase.status}>{phase.status}</StatusBadge>
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
       <SplitPane
         main={(
           <section className="overview-section" aria-labelledby="run-units">
@@ -72,7 +88,7 @@ export function RunDetail() {
               </div>
             </div>
             {view === "graph"
-              ? <RunGraph nodes={nodes} selected={selected} onSelect={setSelected} hideSettled={hideSettled} />
+              ? <RunGraph nodes={nodes} selected={selected} onSelect={setSelected} hideSettled={hideSettled} phases={run.data.phaseCatalog} selectedPhase={selectedPhase} />
               : <RunTimeline events={run.data.events} selected={selected} onSelect={setSelected} />}
           </section>
         )}
@@ -84,11 +100,16 @@ export function RunDetail() {
                 id: "summary", label: "Summary", content: (
                   <dl className="unit-summary">
                     <div><dt>Status</dt><dd><StatusBadge status={unit.status}>{unit.status}</StatusBadge></dd></div>
+                    <div><dt>Phase</dt><dd>{unit.phase ?? "unassigned"}</dd></div>
                     <div><dt>Group</dt><dd>{unit.group ?? "top level"}</dd></div>
                     <div><dt>Attempts</dt><dd>{unit.attempts}</dd></div>
                     <div><dt>Rounds</dt><dd>{unit.rounds ?? 0}</dd></div>
                     <div><dt>Requested runtime</dt><dd>{unit.requestedRuntime ?? "—"}</dd></div>
                     <div><dt>Actual runtime</dt><dd>{unit.actualRuntime ?? "not started"}</dd></div>
+                    <div><dt>Requested model</dt><dd>{unit.requestedModel ?? "not assigned"}</dd></div>
+                    <div><dt>Actual model</dt><dd>{unit.actualModel ?? "not started"}</dd></div>
+                    <div><dt>Requested reasoning effort</dt><dd>{unit.requestedModelReasoningEffort ?? "not assigned"}</dd></div>
+                    <div><dt>Actual reasoning effort</dt><dd>{unit.actualModelReasoningEffort ?? "not started"}</dd></div>
                     {unit.lastError && <div><dt>Outcome</dt><dd className="danger">{unit.lastError}</dd></div>}
                   </dl>
                 ),

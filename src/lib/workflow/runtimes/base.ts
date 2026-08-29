@@ -46,6 +46,9 @@ export type StageRunRequest = {
    * terminate their child process and return the `cancelled` outcome. */
   abortSignal?: AbortSignal;
   model?: string;
+  /** Runtime-specific model thinking budget. Codex maps this to its
+   * `model_reasoning_effort` config override. */
+  modelReasoningEffort?: string;
   promptPath?: string;
   logPath?: string;
   /** Persisted opaque handle from an earlier remote-job submit/poll call. */

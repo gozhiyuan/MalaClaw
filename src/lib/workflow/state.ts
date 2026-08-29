@@ -6,6 +6,9 @@ import { StageRunOutcome, type WorkflowDef } from "../schema.js";
 
 export const UnitState = z.object({
   status: z.enum(["pending", "running", "succeeded", "skipped", "failed"]).default("pending"),
+  /** Product-defined lifecycle phase copied from the exact unit specification
+   * so dynamically materialized work remains groupable without re-inferring. */
+  phase: z.string().regex(/^[a-z][a-z0-9_-]*$/).optional(),
   attempts: z.number().int().default(0),
   /** Completed revision rounds (max_rounds/stop_when loops). */
   rounds: z.number().int().default(0),
@@ -21,6 +24,8 @@ export const UnitState = z.object({
   actualRuntime: z.string().optional(),
   requestedModel: z.string().optional(),
   actualModel: z.string().optional(),
+  requestedModelReasoningEffort: z.string().optional(),
+  actualModelReasoningEffort: z.string().optional(),
   approvalGranted: z.boolean().default(false),
   budgetApproved: z.boolean().default(false),
   skipReason: z.string().optional(),
@@ -91,6 +96,11 @@ export const FlowState = z.object({
     "failed",
   ]).default("idle"),
   units: z.record(UnitState),
+  /** Product-level lifecycle phases derived from stage metadata. Units remain
+   * the scheduling source of truth; this roll-up is durable observability for
+   * operators and downstream dashboards. */
+  phases: z.record(z.enum(["pending", "running", "succeeded", "failed"])).default({}),
+  phaseCatalog: z.array(z.object({ id: z.string(), title: z.string(), description: z.string().optional() }).strict()).default([]),
   pendingApprovals: z.array(PendingApproval).default([]),
   /** Attempt-level consumption (all attempts, including failed ones). */
   telemetry: z
@@ -161,13 +171,17 @@ export function workflowHash(workflow: WorkflowDef): string {
 
 export async function initFlowState(workflow: WorkflowDef, workspaceDir: string): Promise<FlowState> {
   const units: Record<string, UnitState> = {};
+  const phases: Record<string, "pending"> = {};
   for (const stage of workflow.stages) {
-    units[stage.id] = UnitState.parse({});
+    units[stage.id] = UnitState.parse({ phase: stage.phase });
+    if (stage.phase) phases[stage.phase] = "pending";
   }
   const state: FlowState = FlowState.parse({
     irVersion: workflow.ir_version,
     workflowHash: workflowHash(workflow),
     units,
+    phases,
+    phaseCatalog: workflow.phase_catalog ?? [],
     updatedAt: new Date().toISOString(),
   });
   await saveFlowState(workspaceDir, state);

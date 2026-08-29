@@ -17,7 +17,9 @@ const state = {
   units: {
     outline: {
       status: "succeeded", attempts: 1, rounds: 1,
-      lastOutcome: "success", requestedRuntime: "dry-run", actualRuntime: "dry-run",
+      lastOutcome: "success", requestedRuntime: "codex", actualRuntime: "codex",
+      requestedModel: "gpt-5.6-terra", actualModel: "gpt-5.6-terra",
+      requestedModelReasoningEffort: "high", actualModelReasoningEffort: "high",
       approvalGranted: false,
     },
     draft: { status: "pending", attempts: 0, rounds: 0, approvalGranted: false },

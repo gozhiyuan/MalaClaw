@@ -32,6 +32,7 @@ export function Runs() {
   const columns: Column<DashboardRun>[] = [
     { key: "project", header: "Project", render: (run) => run.projectName },
     { key: "status", header: "Status", render: (run) => <StatusBadge status={run.status}>{run.status.replaceAll("_", " ")}</StatusBadge> },
+    { key: "phase", header: "Current phase", render: (run) => run.phaseSummaries.find((phase) => phase.id === run.currentPhase)?.title ?? "—" },
     { key: "work", header: "Current work", render: (run) => run.units.filter((unit) => unit.status === "running").map((unit) => unit.id).join(", ") || "—", mono: true },
     { key: "reviews", header: "Pending reviews", render: (run) => run.pendingApprovals.length || "—" },
     { key: "blockers", header: "Blocked units", render: (run) => run.units.filter((unit) => unit.lastError).length || "—" },

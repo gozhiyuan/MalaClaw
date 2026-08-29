@@ -24,8 +24,12 @@ export function useOverview() {
 
 export type DashboardRun = {
   id: string; projectId: string; projectName: string; status: string; updatedAt: string;
+  phases: Record<string, string>;
+  phaseCatalog: Array<{ id: string; title: string; description?: string }>;
+  phaseSummaries: Array<{ id: string; title: string; description?: string; status: string; completedUnits: number; totalUnits: number; runningUnits: number; failedUnits: number }>;
+  currentPhase?: string;
   pendingApprovals: Array<{ id: string; stageId: string; stepId?: string; itemId?: string; artifacts: string[] }>;
-  units: Array<{ id: string; status: string; attempts: number; rounds?: number; lastError?: string; requestedRuntime?: string; actualRuntime?: string }>;
+  units: Array<{ id: string; phase?: string; status: string; attempts: number; rounds?: number; lastError?: string; requestedRuntime?: string; actualRuntime?: string; requestedModel?: string; actualModel?: string; requestedModelReasoningEffort?: string; actualModelReasoningEffort?: string }>;
   events: Array<Record<string, unknown>>;
 };
 export function useRun(runId: string) { return useQuery<DashboardRun>({ queryKey: ["runs", runId], queryFn: () => fetchJson(`/runs/${encodeURIComponent(runId)}`), enabled: Boolean(runId), refetchInterval: 30_000 }); }

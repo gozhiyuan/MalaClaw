@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import { addClient, broadcast } from "./ws.js";
 import { startWatcher, stopWatcher } from "./watcher.js";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import flowRoutes from "./routes/flow.js";
 import overviewRoutes from "./routes/overview.js";
 import runRoutes from "./routes/runs.js";
@@ -18,11 +18,38 @@ import studioRoutes from "./routes/studio.js";
 import { loadDashboardServerExtensions } from "./extensions/index.js";
 import { configureDashboardProject } from "./services/project-registry.js";
 import { createAuthHook } from "./middleware/auth.js";
-import { loadFlowState, logsDir } from "../../dist/lib/workflow/state.js";
-import { approveAllFlow, approveFlow } from "../../dist/lib/workflow/engine.js";
-import { summarizeUsage } from "../../dist/commands/flow.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+type DashboardHost = {
+  loadFlowState: (workspaceDir: string) => Promise<unknown>;
+  logsDir: (workspaceDir: string) => string;
+  approveAllFlow: (workspaceDir: string) => Promise<unknown>;
+  approveFlow: (workspaceDir: string, approvalId: string) => Promise<unknown>;
+  summarizeUsage: (workspaceDir: string) => Promise<unknown>;
+};
+
+/** The dashboard server is compiled beneath dashboard/dist/server, whereas
+ * MalaClaw's workflow runtime is compiled beneath the repository's dist/. A
+ * source/dev server has a different depth. Resolve the repository root at
+ * runtime so both forms load the same workflow host correctly. */
+async function loadDashboardHost(): Promise<DashboardHost> {
+  const compiledDashboard = path.basename(path.dirname(__dirname)) === "dist";
+  const repositoryRoot = compiledDashboard ? path.resolve(__dirname, "../../..") : path.resolve(__dirname, "../..");
+  const importFromRuntime = (relativePath: string) => import(pathToFileURL(path.join(repositoryRoot, "dist", relativePath)).href);
+  const [state, engine, flow] = await Promise.all([
+    importFromRuntime("lib/workflow/state.js"),
+    importFromRuntime("lib/workflow/engine.js"),
+    importFromRuntime("commands/flow.js"),
+  ]);
+  return {
+    loadFlowState: state.loadFlowState as DashboardHost["loadFlowState"],
+    logsDir: state.logsDir as DashboardHost["logsDir"],
+    approveAllFlow: engine.approveAllFlow as DashboardHost["approveAllFlow"],
+    approveFlow: engine.approveFlow as DashboardHost["approveFlow"],
+    summarizeUsage: flow.summarizeUsage as DashboardHost["summarizeUsage"],
+  };
+}
 
 function resolveClientRoot(): string {
   const candidates = [
@@ -116,12 +143,9 @@ export async function createServer(opts: { host?: string; port?: number; authTok
   await app.register(lineageRoutes);
   await app.register(computeRoutes);
   await app.register(studioRoutes);
+  const dashboardHost = await loadDashboardHost();
   const dashboardServerExtensions = await loadDashboardServerExtensions({
-    loadFlowState,
-    logsDir,
-    approveAllFlow,
-    approveFlow,
-    summarizeUsage,
+    ...dashboardHost,
   });
   for (const extension of dashboardServerExtensions) {
     await app.register(extension.routes);

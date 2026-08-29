@@ -5,9 +5,10 @@ export async function runDashboard(opts: { port?: number; host?: string; authTok
   const port = opts.port ?? 3456;
   const host = opts.host ?? "127.0.0.1";
 
-  // Resolve the dashboard server entry at runtime — it lives outside src/
+  // The dashboard has its own TypeScript build, so the CLI must load its
+  // compiled server entry rather than the source-only dashboard/server tree.
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const serverPath = path.resolve(__dirname, "../../dashboard/server/index.js");
+  const serverPath = path.resolve(__dirname, "../../dashboard/dist/server/index.js");
   const mod = await import(serverPath) as { createServer: (opts: { port: number; host: string; authToken?: string; projectDir?: string }) => Promise<unknown> };
   await mod.createServer({ port, host, authToken: opts.authToken, projectDir: opts.projectDir ?? process.cwd() });
 }

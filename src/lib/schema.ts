@@ -74,6 +74,11 @@ export const RuntimeFallbackCandidate = z.union([
 export const RuntimePolicy = z
   .object({
     primary: z.string().min(1).default("dry-run"),
+    // Optional defaults for the primary runtime. A unit or model tier can
+    // still select a different model; these exist so a workflow can be fully
+    // reproducible without depending on a developer's local CLI config.
+    model: z.string().min(1).optional(),
+    model_reasoning_effort: z.string().min(1).optional(),
     fallback: z.array(RuntimeFallbackCandidate).default([]),
     on_rate_limit: z.enum(["backoff", "fail"]).default("backoff"),
     on_quota_exhausted: z.enum(["try_fallback", "pause"]).default("pause"),
@@ -223,6 +228,10 @@ function acceptNormalizedOutputs(value: unknown): unknown {
 const workUnitFields = {
   id: workflowId,
   title: z.string().optional(),
+  /** Product-level lifecycle phase. This is descriptive control-plane
+   * metadata: it groups durable units without prescribing how a worker
+   * performs the intellectual task. */
+  phase: z.string().regex(/^[a-z][a-z0-9_-]*$/).optional(),
   owner: z.string().min(1),
   inputs: z.array(workspacePath).default([]),
   // Used if present, never required: exempt from the engine's input-existence
@@ -266,6 +275,9 @@ const workUnitFields = {
   // unit override -> model_tier -> workflow runtime_policy.primary.
   runtime: z.string().optional(),
   model: z.string().optional(),
+  // Codex consumes this as `-c model_reasoning_effort=...`. Other runtimes
+  // receive the field but may ignore it until they support an equivalent.
+  model_reasoning_effort: z.string().min(1).optional(),
   model_tier: z.string().optional(),
   command: WorkflowCommand.optional(),
 };
@@ -307,6 +319,7 @@ export const ForeachStage = z
     type: z.literal("foreach"),
     id: workflowId,
     title: z.string().optional(),
+    phase: z.string().regex(/^[a-z][a-z0-9_-]*$/).optional(),
     foreach: z.string().min(1), // path into an artifact, e.g. "outline.sections"
     item_name: z.string().default("item"),
     max_parallel: z.number().int().min(1).default(1),
@@ -338,6 +351,7 @@ export const ActionDispatchStage = z
     type: z.literal("action_dispatch"),
     id: workflowId,
     title: z.string().optional(),
+    phase: z.string().regex(/^[a-z][a-z0-9_-]*$/).optional(),
     owner: z.string().min(1),
     plan_path: workspacePath,
     outputs: z.array(workspacePath).default(["reports/action-dispatch.json"]),
@@ -345,6 +359,11 @@ export const ActionDispatchStage = z
     max_actions: z.number().int().min(1).max(20).default(6),
     /** Optional narrower allowlist than the workflow catalog. */
     allowed_actions: z.array(workflowId).default([]),
+    /** Let a dispatch record an exhausted external timeout/rate-limit action
+     * and continue with independent actions. The failed child remains durable
+     * state for explicit operator retry; validation and plan errors still
+     * fail closed. */
+    continue_on_recoverable_failure: z.boolean().optional(),
     skippable: z.boolean().default(false),
     enabled: z.boolean().default(true),
     disabled_reason: z.string().min(1).optional(),
@@ -370,6 +389,7 @@ export const LoopStage = z
     type: z.literal("loop"),
     id: workflowId,
     title: z.string().optional(),
+    phase: z.string().regex(/^[a-z][a-z0-9_-]*$/).optional(),
     max_rounds: z.number().int().min(1),
     stop_when: z.string().optional(),
     stop_on_stagnation: StopOnStagnation.optional(),
@@ -418,6 +438,12 @@ export const RunLimits = z
   })
   .strict();
 
+export const WorkflowPhase = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]*$/),
+  title: z.string().min(1),
+  description: z.string().min(1).optional(),
+}).strict();
+
 export const WorkflowDef = z
   .object({
     /** Which generation of the execution IR this manifest targets. Additive
@@ -428,6 +454,9 @@ export const WorkflowDef = z
     ir_version: z.number().int().min(1).default(1),
     mode: z.string().optional(),
     artifact_type: z.string().optional(),
+    /** Ordered, product-defined lifecycle vocabulary for generic observers.
+     * MalaClaw does not assign semantic meaning to these labels. */
+    phase_catalog: z.array(WorkflowPhase).optional(),
     // Artifacts supplied by the user or environment (expected to exist)
     // rather than produced by a stage — exempt from provenance warnings.
     external_inputs: z.array(workspacePath).default([]),
@@ -444,6 +473,13 @@ export const WorkflowDef = z
   })
   .strict()
   .superRefine((wf, ctx) => {
+    const phaseIds = new Set<string>();
+    (wf.phase_catalog ?? []).forEach((phase, i) => {
+      if (phaseIds.has(phase.id)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["phase_catalog", i, "id"], message: `Duplicate phase id "${phase.id}"` });
+      }
+      phaseIds.add(phase.id);
+    });
     const seen = new Set<string>();
     wf.stages.forEach((stage, i) => {
       if (seen.has(stage.id)) {
@@ -463,6 +499,9 @@ export const WorkflowDef = z
       actionIds.add(action.id);
     });
     const checkDispatch = (stage: WorkflowStage, path: Array<string | number>): void => {
+      if (phaseIds.size > 0 && stage.phase && !phaseIds.has(stage.phase)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...path, "phase"], message: `Unknown phase "${stage.phase}"` });
+      }
       if (stage.type === "action_dispatch") {
         for (const id of stage.allowed_actions) {
           if (!actionIds.has(id)) {
@@ -471,8 +510,18 @@ export const WorkflowDef = z
         }
       }
       if ("stages" in stage) stage.stages.forEach((child, index) => checkDispatch(child, [...path, "stages", index]));
+      if ("steps" in stage) stage.steps.forEach((step, index) => {
+        if (phaseIds.size > 0 && step.phase && !phaseIds.has(step.phase)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...path, "steps", index, "phase"], message: `Unknown phase "${step.phase}"` });
+        }
+      });
     };
     wf.stages.forEach((stage, index) => checkDispatch(stage, ["stages", index]));
+    wf.tool_catalog.forEach((action, index) => {
+      if (phaseIds.size > 0 && action.phase && !phaseIds.has(action.phase)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["tool_catalog", index, "phase"], message: `Unknown phase "${action.phase}"` });
+      }
+    });
   });
 
 export type WorkflowRetry = z.infer<typeof WorkflowRetry>;
@@ -489,6 +538,7 @@ export type ActionDispatchStage = z.infer<typeof ActionDispatchStage>;
 export type LoopStage = z.infer<typeof LoopStage>;
 export type StopOnStagnation = z.infer<typeof StopOnStagnation>;
 export type RunLimits = z.infer<typeof RunLimits>;
+export type WorkflowPhase = z.infer<typeof WorkflowPhase>;
 export type WorkflowStage = z.infer<typeof WorkflowStage>;
 export type WorkflowDef = z.infer<typeof WorkflowDef>;
 

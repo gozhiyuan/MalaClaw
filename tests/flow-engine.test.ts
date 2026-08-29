@@ -127,6 +127,26 @@ describe("runFlow", () => {
     expect(receipt.outputs).toEqual([expect.objectContaining({ path: "plan.md" })]);
   });
 
+  it("persists lifecycle phase transitions independently of unit state", async () => {
+    const ws = await makeWorkspace();
+    const workflow = WorkflowDef.parse({
+      ir_version: 2,
+      phase_catalog: [{ id: "specify", title: "Specify" }, { id: "write", title: "Write" }],
+      stages: [
+        { id: "brief", phase: "specify", owner: "pm", outputs: ["brief.md"] },
+        { id: "draft", phase: "write", owner: "writer", inputs: ["brief.md"], outputs: ["draft.md"] },
+      ],
+    });
+    const state = await runFlow({ workflow, workspaceDir: ws, runtime: new DryRunRuntime() });
+    expect(state.phases).toEqual({ specify: "succeeded", write: "succeeded" });
+    expect(state.phaseCatalog).toEqual(workflow.phase_catalog);
+    expect(state.units.brief.phase).toBe("specify");
+    expect(state.units.draft.phase).toBe("write");
+    const events = await readEvents(ws);
+    expect(events.filter((event) => event.type === "phase_started").map((event) => event.phase)).toEqual(["specify", "write"]);
+    expect(events.filter((event) => event.type === "phase_completed").map((event) => event.phase)).toEqual(["specify", "write"]);
+  });
+
   it("persists prompts per attempt", async () => {
     const ws = await makeWorkspace();
     await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
@@ -180,6 +200,30 @@ describe("runFlow", () => {
       stage: "plan", failure_class: "llm_contract", code: "stale_attempt_output", recoverable: true,
     });
     expect(failures[1].recoverable).toBe(false);
+  });
+
+  it("accepts a focused repair when at least one owned output is refreshed", async () => {
+    const ws = await makeWorkspace();
+    await fs.writeFile(path.join(ws, "abstract.md"), "already valid", "utf-8");
+    await fs.writeFile(path.join(ws, "chapter.md"), "needs repair", "utf-8");
+    const wf = WorkflowDef.parse({
+      stages: [{
+        id: "repair", owner: "author",
+        outputs: ["abstract.md", "chapter.md"],
+        validators: ["required_output_exists"], retry: { max_attempts: 1 },
+      }],
+    });
+    const focusedRepair: WorkerRuntime = {
+      id: "dry-run", capabilities: CLI_HARNESS_CAPABILITIES,
+      async checkAvailable() { return { available: true, supports_headless: true }; },
+      async runStage() {
+        await fs.writeFile(path.join(ws, "chapter.md"), "repaired chapter with new evidence", "utf-8");
+        return { outcome: "success", producedFiles: ["chapter.md"] };
+      },
+    };
+    const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime: focusedRepair });
+    expect(state.status).toBe("completed");
+    expect(state.units.repair.status).toBe("succeeded");
   });
 
   it("classifies an unexpected runtime throw and preserves an actionable record", async () => {

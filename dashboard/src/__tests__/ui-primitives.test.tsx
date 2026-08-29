@@ -6,6 +6,7 @@ import { cleanup, render, screen, fireEvent } from "@testing-library/react";
 afterEach(cleanup);
 import { CommandPalette, DataTable, Disclosure, ErrorState, Skeleton, StatusBadge, TextDiff, diffLines, toStatus, type Command } from "../components/ui";
 import { buildTimeline } from "../features/runs/RunTimeline";
+import { RunGraph } from "../features/runs/RunGraph";
 
 describe("StatusBadge", () => {
   it("always carries text, never color alone", () => {
@@ -135,5 +136,32 @@ describe("timeline projection", () => {
 
   it("ignores events with no unit key or timestamp", () => {
     expect(buildTimeline([{ type: "flow_started" }, { ts: "not-a-date", type: "unit_started", key: "x" }])).toEqual([]);
+  });
+});
+
+describe("run graph", () => {
+  it("shows a unit's runtime, model, and reasoning-effort badges", () => {
+    render(<RunGraph nodes={[{
+      id: "outline", status: "running", attempts: 1,
+      actualRuntime: "codex", actualModel: "gpt-5.6-terra", actualModelReasoningEffort: "high",
+      historical: false,
+    }]} onSelect={() => {}} />);
+    expect(screen.getByText("codex")).toBeDefined();
+    expect(screen.getByText("gpt-5.6-terra")).toBeDefined();
+    expect(screen.getByText("high effort")).toBeDefined();
+  });
+
+  it("groups units into template-defined phase lanes and filters a selected phase", () => {
+    const nodes = [
+      { id: "brief", phase: "specify", status: "succeeded", attempts: 1, historical: false },
+      { id: "draft", phase: "write", status: "running", attempts: 1, historical: false },
+    ];
+    const phases = [{ id: "specify", title: "Specify" }, { id: "write", title: "Write" }];
+    const { rerender } = render(<RunGraph nodes={nodes} phases={phases} onSelect={() => {}} />);
+    expect(screen.getByRole("heading", { name: "Specify" })).toBeDefined();
+    expect(screen.getByRole("heading", { name: "Write" })).toBeDefined();
+    rerender(<RunGraph nodes={nodes} phases={phases} selectedPhase="write" onSelect={() => {}} />);
+    expect(screen.queryByText("brief")).toBeNull();
+    expect(screen.getByText("draft")).toBeDefined();
   });
 });

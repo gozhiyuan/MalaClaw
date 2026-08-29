@@ -26,7 +26,7 @@
   },
   "files": [
     "dist/",
-    "dashboard/dist/client/",
+    "dashboard/dist/",
     "dashboard/server/**/*.js",
     "dashboard/server/**/*.d.ts",
     "templates/scaffold/",

@@ -152,6 +152,22 @@ a { color: var(--color-accent); }
 .run-graph details ul { list-style: none; margin: 0; padding-inline-start: var(--space-4); }
 .run-node-historical { opacity: .65; }
 
+/* The graph remains a semantic ordered list, while these cards and connectors
+   make the workflow direction visible without an inaccessible canvas. */
+.run-graph-flow { display: grid; gap: var(--space-1); padding: 0; margin: var(--space-4) 0 0; list-style: none; }
+.run-graph-stage { position: relative; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); background: var(--color-bg-canvas); }
+.run-graph-connector { display: grid; place-items: center; min-height: 1.5rem; color: var(--color-accent); font-weight: 700; line-height: 1; }
+.run-graph-connector::before { position: absolute; width: 1px; height: .75rem; background: var(--color-border-subtle); content: ""; transform: translateY(-.65rem); }
+.run-graph-flow details > summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-3); cursor: pointer; font-family: var(--font-mono); }
+.run-graph-flow details ul { display: grid; gap: var(--space-1); list-style: none; margin: 0; padding: 0 var(--space-2) var(--space-2); }
+.run-node { display: grid; width: 100%; gap: var(--space-2); padding: var(--space-3); color: var(--color-text-secondary); text-align: left; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; cursor: pointer; }
+.run-node:hover, .run-node[aria-pressed="true"] { border-color: var(--color-accent); background: var(--color-bg-elevated); }
+.run-node-title, .run-model-badges { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.run-node-title > span:first-child { font-family: var(--font-mono); font-weight: 650; }
+.run-model-badges { min-height: 1.25rem; }
+.run-runtime-badge, .run-model-badge, .run-effort-badge { padding: 2px var(--space-2); border: 1px solid var(--color-border-subtle); border-radius: 999px; background: var(--color-bg-surface); color: var(--color-text-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.run-model-badge { color: var(--color-accent); }.run-effort-badge { color: var(--color-status-warning); }.run-node-attempt { color: var(--color-text-muted); }
+
 .run-timeline { list-style: none; margin: var(--space-4) 0 0; padding: 0; display: grid; gap: var(--space-1); }
 .run-timeline-row button { display: grid; grid-template-columns: minmax(6rem, 12rem) minmax(0, 1fr) auto; gap: var(--space-2);
   align-items: center; width: 100%; padding: var(--space-1) var(--space-2); background: none; border: 1px solid transparent;
@@ -182,3 +198,31 @@ a { color: var(--color-accent); }
   font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.5; }
 button.studio-node { width: 100%; text-align: left; cursor: pointer; }
 button.studio-node[aria-pressed="true"] { border-color: var(--color-accent); background: var(--color-bg-elevated); }
+.run-phases {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .65rem;
+  margin: 0 0 1rem;
+  padding: .85rem 1rem;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-surface);
+}
+
+.run-phase { display: flex; align-items: center; gap: .45rem; }
+.run-phase-name { font-weight: 650; text-transform: capitalize; }
+.run-phase-progress { color: var(--color-text-muted); font-size: var(--text-xs); }
+.run-phase-connector { color: var(--color-text-muted); margin-right: .2rem; }
+.run-phase-button { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: .2rem .65rem; min-width: 145px;
+  padding: .65rem .75rem; text-align: left; color: var(--color-text-primary); background: var(--color-bg-canvas);
+  border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); cursor: pointer; }
+.run-phase-button .status-badge { grid-column: 1 / -1; justify-self: start; }
+.run-phase-button[aria-pressed="true"] { border-color: var(--color-accent); background: var(--color-bg-elevated); box-shadow: 0 0 0 1px var(--color-accent); }
+.run-phase-lanes { display: grid; gap: var(--space-2); }
+.run-phase-lane { padding: var(--space-3); border: 1px solid var(--color-border-subtle); border-left: 4px solid var(--color-accent);
+  border-radius: var(--radius-lg); background: var(--color-bg-canvas); }
+.run-phase-lane > header { margin-bottom: var(--space-3); }
+.run-phase-lane h3 { margin: 0; text-transform: capitalize; }
+.run-phase-lane p { margin: var(--space-1) 0 0; color: var(--color-text-muted); font-size: var(--text-sm); }
+.run-phase-lane-connector { justify-self: start; margin-left: 1.5rem; color: var(--color-accent); font-size: 1.25rem; line-height: 1; }

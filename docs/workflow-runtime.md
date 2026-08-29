@@ -33,6 +33,46 @@ Each flow writes project-local state under:
 `state.json` is the resume point. `events.jsonl` is append-only history.
 Prompts and logs make each worker call inspectable.
 
+### Workflow phases
+
+Workflows may declare an ordered `phase_catalog` with display titles and
+descriptions. Stages, loops, dispatchers, foreach groups, actions, and their
+children may then declare an optional `phase:` label. A phase is durable
+observability metadata, not a
+second scheduler: dependency order and unit state remain authoritative. The
+engine derives `state.json.phases` from top-level stages and records each phase
+as `pending`, `running`, `succeeded`, or `failed`. It also appends
+`phase_started` and `phase_completed` events, so dashboards and operators can
+show stable product-level progress without inferring it from stage-name
+conventions.
+
+```yaml
+workflow:
+  phase_catalog:
+    - id: research
+      title: Research
+      description: Gather and validate source evidence.
+    - id: write
+      title: Write
+  stages:
+    - id: gather_sources
+      phase: research
+      owner: researcher
+      outputs: [sources/index.json]
+    - id: draft
+      phase: write
+      owner: writer
+      inputs: [sources/index.json]
+      outputs: [draft.md]
+```
+
+Every materialized unit persists its phase, including foreach items, loop
+rounds, and dispatched actions. This lets a generic dashboard compute phase
+progress without knowing application-specific stage names. Retries, reopen
+operations, migration, and forks reset affected phase state from the persisted
+units. A failed phase therefore remains visible until its failed work is
+explicitly reopened and succeeds.
+
 ## WorkerRuntime Contract
 
 A WorkerRuntime receives one unit of work:
@@ -755,9 +795,10 @@ known failure modes.
 Every executable unit checks its required `inputs` before starting provider or
 script work. A missing upstream artifact fails before spend and tells the
 operator to retry or reopen from the producer stage. After a successful
-attempt, every concrete output must have been created or refreshed by that
-attempt; an unchanged file left by an earlier attempt cannot satisfy the next
-validator accidentally.
+attempt, at least one concrete mutating output must have been created or
+refreshed by that attempt. This permits focused repairs that leave valid
+companion artifacts untouched, while an unchanged set of earlier artifacts
+still cannot satisfy the next validator accidentally.
 
 An idempotent pass-through output is an explicit exception:
 

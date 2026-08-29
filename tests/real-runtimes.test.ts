@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeCodeRuntime } from "../src/lib/workflow/runtimes/claude-code.js";
-import { CodexRuntime, parseCodexTokensUsed } from "../src/lib/workflow/runtimes/codex.js";
+import { buildCodexArgs, CodexRuntime, parseCodexTokensUsed } from "../src/lib/workflow/runtimes/codex.js";
 import { classifyCliFailure, collectProducedFiles, quotaRetryAfterMs } from "../src/lib/workflow/runtimes/classify.js";
 import { runSubprocess } from "../src/lib/workflow/runtimes/subprocess.js";
 import { getWorkerRuntime, listWorkerRuntimes } from "../src/lib/workflow/runtimes/registry.js";
@@ -177,6 +177,17 @@ describe("parseCodexTokensUsed", () => {
 });
 
 describe("CodexRuntime (stubbed)", () => {
+  it("passes an explicit reasoning effort as a per-worker Codex config override", async () => {
+    const ws = await makeWorkspace();
+    expect(buildCodexArgs(request(ws, {
+      model: "gpt-5.6-terra",
+      modelReasoningEffort: "high",
+    }))).toEqual(expect.arrayContaining([
+      "-m", "gpt-5.6-terra",
+      "-c", 'model_reasoning_effort="high"',
+    ]));
+  });
+
   it("uses MALACLAW_CODEX_BIN when the CLI is not on PATH", async () => {
     const previous = process.env.MALACLAW_CODEX_BIN;
     process.env.MALACLAW_CODEX_BIN = process.execPath;

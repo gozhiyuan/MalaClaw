@@ -2,11 +2,17 @@ import { loadFlowState, readEvents } from "../../../dist/lib/workflow/state.js";
 import { listRegisteredProjects, type RegisteredProject } from "./project-registry.js";
 
 export type RunUnitView = {
-  id: string; status: string; attempts: number; rounds?: number; lastError?: string;
+  id: string; phase?: string; status: string; attempts: number; rounds?: number; lastError?: string;
   requestedRuntime?: string; actualRuntime?: string;
+  requestedModel?: string; actualModel?: string;
+  requestedModelReasoningEffort?: string; actualModelReasoningEffort?: string;
 };
 export type RunView = {
   id: string; projectId: string; projectName: string; status: string; updatedAt: string;
+  phases: Record<string, string>;
+  phaseCatalog: Array<{ id: string; title: string; description?: string }>;
+  phaseSummaries: Array<{ id: string; title: string; description?: string; status: string; completedUnits: number; totalUnits: number; runningUnits: number; failedUnits: number }>;
+  currentPhase?: string;
   pendingApprovals: Array<{ id: string; stageId: string; stepId?: string; itemId?: string; artifacts: string[] }>;
   units: RunUnitView[]; events: Array<Record<string, unknown>>;
 };
@@ -24,10 +30,33 @@ export async function readRun(runId: string): Promise<RunView | null> {
   const state = await loadFlowState(project.projectDir);
   if (!state) return null;
   const events = await readEvents(project.projectDir).catch(() => []);
+  const phaseCatalog = state.phaseCatalog.length > 0
+    ? state.phaseCatalog
+    : Object.keys(state.phases).map((id) => ({ id, title: id.replaceAll("_", " ") }));
+  const unitEntries = Object.entries(state.units);
+  const phaseSummaries = phaseCatalog.map((phase) => {
+    const units = unitEntries.filter(([, unit]) => unit.phase === phase.id).map(([, unit]) => unit);
+    return {
+      ...phase,
+      status: state.phases[phase.id] ?? "pending",
+      completedUnits: units.filter((unit) => ["succeeded", "skipped"].includes(unit.status)).length,
+      totalUnits: units.length,
+      runningUnits: units.filter((unit) => unit.status === "running").length,
+      failedUnits: units.filter((unit) => unit.status === "failed").length,
+    };
+  });
+  const currentPhase = phaseSummaries.find((phase) => phase.status === "running")?.id
+    ?? phaseSummaries.find((phase) => phase.status === "failed")?.id
+    ?? phaseSummaries.find((phase) => phase.status === "pending")?.id
+    ?? phaseSummaries.at(-1)?.id;
   return {
     id: project.id, projectId: project.id, projectName: project.name, status: state.status, updatedAt: state.updatedAt,
+    phases: state.phases,
+    phaseCatalog,
+    phaseSummaries,
+    ...(currentPhase ? { currentPhase } : {}),
     pendingApprovals: state.pendingApprovals.map((item) => ({ id: item.id, stageId: item.stageId, ...(item.stepId ? { stepId: item.stepId } : {}), ...(item.itemId ? { itemId: item.itemId } : {}), artifacts: item.artifacts })),
-    units: Object.entries(state.units).map(([id, unit]) => ({ id, status: unit.status, attempts: unit.attempts, ...(unit.rounds !== undefined ? { rounds: unit.rounds } : {}), ...(unit.lastError ? { lastError: unit.lastError } : {}), ...(unit.requestedRuntime ? { requestedRuntime: unit.requestedRuntime } : {}), ...(unit.actualRuntime ? { actualRuntime: unit.actualRuntime } : {}) })),
+    units: unitEntries.map(([id, unit]) => ({ id, ...(unit.phase ? { phase: unit.phase } : {}), status: unit.status, attempts: unit.attempts, ...(unit.rounds !== undefined ? { rounds: unit.rounds } : {}), ...(unit.lastError ? { lastError: unit.lastError } : {}), ...(unit.requestedRuntime ? { requestedRuntime: unit.requestedRuntime } : {}), ...(unit.actualRuntime ? { actualRuntime: unit.actualRuntime } : {}), ...(unit.requestedModel ? { requestedModel: unit.requestedModel } : {}), ...(unit.actualModel ? { actualModel: unit.actualModel } : {}), ...(unit.requestedModelReasoningEffort ? { requestedModelReasoningEffort: unit.requestedModelReasoningEffort } : {}), ...(unit.actualModelReasoningEffort ? { actualModelReasoningEffort: unit.actualModelReasoningEffort } : {}) })),
     events: events.slice(-100) as Array<Record<string, unknown>>,
   };
 }

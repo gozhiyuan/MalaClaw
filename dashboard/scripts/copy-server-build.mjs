@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const from = path.join(root, "dist", "server");
 const to = path.join(root, "server");
+const runtimeFrom = path.resolve(root, "..", "dist");
+const runtimeTo = path.join(root, "dist");
 
 function shouldCopy(relativePath) {
   const normalized = relativePath.split(path.sep).join("/");
@@ -46,5 +48,20 @@ async function copyGeneratedServerFiles(srcDir, dstDir) {
   }
 }
 
+/** Dashboard server routes are compiled below dashboard/dist/server but import
+ * MalaClaw runtime modules using source-relative paths. Bundle the runtime
+ * modules beside that compiled server so the same imports remain valid after
+ * the dashboard is built and launched through `malaclaw dashboard`. */
+async function copyRuntimeModules() {
+  await fs.cp(path.join(runtimeFrom, "lib"), path.join(runtimeTo, "lib"), { recursive: true, force: true });
+  await fs.mkdir(path.join(runtimeTo, "commands"), { recursive: true });
+  for (const suffix of [".js", ".d.ts"]) {
+    const source = path.join(runtimeFrom, "commands", `flow${suffix}`);
+    const destination = path.join(runtimeTo, "commands", `flow${suffix}`);
+    if (await fs.access(source).then(() => true, () => false)) await fs.copyFile(source, destination);
+  }
+}
+
 await removeGeneratedServerFiles(to);
 await copyGeneratedServerFiles(from, to);
+await copyRuntimeModules();
