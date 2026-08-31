@@ -1230,6 +1230,7 @@ const PlannedAction = z.object({
    * simply preserves them for the selected action and downstream review. */
   acceptance_criteria: z.array(z.object({
     metric: z.string().min(1).max(120),
+    operator: z.enum(["at_least", "at_most", "equals"]).optional(),
     target: z.number().nonnegative(),
     scope: z.string().min(1).max(160).optional(),
   }).strict()).max(10).default([]),
@@ -1272,7 +1273,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
       `Rationale: ${planned.rationale}`,
       ...(planned.finding_ids.length > 0 ? [`Address finding ids: ${planned.finding_ids.join(", ")}.`] : []),
       ...((planned.acceptance_criteria ?? []).length > 0
-        ? [`Acceptance criteria: ${(planned.acceptance_criteria ?? []).map((criterion) => `${criterion.metric}${criterion.scope ? `(${criterion.scope})` : ""} >= ${criterion.target}`).join("; ")}.`]
+        ? [`Acceptance criteria: ${(planned.acceptance_criteria ?? []).map((criterion) => `${criterion.metric}${criterion.scope ? `(${criterion.scope})` : ""} ${criterion.operator === "at_most" ? "<=" : criterion.operator === "equals" ? "=" : ">="} ${criterion.target}`).join("; ")}.`]
         : []),
       "Use only the declared outputs and the evidence available in this workspace. Do not alter the action plan or invoke undeclared actions.",
     ],

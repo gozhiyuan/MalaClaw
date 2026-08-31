@@ -64,6 +64,22 @@ describe("action_dispatch", () => {
     expect(events.some((event) => event.type === "action_dispatch_completed" && event.key === "dispatch")).toBe(true);
   });
 
+  it("preserves directional acceptance criteria in dispatched instructions", async () => {
+    const ws = await workspace();
+    let instructions: string[] = [];
+    const dryRun = new DryRunRuntime({ fixtures: {
+      "reviews/action-plan.json": JSON.stringify({
+        version: 1,
+        findings: [{ id: "duplicates", severity: "major", summary: "Repeated prose remains." }],
+        actions: [{ id: "dedupe", tool: "revise_sections", finding_ids: ["duplicates"], rationale: "Remove repetition.", acceptance_criteria: [{ metric: "prose_redundancy", operator: "at_most", target: 0 }] }],
+      }),
+    } });
+    const runtime: WorkerRuntime = { ...dryRun, id: "dry-run", capabilities: dryRun.capabilities, checkAvailable: () => dryRun.checkAvailable(), async runStage(request) { instructions = request.instructions; return dryRun.runStage(request); } };
+    const state = await runFlow({ workflow: workflow(), workspaceDir: ws, runtime });
+    expect(state.status).toBe("completed");
+    expect(instructions).toContain("Acceptance criteria: prose_redundancy <= 0.");
+  });
+
   it("rejects unknown or unapproved actions before they can execute", async () => {
     const ws = await workspace();
     const runtime = new DryRunRuntime({ fixtures: {
