@@ -5,6 +5,8 @@ import { z } from "zod";
 import { StageRunOutcome, type WorkflowDef } from "../schema.js";
 import { Block } from "./blocks.js";
 import { RunPin } from "./pinning.js";
+import { ContractOutcome, ExecutionOutcome } from "./outcomes.js";
+import { ObjectiveProgress } from "./stagnation.js";
 import { workflowHash } from "./hash.js";
 
 export { workflowHash };
@@ -22,6 +24,25 @@ export const UnitState = z.object({
    * truthful and one revise grants exactly one more round — never a full
    * reset of the stage's declared budget. */
   extraRounds: z.number().int().nonnegative().optional(),
+  /** Did the unit RUN? Independent of whether its contract was satisfied. */
+  executionOutcome: ExecutionOutcome.optional(),
+  /** Was its quality objective met? `not_applicable` for a unit that has none —
+   * which is different from, and must not be reported as, success. */
+  contractOutcome: ContractOutcome.optional(),
+  /** The attempt this state belongs to, so a journal entry can be matched to it. */
+  invocationId: z.string().optional(),
+  /** Per-objective progress, keyed by objectiveKey. Scoped so progress against
+   * one objective cannot reset the stagnation counter of another. */
+  objectiveProgress: z.record(ObjectiveProgress).default({}),
+  /** What a measurement unit's envelope actually appended, keyed by
+   * metric+scope. The contract is judged on THESE values — the records this
+   * round's measurement produced — never on a re-query that could pick up an
+   * unrelated newer observation. */
+  observedValues: z.record(z.number().finite()).optional(),
+  /** Metrics its envelope reported as unavailable or deferred. Unknown is not
+   * zero and must never read as a satisfied objective. */
+  observedUnavailable: z.array(z.string().min(1)).default([]),
+  observedPending: z.array(z.string().min(1)).default([]),
   lastOutcome: StageRunOutcome.optional(),
   lastError: z.string().optional(),
   retryAt: z.string().datetime().optional(),

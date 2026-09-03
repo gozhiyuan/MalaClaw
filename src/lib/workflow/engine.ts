@@ -68,6 +68,13 @@ import {
 } from "./failures.js";
 import { pendingCommits, reconcileCommit } from "./effects.js";
 import { assertRunnable } from "./blocks.js";
+import { raiseBlock } from "./blocks.js";
+import { blocksWorkspace, type ContractOutcome } from "./outcomes.js";
+import { evaluateContract } from "./acceptance.js";
+import { snapshotKey } from "./observations.js";
+import { ingestEnvelope } from "./measurements.js";
+import { isMetricCriterion } from "../schema.js";
+import type { Criterion, MetricCriterion, MustImprove } from "../schema.js";
 
 /** How this invocation may deviate from the runtimes written in the manifest.
  *
@@ -125,6 +132,18 @@ export type WorkUnitSpec = {
   image_inputs: string[];
   outputs: string[];
   allow_unchanged_outputs: string[];
+  /** What this unit does to the workspace, and what its work is FOR. Carried
+   * from the manifest so the cycle can judge the unit against its own declared
+   * objective rather than against a file having changed. */
+  kind?: "plain" | "mutation" | "measurement";
+  reads?: string[];
+  writes?: string[];
+  owns?: string[];
+  writes_observations?: string[];
+  evaluate_with?: string[];
+  acceptance?: Criterion[];
+  must_preserve?: MetricCriterion[];
+  must_improve?: MustImprove[];
   /** JSON Schema contracts keyed by CONCRETE output path (foreach templates
    *  already resolved), lifted from the manifest's structured `outputs`. */
   output_contracts?: SchemaContracts;
@@ -698,6 +717,70 @@ async function pauseForRunLimit(
 }
 
 /** Run one unit to a terminal outcome: succeeded, failed, or paused. */
+/** A one-line summary of what the unit was trying to achieve, for an operator
+ * reading a block. */
+function describeObjective(spec: WorkUnitSpec): string {
+  const metrics = (spec.acceptance ?? []).filter(isMetricCriterion)
+    .map((criterion) => `${criterion.metric} ${criterion.scope_key}`.trim());
+  return metrics.length > 0 ? metrics.join(", ") : spec.key;
+}
+
+/** Judges the unit against its own declared objective.
+ *
+ * A unit with no acceptance criteria, no invariants and no improvement policy
+ * is `not_applicable` — which is deliberately NOT success. Recall, builds and
+ * packaging units have nothing to be judged on, and reporting them as having
+ * met an objective they never had is how the two axes collapsed in the first
+ * place. */
+/** Ingests a measurement unit's envelope into the engine-owned store.
+ *
+ * The unit declares which observations it writes, and ingestion refuses any
+ * metric outside that declaration: an observation nobody scheduled is one no
+ * contract accounted for. */
+async function ingestUnitEnvelope(
+  spec: WorkUnitSpec, opts: RunFlowOptions, unit: UnitState,
+): Promise<void> {
+  const envelope = spec.outputs[0];
+  if (!envelope) return;
+  const result = await ingestEnvelope(opts.workspaceDir, opts.workflow.observation_store,
+    path.join(opts.workspaceDir, envelope),
+    { unitKey: spec.key, writes_observations: spec.writes_observations ?? [] });
+  unit.observedValues = Object.fromEntries(result.appended.map((record) =>
+    [snapshotKey(record.metric, record.scope_key), record.value]));
+  unit.observedUnavailable = result.unavailable;
+  unit.observedPending = result.deferred;
+}
+
+async function judgeContract(
+  spec: WorkUnitSpec, opts: RunFlowOptions, state: FlowState, unitKey: string,
+): Promise<ContractOutcome> {
+  const acceptance = spec.acceptance ?? [];
+  const mustPreserve = spec.must_preserve ?? [];
+  const mustImprove = spec.must_improve ?? [];
+  if (acceptance.length === 0 && mustPreserve.length === 0 && mustImprove.length === 0) {
+    return "not_applicable";
+  }
+  // Judged on what this round's measurements appended, gathered from the units
+  // that reported them. Re-querying the store would risk an unrelated newer
+  // record, and an objective nobody measured stays absent — which reads as a
+  // measurement failure, not as a pass.
+  const after = new Map<string, number>();
+  const unavailable: string[] = [];
+  const pending: string[] = [];
+  for (const other of Object.values(state.units)) {
+    for (const [key, value] of Object.entries(other.observedValues ?? {})) after.set(key, value);
+    unavailable.push(...(other.observedUnavailable ?? []));
+    pending.push(...(other.observedPending ?? []));
+  }
+  return evaluateContract({
+    acceptance, must_improve: mustImprove, must_preserve: mustPreserve,
+    before: new Map(), after,
+    attempts: state.units[unitKey]?.attempts ?? 1,
+    pending: pending.map((metric) => snapshotKey(metric, "")),
+    unavailable: unavailable.map((metric) => snapshotKey(metric, "")),
+  });
+}
+
 async function runUnit(
   spec: WorkUnitSpec,
   opts: RunFlowOptions,
@@ -705,8 +788,9 @@ async function runUnit(
   initialFeedback?: string[],
 ): Promise<"succeeded" | "failed" | "paused" | "cancelled"> {
   const { workspaceDir, workflow, runtime } = opts;
+  const invocationId = crypto.randomUUID();
   const unitKey = spec.key;
-  state.units[unitKey] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
+  state.units[unitKey] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false, objectiveProgress: {}, observedUnavailable: [], observedPending: [] };
   const unit = state.units[unitKey];
   unit.phase ??= spec.phase;
 
@@ -1038,6 +1122,32 @@ async function runUnit(
       report.pass = !report.items.some(isBlockingFinding);
       await appendValidationReport(workspaceDir, unitKey, report.findings, report.pass);
       if (report.pass) {
+        // Two axes, recorded separately. The unit RAN — that is the execution
+        // outcome. Whether its objective was MET is a different question, and
+        // answering it from "the outputs validated" is exactly the inference
+        // this design removes: a stage can produce perfectly valid artifacts
+        // while the gate it exists to close stays shut.
+        unit.executionOutcome = "completed";
+        unit.invocationId = invocationId;
+        // A measurement unit's envelope enters the engine-owned store here, and
+        // what it appended is recorded on the unit. Everything downstream is
+        // judged on those records rather than on a fresh query.
+        if (spec.kind === "measurement") await ingestUnitEnvelope(spec, opts, unit);
+        unit.contractOutcome = await judgeContract(spec, opts, state, unitKey);
+        if (blocksWorkspace(unit.contractOutcome)) {
+          state.blocks = raiseBlock(state, {
+            id: `block-${unitKey}-${invocationId}`, outcome: unit.contractOutcome,
+            unit_key: unitKey, objective: describeObjective(spec),
+            before: {}, after: {}, changed_files: spec.outputs,
+            created_at: new Date().toISOString(),
+            corrective_capability: `restore_${unitKey}`,
+          }).blocks;
+          unit.status = "failed";
+          unit.lastError = `contract outcome ${unit.contractOutcome}`;
+          await saveFlowState(workspaceDir, state);
+          await appendEvent(workspaceDir, { type: "unit_blocked", key: unitKey, outcome: unit.contractOutcome });
+          return "failed";
+        }
         unit.status = "succeeded";
         await writeAttemptReceipt(workspaceDir, state, unitKey, unitRuntime.id, spec.outputs);
         await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: result.usage });
@@ -1090,7 +1200,7 @@ async function runStandardStage(
   state: FlowState,
 ): Promise<"succeeded" | "failed" | "paused" | "cancelled"> {
   const spec = stageToSpec(stage);
-  state.units[spec.key] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
+  state.units[spec.key] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false, objectiveProgress: {}, observedUnavailable: [], observedPending: [] };
   const unit = state.units[spec.key];
   unit.phase ??= spec.phase;
   // An operator `revise` grants one extra round beyond the declared budget.
@@ -1199,6 +1309,9 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     image_inputs: stage.image_inputs,
     outputs: stage.outputs,
     allow_unchanged_outputs: stage.allow_unchanged_outputs,
+    kind: stage.kind, reads: stage.reads, writes: stage.writes, owns: stage.owns,
+    writes_observations: stage.writes_observations, evaluate_with: stage.evaluate_with,
+    acceptance: stage.acceptance, must_preserve: stage.must_preserve, must_improve: stage.must_improve,
     output_contracts: stage.output_contracts,
     tools: stage.tools,
     allowed_tools: stage.allowed_tools,
@@ -1266,6 +1379,9 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     image_inputs: action.image_inputs,
     outputs: action.outputs,
     allow_unchanged_outputs: action.allow_unchanged_outputs,
+    kind: action.kind, reads: action.reads, writes: action.writes, owns: action.owns,
+    writes_observations: action.writes_observations, evaluate_with: action.evaluate_with,
+    acceptance: action.acceptance, must_preserve: action.must_preserve, must_improve: action.must_improve,
     output_contracts: action.output_contracts,
     tools: action.tools,
     allowed_tools: action.allowed_tools,
@@ -1551,7 +1667,7 @@ async function ensureForeachExpansion(
         if (!step.enabled) {
           await markSkipped(opts.workspaceDir, state, key, step.disabled_reason);
         } else {
-          state.units[key] ??= { status: "pending", phase: step.phase ?? stage.phase, attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false };
+          state.units[key] ??= { status: "pending", phase: step.phase ?? stage.phase, attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false, objectiveProgress: {}, observedUnavailable: [], observedPending: [] };
         }
       }
     }
@@ -1678,6 +1794,9 @@ function ensureLoopRoundUnits(stage: LoopStage, state: FlowState, roundNumber: n
       rounds: 0,
       approvalGranted: false,
       budgetApproved: false,
+      objectiveProgress: {},
+      observedUnavailable: [],
+      observedPending: [],
     };
   }
 }
@@ -1695,6 +1814,9 @@ async function runExecutableStage(
     rounds: 0,
     approvalGranted: false,
     budgetApproved: false,
+    objectiveProgress: {},
+    observedUnavailable: [],
+    observedPending: [],
   };
   const unit = state.units[stage.id];
   if (unit.status === "succeeded" || unit.status === "skipped") return "succeeded";
@@ -1756,6 +1878,9 @@ async function runLoopStage(
     rounds: 0,
     approvalGranted: false,
     budgetApproved: false,
+    objectiveProgress: {},
+    observedUnavailable: [],
+    observedPending: [],
   };
   const unit = state.units[stage.id];
   if (unit.status === "succeeded" || unit.status === "skipped") return "succeeded";
