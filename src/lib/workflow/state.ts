@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { z } from "zod";
 import { StageRunOutcome, type WorkflowDef } from "../schema.js";
+import { Block } from "./blocks.js";
 
 export const UnitState = z.object({
   status: z.enum(["pending", "running", "succeeded", "skipped", "failed"]).default("pending"),
@@ -81,6 +82,10 @@ export const FlowState = z.object({
    * state files written before the field existed keep loading unchanged. */
   irVersion: z.number().int().min(1).default(1),
   workflowHash: z.string(),
+  /** Unresolved contract violations that mark the workspace. Durable, because
+   * the state on disk is one nobody decided to keep and a restart must not
+   * lose that. */
+  blocks: z.array(Block).default([]),
   status: z.enum([
     "idle",
     "running",

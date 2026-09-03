@@ -67,6 +67,7 @@ import {
   validationFailureClassFromItems,
 } from "./failures.js";
 import { pendingCommits, reconcileCommit } from "./effects.js";
+import { assertRunnable } from "./blocks.js";
 
 /** How this invocation may deviate from the runtimes written in the manifest.
  *
@@ -1979,6 +1980,12 @@ export async function reconcilePendingCommits(workspaceDir: string): Promise<str
 
 export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> {
   const { workflow, workspaceDir } = opts;
+
+  // A blocked workspace refuses ordinary execution before anything else is
+  // considered: its contents are a state nobody decided to keep, and the next
+  // unit would build on them.
+  const existing = await loadFlowState(workspaceDir).catch(() => null);
+  if (existing && !opts.reset) assertRunnable(existing);
 
   // Before anything is scheduled. A workspace holding an unreconciled commit is
   // in a state no unit should be planned against: half a previous attempt's
