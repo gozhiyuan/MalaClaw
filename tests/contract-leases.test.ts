@@ -23,44 +23,45 @@ const attempt = {
 describe("durable leases", () => {
   it("acquires a lease and persists it", async () => {
     const dir = await workspace();
-    expect(await acquireLease(dir, "u", "worker-17", 60_000, NOW)).toBe("acquired");
+    expect((await acquireLease(dir, "u", "worker-17", 60_000, NOW)).status).toBe("acquired");
     expect((await readLease(dir, "u"))?.lease_owner).toBe("worker-17");
   });
 
   it("refuses a second owner while the lease is live", async () => {
     const dir = await workspace();
     await acquireLease(dir, "u", "worker-17", 60_000, NOW);
-    expect(await acquireLease(dir, "u", "worker-99", 60_000, NOW + 1_000)).toBe("held_by_other");
+    expect((await acquireLease(dir, "u", "worker-99", 60_000, NOW + 1_000)).status).toBe("held_by_other");
   });
 
   it("permits takeover only after expiry", async () => {
     const dir = await workspace();
     await acquireLease(dir, "u", "worker-17", 60_000, NOW);
-    expect(await acquireLease(dir, "u", "worker-99", 60_000, NOW + 60_001)).toBe("acquired");
+    expect((await acquireLease(dir, "u", "worker-99", 60_000, NOW + 60_001)).status).toBe("acquired");
   });
 
-  it("refuses renewal by a different owner", async () => {
+  it("refuses renewal presenting a token it does not hold", async () => {
     const dir = await workspace();
     await acquireLease(dir, "u", "worker-17", 60_000, NOW);
-    await expect(renewLease(dir, "u", "worker-99", 1, 60_000, NOW + 1_000)).rejects.toThrow(/owned by/i);
+    await expect(renewLease(dir, "u", "not-the-token", 1, 60_000, NOW + 1_000)).rejects.toThrow(/stale/i);
   });
 
   it("resets the no-progress counter when the progress sequence advances", async () => {
     const dir = await workspace();
-    await acquireLease(dir, "u", "worker-17", 60_000, NOW);
-    await renewLease(dir, "u", "worker-17", 1, 60_000, NOW + 1_000);
-    await renewLease(dir, "u", "worker-17", 1, 60_000, NOW + 2_000);
+    const held = await acquireLease(dir, "u", "worker-17", 60_000, NOW);
+    const token = held.lease!.token;
+    await renewLease(dir, "u", token, 1, 60_000, NOW + 1_000);
+    await renewLease(dir, "u", token, 1, 60_000, NOW + 2_000);
     const stalled = await readLease(dir, "u");
     expect(stalled?.renewals_without_progress).toBe(1);
-    await renewLease(dir, "u", "worker-17", 2, 60_000, NOW + 3_000);
+    await renewLease(dir, "u", token, 2, 60_000, NOW + 3_000);
     expect((await readLease(dir, "u"))?.renewals_without_progress).toBe(0);
   });
 
   it("releases a lease so another owner may take it immediately", async () => {
     const dir = await workspace();
-    await acquireLease(dir, "u", "worker-17", 60_000, NOW);
-    await releaseLease(dir, "u", "worker-17");
-    expect(await acquireLease(dir, "u", "worker-99", 60_000, NOW + 1)).toBe("acquired");
+    const held = await acquireLease(dir, "u", "worker-17", 60_000, NOW);
+    await releaseLease(dir, "u", held.lease!.token);
+    expect((await acquireLease(dir, "u", "worker-99", 60_000, NOW + 1)).status).toBe("acquired");
   });
 
   it("reports a live attempt with recent progress as progressing", async () => {
@@ -72,9 +73,9 @@ describe("durable leases", () => {
 
   it("marks a long run without progress stalled, and never terminates it", async () => {
     const dir = await workspace();
-    await acquireLease(dir, "u", "worker-17", 3_600_000, NOW);
+    const held = await acquireLease(dir, "u", "worker-17", 3_600_000, NOW);
     for (let index = 0; index < 4; index += 1) {
-      await renewLease(dir, "u", "worker-17", 1, 3_600_000, NOW + index * 1_000);
+      await renewLease(dir, "u", held.lease!.token, 1, 3_600_000, NOW + index * 1_000);
     }
     // Long-running is not the same as dead: only lease expiry terminates.
     expect(classifyHealth((await readLease(dir, "u"))!, attempt, NOW + 5_000, POLICY))
