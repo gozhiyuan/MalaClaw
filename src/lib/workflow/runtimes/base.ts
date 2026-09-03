@@ -21,6 +21,9 @@ export type RuntimeCapabilities = {
    * supplies one. A runtime that cannot must declare `false` rather than
    * silently writing into the canonical workspace. */
   honours_task_workspace: boolean;
+  /** Emits WorkerEvents during a run. A runtime that does not is supervised by
+   * process liveness alone, which cannot renew a lease mid-run. */
+  emits_progress?: boolean;
 };
 
 export type RuntimeHealth = {
@@ -31,12 +34,29 @@ export type RuntimeHealth = {
   detail?: string;
 };
 
+/** The uniform event stream every runtime may emit. It exists so the engine can
+ * renew a lease and record a checkpoint mid-run, which a request/response
+ * interface cannot support, and so a future adapter is configuration rather
+ * than an architectural change. */
+export type WorkerEvent =
+  | { type: "started" }
+  | { type: "progress"; completed: number; total?: number; checkpoint?: unknown }
+  | { type: "tool_call"; tool: string; idempotencyKey: string }
+  | { type: "artifact_changed"; path: string; digest: string }
+  | { type: "checkpoint"; state: unknown }
+  | { type: "completed"; structuredOutput?: unknown }
+  | { type: "interrupted"; reason: "quota" | "provider" | "operator" }
+  | { type: "failed"; error: { code: string; message: string } };
+
 export type StageRunRequest = {
   workspaceDir: string;
   /** Isolated workspace materialized from the unit's declared reads. When set,
    * every runtime uses it as the working directory; the canonical workspace is
    * never exposed to a worker that declared effects. */
   taskWorkspaceRoot?: string;
+  /** Optional. A runtime that does not emit simply never calls it, and the
+   * engine falls back to process-liveness heartbeats. */
+  onEvent?: (event: WorkerEvent) => void;
   unitKey: string;
   owner: string;
   /** Rendered stage-contract prompt (also persisted to prompts/ by the engine). */
@@ -128,4 +148,5 @@ export const DETERMINISTIC_CAPABILITIES: RuntimeCapabilities = {
   provider_tool_calling: false,
   cli_harness_tools: false,
   honours_task_workspace: true,
+  emits_progress: true,
 };

@@ -1,4 +1,6 @@
 import path from "node:path";
+import fsp from "node:fs/promises";
+import { createHash } from "node:crypto";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
 import { DETERMINISTIC_CAPABILITIES } from "./base.js";
 import { runSubprocess } from "./subprocess.js";
@@ -19,6 +21,8 @@ export class ScriptRuntime implements WorkerRuntime {
       return { outcome: "tool_missing", producedFiles: [], message: "script runtime requires command" };
     }
 
+    const emit = req.onEvent ?? (() => {});
+    emit({ type: "started" });
     const logPath = req.logPath ?? path.join(req.workspaceDir, ".malaclaw", "flow", "logs", `${req.unitKey}.log`);
     const result = await runSubprocess({
       bin: req.command.cmd,
@@ -38,17 +42,31 @@ export class ScriptRuntime implements WorkerRuntime {
     });
 
     if (result.timedOut) {
+      emit({ type: "failed", error: { code: "timeout", message: "script timed out" } });
       return { outcome: "timeout", producedFiles: [], message: "script timed out", logRef: logPath };
     }
     if (result.aborted) {
+      // An operator stop is an interruption, not a failed strategy.
+      emit({ type: "interrupted", reason: "operator" });
       return { outcome: "cancelled", producedFiles: [], message: "operator cancelled script", logRef: logPath };
     }
     if (result.spawnError) {
+      emit({ type: "failed", error: { code: "spawn_error", message: result.spawnError } });
       return { outcome: "worker_error", producedFiles: [], message: result.spawnError, logRef: logPath };
     }
     if (result.code === 0) {
+      // Report only the declared outputs the run actually produced; announcing
+      // one that is absent would let a downstream unit read a promise as a fact.
+      for (const rel of req.outputs) {
+        const full = path.join(req.taskWorkspaceRoot ?? req.workspaceDir, rel);
+        const bytes = await fsp.readFile(full).catch(() => null);
+        if (bytes === null) continue;
+        emit({ type: "artifact_changed", path: rel, digest: createHash("sha256").update(bytes).digest("hex") });
+      }
+      emit({ type: "completed" });
       return { outcome: "success", producedFiles: req.outputs, logRef: logPath };
     }
+    emit({ type: "failed", error: { code: `exit_${result.code}`, message: `script exited with code ${result.code}` } });
     return {
       outcome: "worker_error",
       producedFiles: [],
