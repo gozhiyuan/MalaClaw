@@ -18,6 +18,7 @@ afterEach(async () => { while (tempDirs.length) await fs.rm(tempDirs.pop()!, { r
 
 function workflow() {
   return WorkflowDef.parse({
+    ir_version: 2,
     phase_catalog: [{ id: "specify", title: "Specify" }, { id: "improve", title: "Improve" }],
     tool_catalog: [{
       id: "revise_sections",
@@ -100,6 +101,7 @@ describe("action_dispatch", () => {
   it("continues independent actions after a configured recoverable dispatch failure", async () => {
     const ws = await workspace();
     const continued = WorkflowDef.parse({
+      ir_version: 2,
       tool_catalog: [
         { id: "retrieve", owner: "editor", inputs: ["reviews/action-plan.json"], outputs: ["reports/retrieval.md"], instructions: ["Retrieve."] },
         { id: "revise_sections", owner: "editor", inputs: ["reviews/action-plan.json"], outputs: ["chapters/revised.md"], instructions: ["Revise."], model: "gpt-5.6-terra", model_reasoning_effort: "high" },
@@ -138,6 +140,7 @@ describe("action_dispatch", () => {
   it("requires budget approval for the selected catalog action, not the whole dispatcher", async () => {
     const ws = await workspace();
     const gated = WorkflowDef.parse({
+      ir_version: 2,
       ...workflow(),
       model_tiers: { costly: { runtime: "dry-run", requires_budget_approval: true } },
       tool_catalog: [{
@@ -160,6 +163,7 @@ describe("action_dispatch", () => {
   it("materializes an operator clarification then pauses before the next action", async () => {
     const ws = await workspace();
     const clarification = WorkflowDef.parse({
+      ir_version: 2,
       tool_catalog: [{
         id: "request_operator_clarification", owner: "editor", inputs: ["reviews/action-plan.json"], outputs: ["reviews/clarification-request.md"],
         instructions: ["Write the operator question."], validators: ["required_output_exists"], requires_operator_response: true,

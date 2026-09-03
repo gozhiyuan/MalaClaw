@@ -51,6 +51,7 @@ describe("artifact path safety (paths are joined with the workspace dir)", () =>
     ).toThrow();
     expect(() =>
       WorkflowDef.parse({
+        ir_version: 2,
         external_inputs: ["../secrets.txt"],
         stages: [{ id: "x", owner: "a" }],
       }),

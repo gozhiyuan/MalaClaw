@@ -1,0 +1,570 @@
+{
+  "version": 1,
+  "project": {
+    "id": "legacy-compat",
+    "name": "Legacy Compatibility Fixture",
+    "description": "Exercises every workflow stage type for IR stability checks.",
+    "attached_agents": [
+      "architect",
+      "pm",
+      "writer",
+      "reviewer",
+      "researcher",
+      "ml-engineer"
+    ]
+  },
+  "workflow": {
+    "ir_version": 2,
+    "mode": "legacy-compat",
+    "artifact_type": "report",
+    "external_inputs": [
+      "inputs/brief.md"
+    ],
+    "observation_store": ".malaclaw/observations",
+    "max_parallel": 3,
+    "runtime_policy": {
+      "primary": "dry-run",
+      "fallback": [
+        "codex",
+        {
+          "runtime": "claude-code",
+          "model": "claude-opus-4-5"
+        }
+      ],
+      "on_rate_limit": "backoff",
+      "on_quota_exhausted": "try_fallback",
+      "on_budget_exceeded": "require_approval"
+    },
+    "model_tiers": {
+      "cheap": {
+        "runtime": "dry-run",
+        "requires_budget_approval": false
+      },
+      "strong": {
+        "runtime": "codex",
+        "model": "gpt-5-codex",
+        "requires_budget_approval": true
+      }
+    },
+    "budget_usd": 25,
+    "run_limits": {
+      "max_recorded_tokens": 500000,
+      "max_unit_minutes": 30,
+      "max_active_run_minutes": 600,
+      "on_limit": "pause"
+    },
+    "tool_catalog": [
+      {
+        "id": "expand_research",
+        "owner": "researcher",
+        "inputs": [
+          "reports/gap-analysis.json"
+        ],
+        "optional_inputs": [],
+        "image_inputs": [],
+        "outputs": [
+          "research/expansion.jsonl"
+        ],
+        "allow_unchanged_outputs": [],
+        "tools": [],
+        "allowed_tools": [],
+        "skills": [],
+        "instructions": [],
+        "validators": [
+          "jsonl_parseable"
+        ],
+        "validator_commands": [],
+        "requires_human_approval": false,
+        "skippable": false,
+        "enabled": true,
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "max_invocations": 2,
+        "requires_operator_response": false
+      },
+      {
+        "id": "ask_operator",
+        "owner": "pm",
+        "inputs": [],
+        "optional_inputs": [],
+        "image_inputs": [],
+        "outputs": [
+          "reports/operator-question.md"
+        ],
+        "allow_unchanged_outputs": [],
+        "tools": [],
+        "allowed_tools": [],
+        "skills": [],
+        "instructions": [],
+        "validators": [],
+        "validator_commands": [],
+        "requires_human_approval": false,
+        "skippable": false,
+        "enabled": true,
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "max_invocations": 1,
+        "requires_operator_response": true
+      }
+    ],
+    "stages": [
+      {
+        "id": "plan",
+        "title": "Plan the work",
+        "owner": "pm",
+        "inputs": [
+          "inputs/brief.md"
+        ],
+        "optional_inputs": [],
+        "image_inputs": [],
+        "outputs": [
+          "plan.md",
+          "outline.json"
+        ],
+        "allow_unchanged_outputs": [],
+        "tools": [],
+        "allowed_tools": [],
+        "skills": [],
+        "instructions": [
+          "Keep the plan under two pages."
+        ],
+        "validators": [
+          "required_output_exists",
+          "non_empty_markdown"
+        ],
+        "validator_commands": [],
+        "requires_human_approval": false,
+        "skippable": false,
+        "enabled": true,
+        "retry": {
+          "max_attempts": 3
+        },
+        "model_tier": "cheap",
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "on_exhaustion": "succeed"
+      },
+      {
+        "id": "approve_plan",
+        "owner": "pm",
+        "inputs": [
+          "plan.md"
+        ],
+        "optional_inputs": [],
+        "image_inputs": [],
+        "outputs": [
+          "reports/plan-approval.md"
+        ],
+        "allow_unchanged_outputs": [],
+        "tools": [],
+        "allowed_tools": [],
+        "skills": [],
+        "instructions": [],
+        "validators": [],
+        "validator_commands": [],
+        "requires_human_approval": true,
+        "skippable": false,
+        "enabled": true,
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "on_exhaustion": "succeed"
+      },
+      {
+        "type": "foreach",
+        "id": "draft_sections",
+        "title": "Draft and review each outline section",
+        "foreach": "outline.sections",
+        "item_name": "section",
+        "max_parallel": 2,
+        "skippable": false,
+        "enabled": true,
+        "steps": [
+          {
+            "id": "draft",
+            "owner": "writer",
+            "inputs": [
+              "plan.md"
+            ],
+            "optional_inputs": [],
+            "image_inputs": [],
+            "outputs": [
+              "chapters/{{section.id}}.md"
+            ],
+            "allow_unchanged_outputs": [],
+            "tools": [],
+            "allowed_tools": [],
+            "skills": [],
+            "instructions": [],
+            "validators": [
+              "required_output_exists"
+            ],
+            "validator_commands": [],
+            "requires_human_approval": false,
+            "skippable": false,
+            "enabled": true,
+            "kind": "plain",
+            "reads": [],
+            "writes": [],
+            "owns": [],
+            "writes_observations": [],
+            "evaluate_with": [],
+            "acceptance": [],
+            "must_preserve": [],
+            "must_improve": []
+          },
+          {
+            "id": "review",
+            "owner": "reviewer",
+            "inputs": [
+              "chapters/{{section.id}}.md"
+            ],
+            "optional_inputs": [],
+            "image_inputs": [],
+            "outputs": [
+              "reviews/{{section.id}}.json"
+            ],
+            "allow_unchanged_outputs": [],
+            "tools": [],
+            "allowed_tools": [],
+            "skills": [],
+            "instructions": [],
+            "validators": [
+              "json_parseable"
+            ],
+            "validator_commands": [],
+            "requires_human_approval": false,
+            "skippable": false,
+            "enabled": true,
+            "kind": "plain",
+            "reads": [],
+            "writes": [],
+            "owns": [],
+            "writes_observations": [],
+            "evaluate_with": [],
+            "acceptance": [],
+            "must_preserve": [],
+            "must_improve": []
+          }
+        ]
+      },
+      {
+        "type": "loop",
+        "id": "quality_loop",
+        "title": "Improve until the review score clears the bar",
+        "max_rounds": 4,
+        "stop_when": "review_score >= 8",
+        "stop_on_stagnation": {
+          "min_delta": 0.25,
+          "consecutive_rounds": 2,
+          "on_stagnation": "fail"
+        },
+        "on_exhaustion": "fail",
+        "skippable": false,
+        "enabled": true,
+        "stages": [
+          {
+            "id": "score",
+            "owner": "reviewer",
+            "inputs": [
+              "plan.md"
+            ],
+            "optional_inputs": [],
+            "image_inputs": [],
+            "outputs": [
+              "reports/metrics.json"
+            ],
+            "allow_unchanged_outputs": [],
+            "tools": [],
+            "allowed_tools": [],
+            "skills": [],
+            "instructions": [],
+            "validators": [
+              "json_parseable"
+            ],
+            "validator_commands": [],
+            "requires_human_approval": false,
+            "skippable": false,
+            "enabled": true,
+            "kind": "plain",
+            "reads": [],
+            "writes": [],
+            "owns": [],
+            "writes_observations": [],
+            "evaluate_with": [],
+            "acceptance": [],
+            "must_preserve": [],
+            "must_improve": [],
+            "on_exhaustion": "succeed"
+          },
+          {
+            "id": "gap_analysis",
+            "owner": "reviewer",
+            "inputs": [
+              "reports/metrics.json"
+            ],
+            "optional_inputs": [],
+            "image_inputs": [],
+            "outputs": [
+              "reports/gap-analysis.json"
+            ],
+            "allow_unchanged_outputs": [],
+            "tools": [],
+            "allowed_tools": [],
+            "skills": [],
+            "instructions": [],
+            "validators": [],
+            "validator_commands": [],
+            "requires_human_approval": false,
+            "skippable": false,
+            "enabled": true,
+            "kind": "plain",
+            "reads": [],
+            "writes": [],
+            "owns": [],
+            "writes_observations": [],
+            "evaluate_with": [],
+            "acceptance": [],
+            "must_preserve": [],
+            "must_improve": [],
+            "on_exhaustion": "succeed"
+          },
+          {
+            "id": "propose_repairs",
+            "owner": "pm",
+            "inputs": [
+              "reports/gap-analysis.json"
+            ],
+            "optional_inputs": [],
+            "image_inputs": [],
+            "outputs": [
+              "plans/repair-plan.json"
+            ],
+            "allow_unchanged_outputs": [],
+            "tools": [],
+            "allowed_tools": [],
+            "skills": [],
+            "instructions": [],
+            "validators": [],
+            "validator_commands": [],
+            "requires_human_approval": false,
+            "skippable": false,
+            "enabled": true,
+            "kind": "plain",
+            "reads": [],
+            "writes": [],
+            "owns": [],
+            "writes_observations": [],
+            "evaluate_with": [],
+            "acceptance": [],
+            "must_preserve": [],
+            "must_improve": [],
+            "on_exhaustion": "succeed"
+          },
+          {
+            "type": "action_dispatch",
+            "id": "dispatch_repairs",
+            "owner": "pm",
+            "plan_path": "plans/repair-plan.json",
+            "outputs": [
+              "reports/action-dispatch.json"
+            ],
+            "max_actions": 4,
+            "allowed_actions": [
+              "expand_research",
+              "ask_operator"
+            ],
+            "skippable": false,
+            "enabled": true,
+            "when": "review_score < 8"
+          },
+          {
+            "id": "revise",
+            "owner": "writer",
+            "inputs": [
+              "reports/action-dispatch.json"
+            ],
+            "optional_inputs": [],
+            "image_inputs": [],
+            "outputs": [
+              "plan.md"
+            ],
+            "allow_unchanged_outputs": [],
+            "tools": [],
+            "allowed_tools": [],
+            "skills": [],
+            "instructions": [],
+            "validators": [],
+            "validator_commands": [],
+            "requires_human_approval": false,
+            "skippable": false,
+            "enabled": true,
+            "when": "review_score < 8",
+            "kind": "plain",
+            "reads": [],
+            "writes": [],
+            "owns": [],
+            "writes_observations": [],
+            "evaluate_with": [],
+            "acceptance": [],
+            "must_preserve": [],
+            "must_improve": [],
+            "on_exhaustion": "succeed"
+          }
+        ]
+      },
+      {
+        "id": "train_model",
+        "title": "Submit the trial suite to remote compute",
+        "owner": "ml-engineer",
+        "inputs": [
+          "plan.md"
+        ],
+        "optional_inputs": [],
+        "image_inputs": [],
+        "outputs": [
+          "results/trials.jsonl"
+        ],
+        "allow_unchanged_outputs": [],
+        "tools": [],
+        "allowed_tools": [],
+        "skills": [],
+        "instructions": [],
+        "validators": [
+          "jsonl_parseable"
+        ],
+        "validator_commands": [],
+        "requires_human_approval": false,
+        "skippable": false,
+        "enabled": true,
+        "retry": {
+          "max_attempts": 2
+        },
+        "runtime": "remote-job",
+        "command": {
+          "cmd": "python3",
+          "args": [
+            "adapters/modal/adapter.py"
+          ]
+        },
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "on_exhaustion": "succeed"
+      },
+      {
+        "id": "optional_venue_upgrade",
+        "owner": "source-curator",
+        "inputs": [],
+        "optional_inputs": [],
+        "image_inputs": [],
+        "outputs": [
+          "sources/venue-upgrades.jsonl"
+        ],
+        "allow_unchanged_outputs": [],
+        "tools": [],
+        "allowed_tools": [],
+        "skills": [],
+        "instructions": [],
+        "validators": [],
+        "validator_commands": [],
+        "requires_human_approval": false,
+        "skippable": true,
+        "enabled": false,
+        "disabled_reason": "legacy fixture omits optional venue upgrades",
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "on_exhaustion": "succeed"
+      },
+      {
+        "id": "publish",
+        "owner": "pm",
+        "inputs": [
+          "results/trials.jsonl"
+        ],
+        "optional_inputs": [
+          "sources/venue-upgrades.jsonl"
+        ],
+        "image_inputs": [
+          "figures/overview.png"
+        ],
+        "outputs": [
+          "build/report.pdf"
+        ],
+        "allow_unchanged_outputs": [
+          "build/report.pdf"
+        ],
+        "tools": [
+          "pdflatex"
+        ],
+        "allowed_tools": [
+          "Read",
+          "Glob",
+          "Grep"
+        ],
+        "skills": [
+          "skills/publish/SKILL.md"
+        ],
+        "instructions": [],
+        "validators": [
+          "required_output_exists"
+        ],
+        "validator_commands": [],
+        "requires_human_approval": false,
+        "skippable": false,
+        "enabled": true,
+        "model_tier": "strong",
+        "kind": "plain",
+        "reads": [],
+        "writes": [],
+        "owns": [],
+        "writes_observations": [],
+        "evaluate_with": [],
+        "acceptance": [],
+        "must_preserve": [],
+        "must_improve": [],
+        "on_exhaustion": "succeed"
+      }
+    ]
+  }
+}

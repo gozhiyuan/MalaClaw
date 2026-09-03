@@ -2,6 +2,7 @@ import { Manifest, WorkflowDef } from "../lib/schema.js";
 import { validateWorkflowSemantics, type WorkflowValidationResult } from "../lib/workflow/validate.js";
 import type { StageObject, WorkflowInput } from "./types.js";
 import { prune } from "./builders/stage.js";
+import { SUPPORTED_IR_VERSION } from "../lib/workflow/validate.js";
 
 export type ManifestOptions = {
   /** Project id. Defaults to the `id` given to defineWorkflow(). */
@@ -51,6 +52,11 @@ export function defineWorkflow(input: WorkflowInput): DefinedWorkflow {
   if (stages.length === 0) throw new Error("a workflow needs at least one stage");
 
   const source = prune({
+    // The compiler always emits the IR generation it targets. An authored
+    // workflow never states this: authors describe work, not which engine
+    // generation will run it, and letting them set it would let a stale
+    // authoring file claim a compatibility it does not have.
+    ir_version: SUPPORTED_IR_VERSION,
     ...workflowFields,
     tool_catalog: tool_catalog === undefined ? undefined : [...tool_catalog],
     stages: [...stages],

@@ -6,6 +6,7 @@ project:
     - tech-lead
     - qa-engineer
 workflow:
+  ir_version: 2
   external_inputs:
     - CHANGE_REQUEST.md
   runtime_policy:

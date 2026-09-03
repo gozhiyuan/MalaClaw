@@ -35,6 +35,7 @@ version: 1
 project:
   attached_agents: [pm, tech-lead]
 workflow:
+  ir_version: 2
   stages:
     - id: plan
       owner: pm
@@ -57,6 +58,7 @@ version: 1
 project:
   attached_agents: [pm, tech-lead]
 workflow:
+  ir_version: 2
   stages:
     - id: outline
       owner: pm
@@ -86,6 +88,7 @@ version: 1
 project:
   attached_agents: [pm]
 workflow:
+  ir_version: 2
   stages:
     - id: plan
       owner: ghost-writer
@@ -101,6 +104,7 @@ version: 1
 project:
   attached_agents: [pm]
 workflow:
+  ir_version: 2
   stages:
     - id: plan
       owner: pm
@@ -118,6 +122,7 @@ version: 1
 project:
   attached_agents: [pm]
 workflow:
+  ir_version: 2
   stages:
     - id: plan
 `);
@@ -132,6 +137,7 @@ version: 1
 project:
   attached_agents: [tech-lead]
 workflow:
+  ir_version: 2
   stages:
     - id: build
       owner: tech-lead

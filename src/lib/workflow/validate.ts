@@ -183,3 +183,25 @@ export function validateWorkflowSemantics(
 
   return { errors, warnings };
 }
+
+export const SUPPORTED_IR_VERSION = 2;
+
+export class IrVersionError extends Error {
+  constructor(readonly found: unknown) {
+    super(
+      `ir_version ${found === undefined ? 1 : JSON.stringify(found)} is no longer supported; ` +
+      `this engine executes ir_version ${SUPPORTED_IR_VERSION}. Recompile the workflow with a ` +
+      `current compiler and reinitialize with \`malaclaw flow reset\`. Artifacts are preserved; ` +
+      `only flow state is reinitialized.`,
+    );
+    this.name = "IrVersionError";
+  }
+}
+
+/** Runs on the RAW manifest, before Zod. An unversioned document is v1 and must
+ * produce this message rather than a generic "expected literal 2" issue —
+ * an operator reading "invalid literal" learns nothing about what to do. */
+export function assertSupportedIrVersion(raw: unknown): void {
+  const found = (raw as { ir_version?: unknown } | null)?.ir_version;
+  if (found !== SUPPORTED_IR_VERSION) throw new IrVersionError(found);
+}

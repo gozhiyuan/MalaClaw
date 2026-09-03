@@ -21,6 +21,7 @@ afterEach(async () => {
 });
 
 const simpleWf = WorkflowDef.parse({
+  ir_version: 2,
   stages: [
     { id: "plan", owner: "pm", outputs: ["plan.md"], validators: ["required_output_exists"] },
     { id: "build", owner: "tech-lead", inputs: ["plan.md"], outputs: ["result.md"] },
@@ -160,6 +161,7 @@ describe("runFlow", () => {
     // Outputs are a template the dry-run skips, so the unknown validator
     // fails every attempt and the findings feed the retry prompt.
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "plan", owner: "pm",
         outputs: ["chapters/*.md"],
@@ -181,6 +183,7 @@ describe("runFlow", () => {
     const ws = await makeWorkspace();
     await fs.writeFile(path.join(ws, "plan.md"), "stale plan", "utf-8");
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "plan", owner: "pm", outputs: ["plan.md"],
         validators: ["required_output_exists"], retry: { max_attempts: 2 },
@@ -207,6 +210,7 @@ describe("runFlow", () => {
     await fs.writeFile(path.join(ws, "abstract.md"), "already valid", "utf-8");
     await fs.writeFile(path.join(ws, "chapter.md"), "needs repair", "utf-8");
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "repair", owner: "author",
         outputs: ["abstract.md", "chapter.md"],
@@ -229,6 +233,7 @@ describe("runFlow", () => {
   it("classifies an unexpected runtime throw and preserves an actionable record", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "plan", owner: "pm", outputs: ["plan.md"], retry: { max_attempts: 1 } }],
     });
     const throwing: WorkerRuntime = {
@@ -250,6 +255,7 @@ describe("runFlow", () => {
   it("fails before provider spend when a required upstream input is missing", async () => {
     const ws = await makeWorkspace();
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "draft", owner: "writer", inputs: ["evidence/packet.json"], outputs: ["draft.md"] }],
     });
     let calls = 0;
@@ -271,6 +277,7 @@ describe("runFlow", () => {
   it("explicitly retries failed units without resetting completed work", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "plan", owner: "pm", outputs: ["plan.md"] },
         { id: "build", owner: "pm", inputs: ["plan.md"], outputs: ["result.md"], retry: { max_attempts: 1 } },
@@ -301,6 +308,7 @@ describe("runFlow", () => {
     const completed = await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
     expect(completed.status).toBe("completed");
     const expanded = WorkflowDef.parse({
+      ir_version: 2,
       stages: [...simpleWf.stages, { id: "final_validate", owner: "pm", inputs: ["result.md"], outputs: ["validation.md"] }],
     });
     const migrated = await migrateFlow(ws, expanded);
@@ -319,23 +327,28 @@ describe("runFlow", () => {
     const ws = await makeWorkspace();
     await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
 
-    const bumped = WorkflowDef.parse({ ir_version: 2, stages: simpleWf.stages });
+    // State recorded under one generation, manifest now declaring another. The
+    // schema pins the literal, so the drifting version is built directly.
+    const bumped = { ...simpleWf, ir_version: 3 } as unknown as typeof simpleWf;
     await expect(runFlow({ workflow: bumped, workspaceDir: ws, runtime: new DryRunRuntime() }))
-      .rejects.toThrow(/workflow IR version 1.*ir_version: 2/s);
+      .rejects.toThrow(/workflow IR version 2.*ir_version: 3/s);
 
     // reset is the documented escape hatch, and it re-runs the graph cleanly.
     const fresh = await runFlow({ workflow: bumped, workspaceDir: ws, runtime: new DryRunRuntime(), reset: true });
     expect(fresh.status).toBe("completed");
-    expect(fresh.irVersion).toBe(2);
+    // Reset re-records state under whatever the manifest now declares.
+    expect(fresh.irVersion).toBe(3);
   });
 
   it("refuses to migrate across IR versions", async () => {
     const ws = await makeWorkspace();
     await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
-    const bumped = WorkflowDef.parse({
-      ir_version: 3,
-      stages: [...simpleWf.stages, { id: "final_validate", owner: "pm", outputs: ["validation.md"] }],
-    });
+    // A future IR generation this engine does not execute. WorkflowDef pins the
+    // literal, so the object is built directly: the point is the engine's
+    // refusal to migrate, not the schema's refusal to parse.
+    const bumped = { ...simpleWf, ir_version: 3,
+      stages: [...simpleWf.stages, { id: "final_validate", owner: "pm", outputs: [], validators: [] }],
+    } as unknown as typeof simpleWf;
     await expect(migrateFlow(ws, bumped)).rejects.toThrow(/Cannot migrate across workflow IR versions/);
   });
 
@@ -357,6 +370,7 @@ describe("runFlow", () => {
   it("pauses at an approval gate, then resumes after approveFlow", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "pm", outputs: ["outline.md"], requires_human_approval: true },
         { id: "draft", owner: "pm", outputs: ["draft.md"] },
@@ -425,6 +439,7 @@ describe("runFlow", () => {
     const ws = await makeWorkspace();
     await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
     const changed = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "plan", owner: "pm", outputs: ["plan.md"] }],
     });
     await expect(
@@ -467,6 +482,7 @@ describe("runFlow", () => {
   it("runs a foreach stage after a producer emits an item artifact", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "pm", outputs: ["outline.json"] },
         {
@@ -485,6 +501,7 @@ describe("runFlow", () => {
     const script = path.join(ws, "write-plan.mjs");
     await fs.writeFile(script, "import fs from 'node:fs/promises'; await fs.writeFile('plan.md', '# plan');\n", "utf-8");
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         {
           id: "plan",

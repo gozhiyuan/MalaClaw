@@ -68,6 +68,7 @@ describe("stop_when semantic validation", () => {
 
   it("rejects stop_when without max_rounds", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "revise", owner: "pm", stop_when: "review_score >= 8" }],
     });
     const result = validateWorkflowSemantics(wf, owners);
@@ -76,6 +77,7 @@ describe("stop_when semantic validation", () => {
 
   it("rejects unparseable stop_when", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "revise", owner: "pm", max_rounds: 3, stop_when: "vibes are good" }],
     });
     const result = validateWorkflowSemantics(wf, owners);
@@ -84,7 +86,7 @@ describe("stop_when semantic validation", () => {
 
   it("rejects a release-gated exhaustion policy without a stop condition", () => {
     const result = validateWorkflowSemantics(
-      WorkflowDef.parse({ stages: [{ id: "revise", owner: "pm", on_exhaustion: "fail" }] }),
+      WorkflowDef.parse({ ir_version: 2, stages: [{ id: "revise", owner: "pm", on_exhaustion: "fail" }] }),
       new Set(["pm"]),
     );
     expect(result.errors.join("\n")).toContain("on_exhaustion");
@@ -92,6 +94,7 @@ describe("stop_when semantic validation", () => {
 
   it("accepts a valid loop config", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "revise", owner: "pm", max_rounds: 3, stop_when: "review_score >= 8" }],
     });
     expect(validateWorkflowSemantics(wf, owners).errors).toEqual([]);
@@ -99,6 +102,7 @@ describe("stop_when semantic validation", () => {
 
   it("validates loop-group child owners and stop conditions", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop",
         id: "quality",
@@ -117,6 +121,7 @@ describe("stop_when semantic validation", () => {
 
   it("rejects disabled stages that are not explicitly skippable", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "upgrade", owner: "pm", enabled: false, disabled_reason: "fast" }],
     });
     expect(validateWorkflowSemantics(wf, owners).errors.join("\n")).toContain("skippable");
@@ -124,6 +129,7 @@ describe("stop_when semantic validation", () => {
 
   it("rejects a required input whose earlier producer is disabled", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "upgrade", owner: "pm", outputs: ["sources/upgrades.json"], skippable: true, enabled: false, disabled_reason: "fast" },
         { id: "write", owner: "pm", inputs: ["sources/upgrades.json"], outputs: ["paper.md"] },
@@ -134,6 +140,7 @@ describe("stop_when semantic validation", () => {
 
   it("allows a disabled producer when its artifact is declared external", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       external_inputs: ["sources/upgrades.json"],
       stages: [
         { id: "upgrade", owner: "pm", outputs: ["sources/upgrades.json"], skippable: true, enabled: false, disabled_reason: "cached" },
@@ -148,6 +155,7 @@ describe("engine skipped stages", () => {
   it("records a disabled skippable stage and continues to enabled work", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "optional", owner: "pm", outputs: ["optional.md"], skippable: true, enabled: false, disabled_reason: "fast profile" },
         { id: "write", owner: "pm", outputs: ["paper.md"] },
@@ -184,6 +192,7 @@ describe("engine rounds loop", () => {
   it("runs a fixed number of rounds when there is no stop condition", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "revise", owner: "pm", outputs: ["draft.md"], max_rounds: 3 }],
     });
     const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime: new DryRunRuntime() });
@@ -196,6 +205,7 @@ describe("engine rounds loop", () => {
   it("stops early when the stop condition is met", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "revise", owner: "pm", outputs: ["draft.md"],
         max_rounds: 5, stop_when: "review_score >= 8.0",
@@ -212,6 +222,7 @@ describe("engine rounds loop", () => {
   it("proceeds with revision_rounds_exhausted when the cap is hit unmet", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         {
           id: "revise", owner: "pm", outputs: ["draft.md"],
@@ -232,6 +243,7 @@ describe("engine rounds loop", () => {
   it("fails a release-gated stage when its stop condition is unmet at the cap", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         {
           id: "revise", owner: "pm", outputs: ["draft.md"],
@@ -251,6 +263,7 @@ describe("engine rounds loop", () => {
   it("seeds round feedback into later-round prompts", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "revise", owner: "pm", outputs: ["draft.md"],
         max_rounds: 2, stop_when: "review_score >= 9.5",
@@ -267,6 +280,7 @@ describe("engine rounds loop", () => {
   it("keeps per-round prompt files instead of overwriting round 1", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "revise", owner: "pm", outputs: ["draft.md"],
         max_rounds: 3, stop_when: "review_score >= 9.5",
@@ -285,6 +299,7 @@ describe("engine rounds loop", () => {
   it("resumes an interrupted loop with the remaining round budget", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "revise", owner: "pm", outputs: ["draft.md"],
         max_rounds: 3, stop_when: "review_score >= 99",
@@ -339,6 +354,7 @@ describe("engine loop groups", () => {
     await fs.mkdir(path.join(ws, "chapters"), { recursive: true });
     await fs.writeFile(path.join(ws, "chapters", "seed.md"), "# Seed chapter\n", "utf-8");
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop",
         id: "quality",
@@ -367,6 +383,7 @@ describe("engine loop groups", () => {
   it("fails a release-gated loop group when its score target is unmet", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop", id: "quality", max_rounds: 1,
         stop_when: "review_score >= 8.0", on_exhaustion: "fail",
@@ -399,6 +416,7 @@ describe("engine loop groups", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop", id: "quality", max_rounds: 3,
         stop_when: "review_score >= 8.0", on_exhaustion: "succeed",
@@ -420,6 +438,7 @@ describe("engine loop groups", () => {
   it("resumes a loop group after a child approval gate", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop",
         id: "quality",
@@ -446,6 +465,7 @@ describe("engine loop groups", () => {
   it("pauses for budget approval on a loop child model tier", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: {
         strong: { runtime: "dry-run", model: "expensive-model", requires_budget_approval: true },
       },
@@ -472,6 +492,7 @@ describe("stop_on_stagnation", () => {
     const ws = await makeWorkspace();
     // Scores climb by 0.1/round from 6.0 — never reaches 8.0, always < 0.2 delta.
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop", id: "quality", max_rounds: 10,
         stop_when: "review_score >= 8.0",
@@ -492,6 +513,7 @@ describe("stop_on_stagnation", () => {
   it("does not stagnate when the metric keeps improving past min_delta", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop", id: "quality", max_rounds: 5,
         stop_when: "review_score >= 8.0",
@@ -510,6 +532,7 @@ describe("stop_on_stagnation", () => {
   it("fails the release when stagnation policy is fail", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop", id: "quality", max_rounds: 10,
         stop_when: "review_score >= 8.0",
@@ -523,6 +546,7 @@ describe("stop_on_stagnation", () => {
 
   it("rejects stop_on_stagnation without stop_when in validation", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "loop", id: "q", max_rounds: 5,
         stop_on_stagnation: { min_delta: 0.2, consecutive_rounds: 2 },

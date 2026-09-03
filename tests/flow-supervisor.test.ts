@@ -80,6 +80,7 @@ describe("superviseFlow", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       runtime_policy: { primary: "dry-run", model: "gpt-5.6-luna", model_reasoning_effort: "medium" },
       stages: [{ id: "a", owner: "pm", outputs: ["a.md"], model: "gpt-5.6-terra", model_reasoning_effort: "high" }],
     });
@@ -95,6 +96,7 @@ describe("superviseFlow", () => {
   it("retries through quota blockers with backoff and completes", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "a", owner: "pm", outputs: ["a.md"] },
         { id: "b", owner: "pm", outputs: ["b.md"] },
@@ -120,7 +122,7 @@ describe("superviseFlow", () => {
 
   it("honors a provider reset hint instead of capping it at exponential backoff", async () => {
     const ws = await makeWorkspace();
-    const wf = WorkflowDef.parse({ stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }] });
+    const wf = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }] });
     const inner = new DryRunRuntime();
     let calls = 0;
     const runtime = {
@@ -150,6 +152,7 @@ describe("superviseFlow", () => {
   it("waits on approvals without auto-approving, then continues after a human acts", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "pm", outputs: ["outline.md"], requires_human_approval: true },
         { id: "draft", owner: "pm", outputs: ["draft.md"] },
@@ -180,6 +183,7 @@ describe("superviseFlow", () => {
   it("stops at the deadline leaving the flow paused and resumable", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }],
     });
     const state = await superviseFlow({
@@ -199,6 +203,7 @@ describe("superviseFlow", () => {
   it("stops for a configured run limit instead of retrying it as quota", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       run_limits: { max_recorded_tokens: 10 },
       stages: [
         { id: "a", owner: "pm", outputs: ["a.md"] },
@@ -228,6 +233,7 @@ describe("explicit quota fallback", () => {
   it("falls back only when declared and capability-compatible, recording the switch", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       runtime_policy: { primary: "dry-run", fallback: ["script", "dry-run"], on_quota_exhausted: "try_fallback" },
       stages: [{ id: "a", owner: "pm", outputs: ["a.md"], command: { cmd: process.execPath, args: ["-e", "require('fs').writeFileSync('a.md','# a')"] } }],
     });
@@ -250,6 +256,7 @@ describe("explicit quota fallback", () => {
   it("pauses as before when no fallback is declared", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       runtime_policy: { primary: "dry-run", on_quota_exhausted: "try_fallback" },
       stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }],
     });
@@ -279,6 +286,7 @@ describe("explicit quota fallback", () => {
       },
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       runtime_policy: {
         primary: "dry-run",
         fallback: [{ runtime: fallbackId, model: "fallback-model" }],
@@ -302,7 +310,7 @@ describe("explicit quota fallback", () => {
 
   it("includes quota-blocked attempt usage in the usage summary", async () => {
     const ws = await makeWorkspace();
-    const wf = WorkflowDef.parse({ stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }] });
+    const wf = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }] });
     const primary = {
       id: "dry-run", capabilities: new DryRunRuntime().capabilities,
       checkAvailable: () => new DryRunRuntime().checkAvailable(),

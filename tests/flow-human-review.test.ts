@@ -27,6 +27,7 @@ afterEach(async () => {
 });
 
 const reviewWorkflow = (review?: Record<string, unknown>) => WorkflowDef.parse({
+  ir_version: 2,
   stages: [
     {
       id: "design",
@@ -290,6 +291,7 @@ describe("response validation", () => {
     // accepting "feedback" for it would imply a judgement never made.
     const ws = await makeWorkspace();
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: { costly: { runtime: "dry-run", requires_budget_approval: true } },
       stages: [{ id: "spendy", owner: "pm", model_tier: "costly", outputs: ["a.md"] }],
     });

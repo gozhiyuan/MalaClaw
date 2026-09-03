@@ -6,6 +6,7 @@ project:
   id: cross-language-minimal
   attached_agents: [automation]
 workflow:
+  ir_version: 2
   stages:
     - id: prepare
       owner: automation

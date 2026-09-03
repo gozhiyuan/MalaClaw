@@ -50,6 +50,7 @@ describe("runtime capability declarations", () => {
 describe("findCapabilityMismatches", () => {
   it("flags multi-output stages resolved to single-output runtimes", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "revise", owner: "editor", runtime: "anthropic-api", outputs: ["a.md", "b.md"] }],
     });
     const findings = findCapabilityMismatches(wf, "dry-run");
@@ -59,6 +60,7 @@ describe("findCapabilityMismatches", () => {
 
   it("flags allowed_tools on non-harness runtimes and unknown runtimes", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "a", owner: "pm", runtime: "ollama", outputs: ["a.md"], allowed_tools: ["Bash"] },
         { id: "b", owner: "pm", runtime: "not-a-runtime", outputs: ["b.md"] },
@@ -71,6 +73,7 @@ describe("findCapabilityMismatches", () => {
 
   it("fails closed when a visual-input stage targets a non-multimodal runtime", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "visual", owner: "reviewer", runtime: "dry-run", image_inputs: ["reports/page.png"], outputs: ["review.md"] }],
     });
     expect(findCapabilityMismatches(wf, "dry-run")).toEqual(expect.arrayContaining([
@@ -80,6 +83,7 @@ describe("findCapabilityMismatches", () => {
 
   it("passes clean workflows including loops and foreach", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "pm", outputs: ["outline.json"] },
         {
@@ -98,6 +102,7 @@ describe("findCapabilityMismatches", () => {
   it("runFlow fails fast with the mismatch list before executing anything", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "revise", owner: "e", runtime: "anthropic-api", outputs: ["a.md", "b.md"] }],
     });
     await expect(runFlow({ workflow: wf, workspaceDir: ws, runtime: new DryRunRuntime() }))
@@ -138,6 +143,7 @@ describe("stage skills and allowed_tools", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "draft", owner: "writer", outputs: ["draft.md"],
         skills: ["skills/style.md"], allowed_tools: ["Bash", "WebSearch"],
@@ -165,6 +171,7 @@ describe("stage skills and allowed_tools", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "visual", owner: "reviewer", runtime: "codex", image_inputs: ["reports/visual-review/*.png"], outputs: ["review.md"] }],
     });
     const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime: multimodal });
@@ -189,6 +196,7 @@ describe("stage skills and allowed_tools", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "planner", outputs: ["outline.json"] },
         {
@@ -346,6 +354,7 @@ describe("foreach contract notes", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "plot_outline", owner: "architect", outputs: ["outline/plot.md", "outline.json"] },
         {

@@ -1,0 +1,221 @@
+# Frozen conformance corpus for execution IR v2.
+#
+# The v1 twin beside this file is retained as the MIGRATION case: it is written
+# the way a real project wrote one before `workflow.ir_version` existed, and the
+# engine must now reject it with a migration message rather than parse it.
+#
+# This file carries the same coverage forward under v2. It deliberately
+# exercises every stage kind the engine supports:
+version: 1
+project:
+  id: legacy-compat
+  name: Legacy Compatibility Fixture
+  description: Exercises every workflow stage type for IR stability checks.
+  attached_agents: [architect, pm, writer, reviewer, researcher, ml-engineer]
+
+workflow:
+  ir_version: 2
+  mode: legacy-compat
+  artifact_type: report
+
+  external_inputs:
+    - inputs/brief.md
+
+  max_parallel: 3
+  budget_usd: 25
+
+  runtime_policy:
+    primary: dry-run
+    fallback:
+      - codex
+      - runtime: claude-code
+        model: claude-opus-4-5
+    on_rate_limit: backoff
+    on_quota_exhausted: try_fallback
+    on_budget_exceeded: require_approval
+
+  model_tiers:
+    cheap:
+      runtime: dry-run
+    strong:
+      runtime: codex
+      model: gpt-5-codex
+      requires_budget_approval: true
+
+  run_limits:
+    max_recorded_tokens: 500000
+    max_unit_minutes: 30
+    max_active_run_minutes: 600
+    on_limit: pause
+
+  tool_catalog:
+    - id: expand_research
+      owner: researcher
+      inputs:
+        - reports/gap-analysis.json
+      outputs:
+        - research/expansion.jsonl
+      validators:
+        - jsonl_parseable
+      max_invocations: 2
+    - id: ask_operator
+      owner: pm
+      outputs:
+        - reports/operator-question.md
+      requires_operator_response: true
+
+  stages:
+    # ── standard stage ───────────────────────────────────────────────────
+    - id: plan
+      title: Plan the work
+      owner: pm
+      inputs:
+        - inputs/brief.md
+      outputs:
+        - plan.md
+        - outline.json
+      validators:
+        - required_output_exists
+        - non_empty_markdown
+      instructions:
+        - Keep the plan under two pages.
+      model_tier: cheap
+      retry:
+        max_attempts: 3
+
+    # ── standard stage gated on human approval ───────────────────────────
+    - id: approve_plan
+      owner: pm
+      inputs:
+        - plan.md
+      outputs:
+        - reports/plan-approval.md
+      requires_human_approval: true
+
+    # ── foreach item pipeline ────────────────────────────────────────────
+    - type: foreach
+      id: draft_sections
+      title: Draft and review each outline section
+      foreach: outline.sections
+      item_name: section
+      max_parallel: 2
+      steps:
+        - id: draft
+          owner: writer
+          inputs:
+            - plan.md
+          outputs:
+            - chapters/{{section.id}}.md
+          validators:
+            - required_output_exists
+        - id: review
+          owner: reviewer
+          inputs:
+            - chapters/{{section.id}}.md
+          outputs:
+            - reviews/{{section.id}}.json
+          validators:
+            - json_parseable
+
+    # ── loop group containing standard + action_dispatch children ────────
+    - type: loop
+      id: quality_loop
+      title: Improve until the review score clears the bar
+      max_rounds: 4
+      stop_when: review_score >= 8
+      on_exhaustion: fail
+      stop_on_stagnation:
+        min_delta: 0.25
+        consecutive_rounds: 2
+        on_stagnation: fail
+      stages:
+        - id: score
+          owner: reviewer
+          inputs:
+            - plan.md
+          outputs:
+            - reports/metrics.json
+          validators:
+            - json_parseable
+        - id: gap_analysis
+          owner: reviewer
+          inputs:
+            - reports/metrics.json
+          outputs:
+            - reports/gap-analysis.json
+        - id: propose_repairs
+          owner: pm
+          inputs:
+            - reports/gap-analysis.json
+          outputs:
+            - plans/repair-plan.json
+        - type: action_dispatch
+          id: dispatch_repairs
+          owner: pm
+          plan_path: plans/repair-plan.json
+          outputs:
+            - reports/action-dispatch.json
+          max_actions: 4
+          allowed_actions:
+            - expand_research
+            - ask_operator
+          when: review_score < 8
+        - id: revise
+          owner: writer
+          inputs:
+            - reports/action-dispatch.json
+          outputs:
+            - plan.md
+          when: review_score < 8
+
+    # ── remote-job stage with a durable adapter command ──────────────────
+    - id: train_model
+      title: Submit the trial suite to remote compute
+      owner: ml-engineer
+      runtime: remote-job
+      inputs:
+        - plan.md
+      outputs:
+        - results/trials.jsonl
+      validators:
+        - jsonl_parseable
+      command:
+        cmd: python3
+        args:
+          - adapters/modal/adapter.py
+      retry:
+        max_attempts: 2
+
+    # ── explicitly disabled optional breadth ─────────────────────────────
+    - id: optional_venue_upgrade
+      owner: source-curator
+      skippable: true
+      enabled: false
+      disabled_reason: legacy fixture omits optional venue upgrades
+      outputs:
+        - sources/venue-upgrades.jsonl
+
+    # ── final stage: tool grants, skills, images, pass-through output ─────
+    - id: publish
+      owner: pm
+      inputs:
+        - results/trials.jsonl
+      optional_inputs:
+        - sources/venue-upgrades.jsonl
+      image_inputs:
+        - figures/overview.png
+      outputs:
+        - build/report.pdf
+      allow_unchanged_outputs:
+        - build/report.pdf
+      tools:
+        - pdflatex
+      allowed_tools:
+        - Read
+        - Glob
+        - Grep
+      skills:
+        - skills/publish/SKILL.md
+      validators:
+        - required_output_exists
+      model_tier: strong

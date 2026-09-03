@@ -35,6 +35,7 @@ describe("adversarial stage-output fault matrix", () => {
       tempDirs.push(ws);
       if (testCase.seed !== undefined) await fs.writeFile(path.join(ws, testCase.output), testCase.seed, "utf-8");
       const workflow = WorkflowDef.parse({
+        ir_version: 2,
         stages: [{
           id: "stage", owner: "tester", outputs: [testCase.output],
           validators: testCase.validators, retry: { max_attempts: 2 },
@@ -63,6 +64,7 @@ describe("adversarial stage-output fault matrix", () => {
     tempDirs.push(ws);
     await fs.writeFile(path.join(ws, "corpus.jsonl"), "{}\n", "utf-8");
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         id: "enrich", owner: "tester", inputs: ["corpus.jsonl"], outputs: ["corpus.jsonl"],
         allow_unchanged_outputs: ["corpus.jsonl"], validators: ["required_output_exists", "jsonl_parseable"],

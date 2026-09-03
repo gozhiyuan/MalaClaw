@@ -7,6 +7,7 @@ project:
     - fixer
     - release-manager
 workflow:
+  ir_version: 2
   external_inputs:
     - issues.json
     - src

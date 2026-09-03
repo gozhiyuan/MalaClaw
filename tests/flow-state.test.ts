@@ -24,6 +24,7 @@ afterEach(async () => {
 });
 
 const wf = WorkflowDef.parse({
+  ir_version: 2,
   stages: [
     { id: "plan", owner: "pm", outputs: ["plan.md"] },
     { id: "build", owner: "tech-lead", inputs: ["plan.md"], requires_human_approval: true },
@@ -58,7 +59,7 @@ describe("flow state", () => {
   });
 
   it("changes hash when the workflow changes", () => {
-    const wf2 = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] });
+    const wf2 = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "plan", owner: "pm" }] });
     expect(workflowHash(wf)).not.toBe(workflowHash(wf2));
   });
 
@@ -91,8 +92,11 @@ describe("flow state", () => {
 });
 
 describe("workflow IR version", () => {
-  it("defaults to 1 when the manifest omits it", () => {
-    expect(WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] }).ir_version).toBe(1);
+  it("requires the manifest to declare it", () => {
+    // It used to default to 1. Under v2 that silence would let a manifest with
+    // no effect declarations run as though it had declared none deliberately.
+    expect(() => WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] })).toThrow();
+    expect(WorkflowDef.parse({ ir_version: 2, stages: [{ id: "plan", owner: "pm" }] }).ir_version).toBe(2);
   });
 
   it("records the manifest IR version in flow state", async () => {
@@ -105,6 +109,7 @@ describe("workflow IR version", () => {
   it("initializes declared lifecycle phases", async () => {
     const ws = await makeWorkspace();
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       phase_catalog: [
         { id: "specify", title: "Specify", description: "Define the work." },
         { id: "write", title: "Write" },
@@ -122,12 +127,13 @@ describe("workflow IR version", () => {
 
   it("rejects a stage phase missing from a declared phase catalog", () => {
     expect(() => WorkflowDef.parse({
+      ir_version: 2,
       phase_catalog: [{ id: "write", title: "Write" }],
       stages: [{ id: "plan", phase: "specify", owner: "pm" }],
     })).toThrow(/Unknown phase/);
   });
 
-  it("defaults irVersion to 1 for state files written before the field existed", async () => {
+  it("reads a state file written before the field existed as v1, so the engine can report the migration", async () => {
     const ws = await makeWorkspace();
     await initFlowState(wf, ws);
     // Simulate a pre-existing state.json by stripping the new field.
@@ -140,17 +146,18 @@ describe("workflow IR version", () => {
     expect(loaded?.irVersion).toBe(1);
   });
 
-  it("excludes ir_version from the structural hash so the field is truly additive", () => {
-    // The decisive guarantee: adding the version marker must not invalidate
-    // manifests that never declared it, which would force --reset everywhere.
-    const withoutVersion = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] });
-    const withVersion = WorkflowDef.parse({ ir_version: 7, stages: [{ id: "plan", owner: "pm" }] });
-    expect(workflowHash(withVersion)).toBe(workflowHash(withoutVersion));
+  it("excludes ir_version from the structural hash", () => {
+    // A version change is a reset-class event the engine reports explicitly.
+    // Folding it into the hash would report it as ordinary structural drift,
+    // which tells an operator nothing about what to do.
+    const workflow = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "plan", owner: "pm" }] });
+    const hashed = workflowHash(workflow);
+    expect(hashed).toBe(workflowHash({ ...workflow, ir_version: 7 } as typeof workflow));
   });
 
   it("still hashes structural stage changes", () => {
-    const a = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm" }] });
-    const b = WorkflowDef.parse({ stages: [{ id: "plan", owner: "pm", outputs: ["plan.md"] }] });
+    const a = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "plan", owner: "pm" }] });
+    const b = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "plan", owner: "pm", outputs: ["plan.md"] }] });
     expect(workflowHash(a)).not.toBe(workflowHash(b));
   });
 });

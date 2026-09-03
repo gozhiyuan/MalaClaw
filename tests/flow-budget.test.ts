@@ -18,6 +18,7 @@ afterEach(async () => {
 });
 
 const tieredWorkflow = () => WorkflowDef.parse({
+  ir_version: 2,
   model_tiers: {
     cheap: { runtime: "dry-run", model: "small" },
     strong: { runtime: "dry-run", model: "big", requires_budget_approval: true },
@@ -65,6 +66,7 @@ describe("budget approval gate", () => {
   it("does not let budget approval skip a later human approval on the same stage", async () => {
     const ws = await makeWorkspace();
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: {
         strong: { runtime: "dry-run", model: "big", requires_budget_approval: true },
       },
@@ -97,6 +99,7 @@ describe("budget approval gate", () => {
   it("gates foreach stages when any step uses a budget tier", async () => {
     const ws = await makeWorkspace();
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: {
         strong: { runtime: "dry-run", model: "big", requires_budget_approval: true },
       },
@@ -128,6 +131,7 @@ describe("budget approval gate", () => {
   it("does not gate tiers without requires_budget_approval", async () => {
     const ws = await makeWorkspace();
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: { cheap: { runtime: "dry-run", model: "small" } },
       stages: [{ id: "outline", owner: "pm", outputs: ["outline.md"], model_tier: "cheap" }],
     });

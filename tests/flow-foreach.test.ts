@@ -86,6 +86,7 @@ describe("foreach flow execution", () => {
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }, { id: "s2" }] }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       max_parallel: 2,
       stages: [{
         type: "foreach",
@@ -124,6 +125,7 @@ describe("foreach flow execution", () => {
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }, { id: "s2" }] }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       max_parallel: 2,
       stages: [{
         type: "foreach",
@@ -168,6 +170,7 @@ describe("foreach flow execution", () => {
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }, { id: "s2" }] }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "foreach",
         id: "draft_sections",
@@ -190,6 +193,7 @@ describe("foreach flow execution", () => {
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }, { id: "s2" }] }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       max_parallel: 2,
       stages: [{
         type: "foreach",
@@ -215,6 +219,7 @@ describe("foreach flow execution", () => {
       "reports/metrics.json": JSON.stringify({ repair_needed: 0 }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "foreach",
         id: "draft_sections",
@@ -250,6 +255,7 @@ describe("foreach flow execution", () => {
       "reports/metrics.json": JSON.stringify({ repair_needed: 2 }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "foreach",
         id: "draft_sections",
@@ -275,6 +281,7 @@ describe("foreach flow execution", () => {
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }] }),
     });
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "foreach",
         id: "draft_sections",
@@ -308,6 +315,7 @@ describe("foreach item templates in commands", () => {
       }
     }
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "foreach", id: "studies", foreach: "plan.items", item_name: "study", max_parallel: 1,
         steps: [{

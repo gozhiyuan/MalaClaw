@@ -11,6 +11,7 @@ project:
   attached_agents: [architect, pm, writer, reviewer, researcher, ml-engineer]
 
 workflow:
+  ir_version: 2
   external_inputs:
     - inputs/brief.md
   max_parallel: 2

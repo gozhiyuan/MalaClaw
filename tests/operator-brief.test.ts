@@ -14,7 +14,7 @@ describe("operator brief", () => {
   it("reports a blocker without suggesting an unsafe approval", async () => {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-brief-"));
     roots.push(workspace);
-    const workflow = WorkflowDef.parse({ stages: [{ id: "write", owner: "writer", outputs: ["draft.md"] }] });
+    const workflow = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "write", owner: "writer", outputs: ["draft.md"] }] });
     await runFlow({ workflow, workspaceDir: workspace, runtime: new DryRunRuntime({ outcomes: { write: ["quota_exhausted"] } }) });
     const brief = await renderOperatorBrief(workspace);
     expect(brief).toContain("Status: **paused_blocker**");

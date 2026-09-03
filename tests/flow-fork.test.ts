@@ -26,6 +26,7 @@ afterEach(async () => {
 });
 
 const workflow = WorkflowDef.parse({
+  ir_version: 2,
   external_inputs: ["brief.md"],
   stages: [
     { id: "plan", owner: "pm", inputs: ["brief.md"], outputs: ["plan.md"] },
@@ -208,6 +209,7 @@ describe("forkFlow guardrails", () => {
   it("refuses when the workflow changed since the run started", async () => {
     const ws = await completedRun();
     const changed = WorkflowDef.parse({
+      ir_version: 2,
       external_inputs: ["brief.md"],
       stages: [...workflow.stages, { id: "publish", owner: "pm", outputs: ["out.md"] }],
     });

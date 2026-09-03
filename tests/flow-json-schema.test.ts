@@ -95,8 +95,8 @@ describe("structured output declarations", () => {
 
   it("produces the same workflow hash whether an output is a string or an object", async () => {
     const { workflowHash } = await import("../src/lib/workflow/state.js");
-    const asString = WorkflowDef.parse({ stages: [{ id: "p", owner: "pm", outputs: ["a.json"] }] });
-    const asObject = WorkflowDef.parse({ stages: [{ id: "p", owner: "pm", outputs: [{ path: "a.json" }] }] });
+    const asString = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "p", owner: "pm", outputs: ["a.json"] }] });
+    const asObject = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "p", owner: "pm", outputs: [{ path: "a.json" }] }] });
     expect(workflowHash(asObject)).toBe(workflowHash(asString));
   });
 });
@@ -258,6 +258,7 @@ describe("validateArtifactSchemas", () => {
 
 describe("schema contracts in a flow", () => {
   const workflowWithContract = (extra: Record<string, unknown> = {}) => WorkflowDef.parse({
+    ir_version: 2,
     stages: [{
       id: "review",
       owner: "reviewer",
@@ -323,6 +324,7 @@ describe("schema contracts in a flow", () => {
       ".malaclaw/fixtures/units/score_sections.score[s2]/reviews/s2.json": JSON.stringify({ score: 70, verdict: "pass" }),
     });
     const workflow = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{
         type: "foreach",
         id: "score_sections",

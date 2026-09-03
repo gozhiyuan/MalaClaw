@@ -6,6 +6,7 @@ import { runFlow } from "./engine.js";
 import { readEvents, type FlowEvent, type FlowState } from "./state.js";
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import type { RuntimeHealth } from "./runtimes/base.js";
+import { SUPPORTED_IR_VERSION } from "./validate.js";
 
 export type RuntimeSmokeOptions = {
   runtime: string;
@@ -44,6 +45,7 @@ async function pathExists(filePath: string): Promise<boolean> {
 
 function smokeWorkflow(runtime: string, model?: string): WorkflowDef {
   return WorkflowDef.parse({
+    ir_version: SUPPORTED_IR_VERSION,
     max_parallel: 1,
     runtime_policy: { primary: runtime, on_rate_limit: "fail" },
     stages: [

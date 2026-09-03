@@ -54,9 +54,9 @@ describe("exported JSON Schema", () => {
     }
   });
 
-  it("accepts the frozen legacy-v1 compatibility manifest", async () => {
+  it("accepts the frozen IR v2 conformance manifest", async () => {
     const validate = compile(await committedSchema("manifest.schema.json"));
-    const manifest = await loadYaml("tests/fixtures/workflows/legacy-v1.yaml");
+    const manifest = await loadYaml("tests/fixtures/workflows/ir-v2-corpus.yaml");
     const valid = validate(manifest);
     expect(validate.errors ?? [], JSON.stringify(validate.errors, null, 2)).toEqual([]);
     expect(valid).toBe(true);
@@ -70,25 +70,27 @@ describe("exported JSON Schema", () => {
 
   it("accepts the workflow block against workflow.schema.json", async () => {
     const validate = compile(await committedSchema("workflow.schema.json"));
-    const manifest = (await loadYaml("tests/fixtures/workflows/legacy-v1.yaml")) as { workflow: unknown };
+    const manifest = (await loadYaml("tests/fixtures/workflows/ir-v2-corpus.yaml")) as { workflow: unknown };
     expect(validate(manifest.workflow), JSON.stringify(validate.errors, null, 2)).toBe(true);
   });
 
   it("rejects an unknown workflow key, matching the strict Zod schemas", async () => {
     const validate = compile(await committedSchema("workflow.schema.json"));
-    expect(validate({ stages: [{ id: "plan", owner: "pm" }], maxParallel: 4 })).toBe(false);
+    expect(validate({ ir_version: 2, stages: [{ id: "plan", owner: "pm" }], maxParallel: 4 })).toBe(false);
   });
 
   it("exports the structured output union so SDKs can emit either form", async () => {
     const validate = compile(await committedSchema("workflow.schema.json"));
     // Bare string form.
-    expect(validate({ stages: [{ id: "p", owner: "pm", outputs: ["a.json"] }] })).toBe(true);
+    expect(validate({ ir_version: 2, stages: [{ id: "p", owner: "pm", outputs: ["a.json"] }] })).toBe(true);
     // Object form with a schema contract.
     expect(validate({
+      ir_version: 2,
       stages: [{ id: "p", owner: "pm", outputs: [{ path: "a.json", schema_ref: "schemas/a.json" }] }],
     })).toBe(true);
     // Unknown key inside the object form must still be rejected.
     expect(validate({
+      ir_version: 2,
       stages: [{ id: "p", owner: "pm", outputs: [{ path: "a.json", schemaRef: "schemas/a.json" }] }],
     })).toBe(false);
   });

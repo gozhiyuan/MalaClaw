@@ -48,6 +48,7 @@ describe("run limits", () => {
   it("pauses before the next unit once max_recorded_tokens is reached", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       run_limits: { max_recorded_tokens: 2_500 },
       stages: [
         { id: "a", owner: "pm", outputs: ["a.md"] },
@@ -75,6 +76,7 @@ describe("run limits", () => {
   it("records failed-attempt usage so retries never undercount", async () => {
     const ws = await makeWorkspace();
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "a", owner: "pm", outputs: ["a.md"], retry: { max_attempts: 3 } }],
     });
     const state = await runFlow({
@@ -92,6 +94,7 @@ describe("run limits", () => {
   it("telemetry and limit state survive pause and resume", async () => {
     const ws = await makeWorkspace();
     const limited = WorkflowDef.parse({
+      ir_version: 2,
       run_limits: { max_recorded_tokens: 1_000 },
       stages: [
         { id: "a", owner: "pm", outputs: ["a.md"] },
@@ -104,6 +107,7 @@ describe("run limits", () => {
 
     // Operator raises the limit; the resumed run finishes and accumulates.
     const raised = WorkflowDef.parse({
+      ir_version: 2,
       run_limits: { max_recorded_tokens: 100_000 },
       stages: limited.stages,
     });
@@ -126,6 +130,7 @@ describe("run limits", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       run_limits: { max_unit_minutes: 2 },
       stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }],
     });
@@ -152,6 +157,7 @@ describe("owner role injection", () => {
       },
     };
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "intake", owner: "research-lead", outputs: ["brief.md"] },
         { id: "review", owner: "skeptical-reviewer", outputs: ["review.md"] },
@@ -172,7 +178,7 @@ describe("owner role injection", () => {
 describe("corrupt state protection", () => {
   it("throws on an unparseable state file instead of silently re-initializing", async () => {
     const ws = await makeWorkspace();
-    const wf = WorkflowDef.parse({ stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }] });
+    const wf = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "a", owner: "pm", outputs: ["a.md"] }] });
     await runFlow({ workflow: wf, workspaceDir: ws, runtime: new DryRunRuntime() });
     const statePath = path.join(ws, ".malaclaw", "flow", "state.json");
     const state = JSON.parse(await fs.readFile(statePath, "utf-8"));

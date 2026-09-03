@@ -4,7 +4,7 @@ import path from "node:path";
 import url from "node:url";
 import YAML from "yaml";
 import { Manifest, WorkflowDef, type WorkflowStage } from "../src/lib/schema.js";
-import { validateWorkflowSemantics } from "../src/lib/workflow/validate.js";
+import { assertSupportedIrVersion, IrVersionError, validateWorkflowSemantics } from "../src/lib/workflow/validate.js";
 import { workflowHash } from "../src/lib/workflow/state.js";
 import { findCapabilityMismatches } from "../src/lib/workflow/engine.js";
 
@@ -40,25 +40,29 @@ function stageKinds(workflow: WorkflowDef): Set<string> {
   return kinds;
 }
 
-describe("legacy-v1 workflow manifest compatibility", () => {
-  it("parses through Manifest.parse() without modification", async () => {
-    const manifest = await loadFixture("legacy-v1");
+describe("IR v1 migration", () => {
+  it("rejects a manifest that predates ir_version, with a message saying what to do", async () => {
+    const raw = YAML.parse(await fs.readFile(path.join(fixtureDir, "legacy-v1.yaml"), "utf-8"));
+    // Guard the premise: if someone adds ir_version to the v1 fixture, this
+    // test silently stops proving the migration is enforced.
+    expect(raw.workflow.ir_version).toBeUndefined();
+
+    // It used to parse and default to 1. Under v2 it must fail loudly, because
+    // running it would execute a manifest with no effect declarations as though
+    // it had declared none on purpose.
+    expect(() => assertSupportedIrVersion(raw.workflow)).toThrow(IrVersionError);
+    expect(() => assertSupportedIrVersion(raw.workflow)).toThrow(/recompile/i);
+  });
+
+  it("accepts the v2 corpus that carries the same coverage forward", async () => {
+    const manifest = await loadFixture("ir-v2-corpus");
     expect(manifest.workflow).toBeDefined();
+    expect(manifest.workflow!.ir_version).toBe(2);
     expect(manifest.workflow!.stages.length).toBeGreaterThan(0);
   });
 
-  it("defaults ir_version to 1 for a manifest that predates the field", async () => {
-    const raw = await fs.readFile(path.join(fixtureDir, "legacy-v1.yaml"), "utf-8");
-    // Guard the premise: if someone adds ir_version to the fixture, this test
-    // silently stops proving backward compatibility.
-    expect(raw).not.toMatch(/^\s*ir_version:/m);
-
-    const manifest = await loadFixture("legacy-v1");
-    expect(manifest.workflow!.ir_version).toBe(1);
-  });
-
   it("covers every stage kind the engine supports", async () => {
-    const manifest = await loadFixture("legacy-v1");
+    const manifest = await loadFixture("ir-v2-corpus");
     expect(stageKinds(manifest.workflow!)).toEqual(
       new Set(["stage", "foreach", "loop", "action_dispatch"]),
     );
@@ -68,7 +72,7 @@ describe("legacy-v1 workflow manifest compatibility", () => {
   });
 
   it("passes semantic validation with no errors and no warnings", async () => {
-    const manifest = await loadFixture("legacy-v1");
+    const manifest = await loadFixture("ir-v2-corpus");
     const workflow = manifest.workflow!;
     const result = validateWorkflowSemantics(workflow, declaredOwners(workflow));
     expect(result.errors).toEqual([]);
@@ -78,9 +82,9 @@ describe("legacy-v1 workflow manifest compatibility", () => {
   });
 
   it("keeps the default-applied IR byte-stable", async () => {
-    const manifest = await loadFixture("legacy-v1");
+    const manifest = await loadFixture("ir-v2-corpus");
     const expected = JSON.parse(
-      await fs.readFile(path.join(fixtureDir, "legacy-v1.expected.json"), "utf-8"),
+      await fs.readFile(path.join(fixtureDir, "ir-v2-corpus.expected.json"), "utf-8"),
     );
     // A diff here means a schema default changed for manifests already in the
     // wild. That may be intentional — but it must be an explicit fixture
@@ -89,20 +93,20 @@ describe("legacy-v1 workflow manifest compatibility", () => {
   });
 
   it("produces a stable workflow hash across reparses", async () => {
-    const a = await loadFixture("legacy-v1");
-    const b = await loadFixture("legacy-v1");
+    const a = await loadFixture("ir-v2-corpus");
+    const b = await loadFixture("ir-v2-corpus");
     expect(workflowHash(a.workflow!)).toBe(workflowHash(b.workflow!));
   });
 
   it("passes dry-run capability preflight", async () => {
-    const manifest = await loadFixture("legacy-v1");
+    const manifest = await loadFixture("ir-v2-corpus");
     // The remote-job stage declares its own runtime, so the flow-level runtime
     // only has to satisfy the remaining stages.
     expect(findCapabilityMismatches(manifest.workflow!, "dry-run")).toEqual([]);
   });
 
   it("re-parses its own default-applied output idempotently", async () => {
-    const manifest = await loadFixture("legacy-v1");
+    const manifest = await loadFixture("ir-v2-corpus");
     // Parsing an already-defaulted manifest must be a fixed point; otherwise
     // round-tripping through the SDK/emitter would drift.
     expect(Manifest.parse(JSON.parse(JSON.stringify(manifest)))).toEqual(manifest);

@@ -34,6 +34,7 @@ describe("matchesArtifact", () => {
 describe("validateWorkflowSemantics", () => {
   it("accepts a workflow whose owners all exist", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "intake", owner: "research-lead", outputs: ["project_brief.md"] },
         { id: "recall", owner: "source-curator", inputs: ["project_brief.md"] },
@@ -46,6 +47,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("errors on an unknown stage owner", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [{ id: "intake", owner: "ghost-writer" }],
     });
     const result = validateWorkflowSemantics(wf, owners);
@@ -56,6 +58,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("warns when an input is not produced by any earlier stage", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "intake", owner: "research-lead", outputs: ["project_brief.md"] },
         { id: "review", owner: "chapter-writer", inputs: ["chapters/chapter-01.md"] },
@@ -69,6 +72,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("does not warn when a glob output covers a later concrete input", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "draft", owner: "chapter-writer", outputs: ["chapters/*.md"] },
         { id: "review", owner: "research-lead", inputs: ["chapters/chapter-01.md"] },
@@ -80,6 +84,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("does not treat a stage's own outputs as available inputs", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "revise", owner: "chapter-writer", inputs: ["chapters/*.md"], outputs: ["chapters/*.md"] },
       ],
@@ -90,6 +95,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("does not warn for inputs declared in external_inputs", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       external_inputs: ["sources/bibliography.bib"],
       stages: [
         { id: "build", owner: "chapter-writer", inputs: ["sources/bibliography.bib"] },
@@ -101,6 +107,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("never warns about optional_inputs (used if present, never required)", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         {
           id: "build",
@@ -116,6 +123,7 @@ describe("validateWorkflowSemantics", () => {
 
   it("validates owners and provenance inside foreach steps", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "research-lead", outputs: ["outline.json"] },
         {

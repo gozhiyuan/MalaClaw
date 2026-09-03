@@ -149,6 +149,7 @@ describe("ForeachStage schema", () => {
 
   it("parses through WorkflowDef alongside normal stages", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       stages: [
         { id: "outline", owner: "outline-architect", outputs: ["outline.md", "outline.json"] },
         {
@@ -224,23 +225,24 @@ describe("LoopStage schema", () => {
 
 describe("WorkflowDef schema", () => {
   it("rejects an empty stages list", () => {
-    expect(() => WorkflowDef.parse({ stages: [] })).toThrow();
+    expect(() => WorkflowDef.parse({ ir_version: 2, stages: [] })).toThrow();
   });
 
   it("defaults external_inputs to an empty list", () => {
-    const wf = WorkflowDef.parse({ stages: [{ id: "intake", owner: "a" }] });
+    const wf = WorkflowDef.parse({ ir_version: 2, stages: [{ id: "intake", owner: "a" }] });
     expect(wf.external_inputs).toEqual([]);
   });
 
   it("rejects unknown top-level keys", () => {
     expect(() =>
-      WorkflowDef.parse({ stages: [{ id: "intake", owner: "a" }], artifactType: "paper" }),
+      WorkflowDef.parse({ ir_version: 2, stages: [{ id: "intake", owner: "a" }], artifactType: "paper" }),
     ).toThrow(/unrecognized key/i);
   });
 
   it("rejects duplicate stage ids", () => {
     expect(() =>
       WorkflowDef.parse({
+        ir_version: 2,
         stages: [
           { id: "intake", owner: "a" },
           { id: "intake", owner: "b" },
@@ -251,6 +253,7 @@ describe("WorkflowDef schema", () => {
 
   it("parses an AutoResearch-V2-lite-shaped workflow", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       mode: "auto_research_v2_lite",
       artifact_type: "research_paper",
       stages: [
@@ -287,6 +290,7 @@ describe("Manifest workflow field", () => {
       version: 1,
       project: { attached_agents: ["research-lead"] },
       workflow: {
+        ir_version: 2,
         mode: "auto_research_v2_lite",
         stages: [{ id: "intake", owner: "research-lead" }],
       },
@@ -298,7 +302,7 @@ describe("Manifest workflow field", () => {
     expect(() =>
       Manifest.parse({
         version: 1,
-        workflow: { stages: [{ id: "intake" }] }, // missing owner
+        workflow: { ir_version: 2, stages: [{ id: "intake" }] }, // missing owner
       }),
     ).toThrow();
   });
@@ -318,6 +322,7 @@ describe("manifest parse idempotence", () => {
     version: 1,
     project: { id: "idempotence" },
     workflow: {
+      ir_version: 2,
       stages: [{
         id: "analyze", owner: "architect",
         outputs: [{ path: "reports/scorecard.json", schema_ref: "schemas/scorecard.schema.json" }],
@@ -342,7 +347,7 @@ describe("manifest parse idempotence", () => {
   it("keeps a contract-free manifest byte-identical across parses", () => {
     const plain = Manifest.parse({
       version: 1, project: { id: "plain" },
-      workflow: { stages: [{ id: "a", owner: "o", outputs: ["draft.md"] }] },
+      workflow: { ir_version: 2, stages: [{ id: "a", owner: "o", outputs: ["draft.md"] }] },
     });
     expect(Manifest.parse(plain)).toEqual(plain);
     expect(plain.workflow!.stages[0]).not.toHaveProperty("output_contracts");

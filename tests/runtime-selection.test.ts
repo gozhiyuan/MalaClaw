@@ -39,6 +39,7 @@ async function writeWorkspace(ws: string, policyPrimary?: string): Promise<Workf
     "utf-8",
   );
   return WorkflowDef.parse({
+    ir_version: 2,
     ...(policyPrimary ? { runtime_policy: { primary: policyPrimary } } : {}),
     external_inputs: ["mark.mjs"],
     stages: [
@@ -97,6 +98,7 @@ describe("runtime selection", () => {
     it("stands in for pinned agent runtimes while script stages really execute", async () => {
       const ws = await makeWorkspace();
       const workflow = WorkflowDef.parse({
+        ir_version: 2,
         external_inputs: ["mark.mjs"],
         stages: [
           {

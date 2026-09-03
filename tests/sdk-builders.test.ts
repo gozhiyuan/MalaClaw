@@ -95,7 +95,8 @@ describe("defineWorkflow", () => {
     const defined = simple();
     expect(() => WorkflowDef.parse(defined.source)).not.toThrow();
     expect(defined.workflow.stages).toHaveLength(3);
-    expect(defined.workflow.ir_version).toBe(1);
+    // The compiler stamps the generation it targets; an author never does.
+    expect(defined.workflow.ir_version).toBe(2);
   });
 
   it("keeps the project id out of the IR", () => {

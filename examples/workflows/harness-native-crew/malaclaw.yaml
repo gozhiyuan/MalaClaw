@@ -5,6 +5,7 @@ project:
   attached_agents:
     - research-lead
 workflow:
+  ir_version: 2
   runtime_policy:
     # Start with a no-cost contract check. Select codex or claude-code with
     # `malaclaw flow run --runtime …` for a real harness run.

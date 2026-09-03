@@ -225,6 +225,111 @@ function acceptNormalizedOutputs(value: unknown): unknown {
 }
 
 // Fields shared by normal stages and foreach inner steps.
+/** A criterion compiled by the domain layer, carrying tolerance and direction
+ * so the kernel needs no metric registry.
+ *
+ * Two kinds, discriminated on `kind`. Not every objective is a number: a defect
+ * can be real, repairable and have no registered metric. The domain layer emits
+ * a verification criterion for those, satisfied when a named check re-runs
+ * clean. The kernel stays domain-neutral — `verification_id` is an opaque
+ * string it hands back, and it knows nothing about what the check means. */
+/** The metric arm's shape.
+ *
+ * Unrefined, because `z.discriminatedUnion` needs plain objects: it reads the
+ * discriminant to pick an arm, which a `ZodEffects` wrapper would hide. The
+ * direction rule below is applied to the union and to the standalone type from
+ * one function, so the two cannot drift. */
+const MetricCriterionShape = z
+  .object({
+    /** Explicit, never defaulted. `z.discriminatedUnion` reads the discriminant
+     * BEFORE applying any member's defaults, so an object omitting `kind`
+     * matches no arm and is rejected outright. */
+    kind: z.literal("metric"),
+    metric: z.string().min(1),
+    /** Canonical scope; the empty string means workspace-global. */
+    scope_key: z.string().default(""),
+    operator: z.enum(["at_least", "at_most", "equals"]),
+    target: z.number().finite(),
+    tolerance: z.number().nonnegative(),
+    direction: z.enum(["maximize", "minimize"]),
+  })
+  .strict();
+
+/** An operator that fights its metric's direction is a compiler bug, not an
+ * unusual objective: `at_most` on a maximize metric caps something the run is
+ * supposed to raise. */
+function checkDirection(
+  criterion: { kind: string; operator?: string; direction?: string }, ctx: z.RefinementCtx,
+): void {
+  if (criterion.kind !== "metric") return;
+  if (criterion.direction === "maximize" && criterion.operator === "at_most") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["operator"],
+      message: "at_most fights a maximize direction; the compiler must not emit it" });
+  }
+  if (criterion.direction === "minimize" && criterion.operator === "at_least") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["operator"],
+      message: "at_least fights a minimize direction; the compiler must not emit it" });
+  }
+}
+
+export const MetricCriterion = MetricCriterionShape.superRefine(checkDirection);
+export type MetricCriterion = z.infer<typeof MetricCriterion>;
+
+/** Satisfied when a named verification re-runs clean AFTER the attempt's
+ * effects are applied.
+ *
+ * It carries no digest. A criterion is compiled before the repair runs, and the
+ * bytes it must be verified against do not exist yet; a digest fixed here could
+ * only ever name the pre-repair state. Freshness is bound at request time
+ * instead — the kernel issues a verification request once effects are applied,
+ * and only a result carrying that request's id can satisfy this. */
+export const VerificationCriterion = z
+  .object({
+    kind: z.literal("verification"),
+    verification_id: z.string().min(1),
+    scope_key: z.string().default(""),
+    expect_pass: z.boolean().default(true),
+  })
+  .strict();
+export type VerificationCriterion = z.infer<typeof VerificationCriterion>;
+
+export const Criterion = z
+  .discriminatedUnion("kind", [MetricCriterionShape, VerificationCriterion])
+  .superRefine(checkDirection);
+export type Criterion = z.infer<typeof Criterion>;
+
+/** Narrows to the numeric half. Gap closure, progress and tolerance apply only
+ * to metric criteria; asking how much of a pass/fail check closed is
+ * meaningless. */
+export function isMetricCriterion(criterion: Criterion): criterion is MetricCriterion {
+  return criterion.kind === "metric";
+}
+
+export const MustImprove = z
+  .object({
+    metric: z.string().min(1),
+    scope_key: z.string().default(""),
+    /** Progress that counts as real movement rather than measurement noise. */
+    min_absolute_delta: z.number().nonnegative().default(0),
+    /** Fraction of the remaining gap that must close for an attempt to count. */
+    min_gap_fraction: z.number().min(0).max(1).default(0),
+    max_attempts: z.number().int().min(1).max(20).default(3),
+  })
+  .strict();
+export type MustImprove = z.infer<typeof MustImprove>;
+
+/** Matches a declared effect envelope. Deliberately not a general glob: only an
+ * exact path or a trailing `/**` prefix, so an envelope cannot be widened by a
+ * pattern nobody reads carefully. */
+export function matchesEnvelope(pattern: string, filePath: string): boolean {
+  if (pattern.endsWith("/**")) return filePath.startsWith(pattern.slice(0, -2));
+  if (pattern.endsWith("/*")) {
+    const prefix = pattern.slice(0, -1);
+    return filePath.startsWith(prefix) && !filePath.slice(prefix.length).includes("/");
+  }
+  return pattern === filePath;
+}
+
 const workUnitFields = {
   id: workflowId,
   title: z.string().optional(),
@@ -280,11 +385,64 @@ const workUnitFields = {
   model_reasoning_effort: z.string().min(1).optional(),
   model_tier: z.string().optional(),
   command: WorkflowCommand.optional(),
+  /** What this unit does to the workspace.
+   *
+   * `mutation` changes artifacts; `measurement` observes them; `plain` is
+   * everything else. The separation exists so a unit can never both change a
+   * thing and grade its own change. */
+  kind: z.enum(["plain", "mutation", "measurement"]).default("plain"),
+  /** Paths this unit may read. Advisory today, enforced when the task
+   * workspace lands. */
+  reads: z.array(workspacePath).default([]),
+  /** Paths this unit is expected to CHANGE. Distinct from `outputs`, which
+   * names artifacts that must exist and validate. */
+  writes: z.array(workspacePath).default([]),
+  /** The envelope every write and output must fall inside. */
+  owns: z.array(z.string().min(1)).default([]),
+  /** Metrics this unit records observations for. Only a measurement unit may
+   * declare any. */
+  writes_observations: z.array(z.string().min(1)).default([]),
+  /** Measurement units that must run before this unit's contract is judged. */
+  evaluate_with: z.array(workflowId).default([]),
+  acceptance: z.array(Criterion).default([]),
+  /** Metric objectives only: preservation is measured as a value that must not
+   * regress, and a verification either passes or does not. */
+  must_preserve: z.array(MetricCriterion).default([]),
+  must_improve: z.array(MustImprove).default([]),
 };
+
+/** Rejects effect declarations that contradict the unit's own kind.
+ *
+ * A mutation unit writing its own observations is the specific failure this
+ * prevents: a repair that grades itself will report success whatever it did. */
+function checkEffects(unit: {
+  id: string; kind: string; writes: string[]; owns: string[];
+  writes_observations: string[];
+  /** Accepts either output form: this runs before normalizeOutputs. */
+  outputs: ReadonlyArray<string | { path: string }>;
+}, ctx: z.RefinementCtx): void {
+  if (unit.kind === "mutation" && unit.writes_observations.length > 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["writes_observations"],
+      message: `a mutation unit may not write observations; ${unit.id} would grade its own change` });
+  }
+  if (unit.kind === "measurement" && (unit.writes.length > 0 || unit.owns.length > 0)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["writes"],
+      message: `a measurement unit may not declare writes or an owns envelope; ${unit.id} would change what it observes` });
+  }
+  if (unit.owns.length === 0) return;
+  const outputs = unit.outputs.map((output) => typeof output === "string" ? output : output.path);
+  for (const target of [...unit.writes, ...outputs]) {
+    if (!unit.owns.some((pattern) => matchesEnvelope(pattern, target))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["writes"],
+        message: `${unit.id} touches ${target}, outside its owns envelope` });
+    }
+  }
+}
 
 // Inner step of a foreach item pipeline. Output paths may use {{item.id}}
 // templates — opaque strings here, resolved by the engine.
-export const WorkflowStep = z.preprocess(acceptNormalizedOutputs, z.object(workUnitFields).strict().transform(normalizeOutputs));
+export const WorkflowStep = z.preprocess(acceptNormalizedOutputs,
+  z.object(workUnitFields).strict().superRefine(checkEffects).transform(normalizeOutputs));
 
 /** A catalog entry is an executable capability, not an arbitrary command the
  * model can invent. The dispatcher only materializes entries declared here. */
@@ -298,6 +456,7 @@ export const WorkflowAction = z.preprocess(acceptNormalizedOutputs, z
     requires_operator_response: z.boolean().default(false),
   })
   .strict()
+  .superRefine(checkEffects)
   .transform(normalizeOutputs));
 
 export const StandardStage = z.preprocess(acceptNormalizedOutputs, z
@@ -312,6 +471,7 @@ export const StandardStage = z.preprocess(acceptNormalizedOutputs, z
     on_exhaustion: z.enum(["succeed", "fail"]).default("succeed"),
   })
   .strict()
+  .superRefine(checkEffects)
   .transform(normalizeOutputs));
 
 export const ForeachStage = z
@@ -446,12 +606,16 @@ export const WorkflowPhase = z.object({
 
 export const WorkflowDef = z
   .object({
-    /** Which generation of the execution IR this manifest targets. Additive
-     * field: omitting it means 1, so every pre-existing manifest stays valid.
+    /** Which generation of the execution IR this manifest targets.
+     *
+     * Required and literal 2. It previously defaulted to 1, which meant an
+     * unversioned manifest was silently read as v1; under v2 that silence would
+     * let a manifest with no effect declarations run as though it had declared
+     * none deliberately. Task 3 turns an explicit v1 into a migration error.
      * Deliberately excluded from workflowHash() — see docs/workflow-ir.md.
      * A change here is a reset-class change, enforced explicitly by the engine
      * rather than by hash drift. */
-    ir_version: z.number().int().min(1).default(1),
+    ir_version: z.literal(2),
     mode: z.string().optional(),
     artifact_type: z.string().optional(),
     /** Ordered, product-defined lifecycle vocabulary for generic observers.
@@ -460,6 +624,9 @@ export const WorkflowDef = z
     // Artifacts supplied by the user or environment (expected to exist)
     // rather than produced by a stage — exempt from provenance warnings.
     external_inputs: z.array(workspacePath).default([]),
+    /** Where the engine keeps observations and verification results. Declared
+     * rather than hardcoded so a workspace can relocate it. */
+    observation_store: z.string().min(1).default(".malaclaw/observations"),
     // Global cap on concurrently running foreach items across the workflow.
     max_parallel: z.number().int().min(1).default(2),
     runtime_policy: RuntimePolicy.optional(),

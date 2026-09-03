@@ -56,6 +56,7 @@ describe("WorkflowCommand", () => {
 describe("workflow-level runtime config", () => {
   it("parses model_tiers, runtime_policy, and budget_usd", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       runtime_policy: { primary: "dry-run", fallback: ["codex"] },
       model_tiers: { cheap: { runtime: "openai-api", max_cost_usd: 0.25 } },
       budget_usd: 20,
@@ -80,6 +81,7 @@ describe("workflow-level runtime config", () => {
 
   it("errors when a stage references an undefined model_tier", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: { cheap: { runtime: "openai-api" } },
       stages: [{ id: "plan", owner: "pm", model_tier: "strong" }],
     });
@@ -90,6 +92,7 @@ describe("workflow-level runtime config", () => {
 
   it("accepts a stage referencing a defined model_tier", () => {
     const wf = WorkflowDef.parse({
+      ir_version: 2,
       model_tiers: { cheap: { runtime: "openai-api" } },
       stages: [{ id: "plan", owner: "pm", model_tier: "cheap" }],
     });
