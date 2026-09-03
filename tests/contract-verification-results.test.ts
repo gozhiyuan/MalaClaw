@@ -116,3 +116,24 @@ describe("verification results", () => {
     }
   });
 });
+
+describe("store path safety", () => {
+  it("refuses a verification id that would traverse out of the store", () => {
+    // The id becomes a directory name and arrives from the domain layer — the
+    // same boundary an LLM-authored plan crosses.
+    for (const id of ["../../../escaped", "a/b", "..", "with space"]) {
+      expect(() => result({ verification_id: id }), id).toThrow();
+    }
+  });
+
+  it("keeps a legitimate parameterized id, which contains a colon", () => {
+    expect(() => result({ verification_id: "taxonomy:memory-0a1b2c3d4e" })).not.toThrow();
+  });
+
+  it("writes a colon-bearing id inside the store, not as nested directories", async () => {
+    const dir = await workspace();
+    const rel = await appendVerification(dir, STORE, result({ verification_id: "taxonomy:memory-0a1b" }));
+    expect(rel.startsWith(".malaclaw/observations/verifications/")).toBe(true);
+    expect(rel).not.toContain("/..");
+  });
+});

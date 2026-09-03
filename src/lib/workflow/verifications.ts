@@ -7,6 +7,11 @@ import type { VerificationOutcome } from "./acceptance.js";
 
 const DIGEST = /^[0-9a-f]{64}$/;
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,120}$|^$/;
+/** A verification id becomes a directory name, so it is constrained exactly as
+ * a scope key is. It arrives from the domain layer, which is the same trust
+ * boundary an LLM-authored plan crosses: `../../..` here would write outside
+ * the store, and far enough outside the workspace entirely. */
+const VERIFICATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,120}$/;
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -20,7 +25,7 @@ function isMissing(error: unknown): boolean {
  * `verification_id` stays opaque here: the kernel stores and compares it and
  * never interprets it. */
 export const VerificationResult = z.object({
-  verification_id: z.string().min(1),
+  verification_id: z.string().regex(VERIFICATION_ID),
   scope_key: z.string().regex(SCOPE).default(""),
   /** The request this answers, issued after the attempt's effects were applied.
    * Required: without it a result from an earlier attempt with the same gate
@@ -96,11 +101,21 @@ export async function appendVerification(
   workspaceDir: string, storePath: string, result: VerificationResult,
 ): Promise<string> {
   const parsed = VerificationResult.parse(result);
-  const dir = path.join(storeDir(workspaceDir, storePath), parsed.verification_id,
+  const root = storeDir(workspaceDir, storePath);
+  // Encoded like the scope key beside it, so a separator in an id is a
+  // character in a directory name rather than a new path segment.
+  const dir = path.join(root, encodeURIComponent(parsed.verification_id),
     parsed.scope_key === "" ? "_global" : encodeURIComponent(parsed.scope_key));
-  await fs.mkdir(dir, { recursive: true });
   const body = `${canonicalJson(parsed)}\n`;
   const file = path.join(dir, `${crypto.createHash("sha256").update(body).digest("hex")}.json`);
+  // Defence in depth: the schema and the encoding should each be sufficient, so
+  // reaching this throw means one of them regressed. Checked before mkdir,
+  // because creating the directory is already the escape.
+  const resolvedRoot = path.resolve(root);
+  if (!path.resolve(file).startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`refusing to write a verification result outside the store: ${parsed.verification_id}`);
+  }
+  await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(file, body, "utf-8");
   return path.relative(workspaceDir, file).split(path.sep).join("/");
 }
@@ -175,7 +190,7 @@ export function toOutcome(result: VerificationResult): VerificationOutcome {
 
 export const VerificationRequest = z.object({
   request_id: z.string().min(1),
-  verification_id: z.string().min(1),
+  verification_id: z.string().regex(VERIFICATION_ID),
   scope_key: z.string().regex(SCOPE).default(""),
   /** Computed AFTER the attempt's effects were applied. A criterion is compiled
    * before the repair runs, so the bytes it must be checked against do not
