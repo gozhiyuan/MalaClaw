@@ -66,6 +66,7 @@ import {
   runtimeFailureClass,
   validationFailureClassFromItems,
 } from "./failures.js";
+import { pendingCommits, reconcileCommit } from "./effects.js";
 
 /** How this invocation may deviate from the runtimes written in the manifest.
  *
@@ -1960,8 +1961,30 @@ export async function runFlow(opts: RunFlowOptions): Promise<FlowState> {
   }
 }
 
+/** Finishes or rolls back any commit interrupted by a crash.
+ *
+ * The decision is the manifest's own record, never a guess: a commit that
+ * journaled every planned path is finished, and anything short of that is rolled
+ * back to the bytes it started from. Guessing here would silently keep half an
+ * attempt. */
+export async function reconcilePendingCommits(workspaceDir: string): Promise<string[]> {
+  const reconciled: string[] = [];
+  for (const manifest of await pendingCommits(workspaceDir)) {
+    const complete = manifest.done.length === manifest.planned.length;
+    await reconcileCommit(workspaceDir, manifest, complete ? "finish" : "rollback");
+    reconciled.push(`${manifest.invocation_id}:${complete ? "finished" : "rolled back"}`);
+  }
+  return reconciled;
+}
+
 export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> {
   const { workflow, workspaceDir } = opts;
+
+  // Before anything is scheduled. A workspace holding an unreconciled commit is
+  // in a state no unit should be planned against: half a previous attempt's
+  // effects have landed, and reading that as the starting point would build the
+  // next unit on bytes nobody decided to keep.
+  await reconcilePendingCommits(workspaceDir);
 
   const mismatches = findCapabilityMismatches(workflow, opts.runtime.id, opts);
   if (mismatches.length > 0) {
