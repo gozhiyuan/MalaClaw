@@ -11,6 +11,12 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+const ObservationBindingSchema = z.object({
+  metric: z.string().min(1),
+  scope_key: z.string(),
+  record_id: z.string().min(1).nullable(),
+}).strict();
+
 const JOURNAL = path.join(".malaclaw", "attempts");
 const CLAIMS = path.join(".malaclaw", "claims");
 
@@ -29,6 +35,13 @@ export const AttemptTransition = z.object({
   intended_effects: z.array(z.string().min(1)).default([]),
   applied_effects: z.array(z.string().min(1)).default([]),
   detail: z.string().max(2_000).optional(),
+  /** The exact observation records this attempt is judged against. Recorded so
+   * a later reader sees the measurements the decision actually used, not
+   * whatever the store holds when they look. */
+  observation_bindings: z.object({
+    before: z.array(ObservationBindingSchema).default([]),
+    after: z.array(ObservationBindingSchema).default([]),
+  }).strict().optional(),
 }).strict();
 export type AttemptTransition = z.infer<typeof AttemptTransition>;
 

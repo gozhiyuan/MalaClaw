@@ -165,3 +165,62 @@ export async function snapshotFor(
   }
   return snapshot;
 }
+
+export type ObservationBinding = {
+  metric: string;
+  scope_key: string;
+  /** The exact record this attempt is measured against, or null when no
+   * observation matched the expected identity. */
+  record_id: string | null;
+};
+
+/** A record's content address — the same digest its filename carries. */
+export function observationRecordId(observation: Observation): string {
+  return sha256(identityBody(Observation.parse(observation)));
+}
+
+/** The BEFORE state, bound by the digests the domain layer expects rather than
+ * by "newest for this metric".
+ *
+ * A compiled criterion carries no digests, so the expectations come from the
+ * action instance: the same four-tuple the store is keyed by, computed by the
+ * registry that will compute them again at measurement time. Querying newest
+ * instead would bind a record taken against different inputs — the A to B to A
+ * case binds the stale B record every time. */
+export async function bindBefore(
+  workspaceDir: string, storePath: string,
+  expectations: Array<{ metric: string; scope_key: string; input_digest: string; evaluator_digest: string }>,
+): Promise<ObservationBinding[]> {
+  const all = await readAllObservations(workspaceDir, storePath);
+  return expectations.map((expected) => {
+    const matching = all.filter((record) =>
+      record.metric === expected.metric && record.scope_key === expected.scope_key
+      && record.input_digest === expected.input_digest
+      && record.evaluator_digest === expected.evaluator_digest);
+    if (matching.length === 0) {
+      return { metric: expected.metric, scope_key: expected.scope_key, record_id: null };
+    }
+    const best = matching.reduce((a, b) => (b.sequence > a.sequence ? b : a));
+    return { metric: expected.metric, scope_key: expected.scope_key, record_id: observationRecordId(best) };
+  });
+}
+
+/** The AFTER state, bound from the records ingestion just appended.
+ *
+ * A pure function over those records, never a second query. Re-querying could
+ * pick up a record a concurrent measurement unit appended for the same metric,
+ * and the attempt would then be judged against someone else's measurement. */
+export function bindFrom(appended: Observation[]): ObservationBinding[] {
+  return appended.map((record) => ({
+    metric: record.metric, scope_key: record.scope_key, record_id: observationRecordId(record),
+  }));
+}
+
+export async function resolveBinding(
+  workspaceDir: string, storePath: string, binding: ObservationBinding,
+): Promise<Observation | null> {
+  if (binding.record_id === null) return null;
+  const found = (await readAllObservations(workspaceDir, storePath))
+    .find((record) => observationRecordId(record) === binding.record_id);
+  return found ?? null;
+}

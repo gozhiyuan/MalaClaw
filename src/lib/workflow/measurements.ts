@@ -56,11 +56,18 @@ export type IngestResult = {
   outcome: ContractOutcome | null;
 };
 
+/** `envelopePath` is ABSOLUTE.
+ *
+ * A measurement unit runs in its own task workspace, so its envelope is never
+ * in the canonical workspace when ingestion happens; resolving the path against
+ * the canonical directory read a file that was not there — or worse, an older
+ * one that was. */
 export async function ingestEnvelope(
   canonicalDir: string, storePath: string, envelopePath: string,
   unit: { unitKey: string; writes_observations: string[] },
 ): Promise<IngestResult> {
-  const raw = JSON.parse(await fs.readFile(path.join(canonicalDir, envelopePath), "utf-8"));
+  const absolute = path.isAbsolute(envelopePath) ? envelopePath : path.join(canonicalDir, envelopePath);
+  const raw = JSON.parse(await fs.readFile(absolute, "utf-8"));
   const envelope = MeasurementEnvelope.parse(raw);
   const declared = new Set(unit.writes_observations);
 
