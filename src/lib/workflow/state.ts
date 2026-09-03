@@ -4,6 +4,10 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { StageRunOutcome, type WorkflowDef } from "../schema.js";
 import { Block } from "./blocks.js";
+import { RunPin } from "./pinning.js";
+import { workflowHash } from "./hash.js";
+
+export { workflowHash };
 
 export const UnitState = z.object({
   status: z.enum(["pending", "running", "succeeded", "skipped", "failed"]).default("pending"),
@@ -82,6 +86,11 @@ export const FlowState = z.object({
    * state files written before the field existed keep loading unchanged. */
   irVersion: z.number().int().min(1).default(1),
   workflowHash: z.string(),
+  /** The FULL definition this run is pinned to, not only its digest: a digest
+   * alone reports that something drifted without saying what, which is a pause
+   * an operator cannot act on. */
+  runPin: RunPin.optional(),
+  pinDigest: z.string().optional(),
   /** Unresolved contract violations that mark the workspace. Durable, because
    * the state on disk is one nobody decided to keep and a restart must not
    * lose that. */
@@ -169,10 +178,6 @@ function controlPath(workspaceDir: string): string {
  *  declared it — forcing --reset on every in-flight run purely because the
  *  engine gained a version marker. IR-version changes are enforced explicitly
  *  against FlowState.irVersion instead. See docs/workflow-ir.md. */
-export function workflowHash(workflow: WorkflowDef): string {
-  const { run_limits: _runLimits, ir_version: _irVersion, ...structural } = workflow;
-  return crypto.createHash("sha256").update(JSON.stringify(structural)).digest("hex").slice(0, 16);
-}
 
 export async function initFlowState(workflow: WorkflowDef, workspaceDir: string): Promise<FlowState> {
   const units: Record<string, UnitState> = {};
