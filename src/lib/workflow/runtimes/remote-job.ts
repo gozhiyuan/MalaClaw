@@ -35,7 +35,7 @@ export class RemoteJobRuntime implements WorkerRuntime {
   private async invoke(req: StageRunRequest, operation: "submit" | "status" | "collect" | "cancel", logPath: string, abortSignal?: AbortSignal) {
     if (!req.command) throw new Error("remote-job runtime requires an adapter command");
     return runSubprocess({
-      bin: req.command.cmd, args: req.command.args, cwd: req.workspaceDir, timeoutMs: req.timeoutMs, logPath, abortSignal,
+      bin: req.command.cmd, args: req.command.args, cwd: req.taskWorkspaceRoot ?? req.workspaceDir, timeoutMs: req.timeoutMs, logPath, abortSignal,
       stdinText: JSON.stringify({ version: 1, operation, workspace: req.workspaceDir, unit_key: req.unitKey, outputs: req.outputs, job: req.remoteJob ?? null }),
       env: { MALACLAW_REMOTE_OPERATION: operation },
     });

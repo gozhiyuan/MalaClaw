@@ -23,7 +23,7 @@ export class ScriptRuntime implements WorkerRuntime {
     const result = await runSubprocess({
       bin: req.command.cmd,
       args: req.command.args,
-      cwd: req.workspaceDir,
+      cwd: req.taskWorkspaceRoot ?? req.workspaceDir,
       timeoutMs: req.timeoutMs,
       logPath,
       abortSignal: req.abortSignal,

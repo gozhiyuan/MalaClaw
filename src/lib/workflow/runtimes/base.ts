@@ -17,6 +17,10 @@ export type RuntimeCapabilities = {
   cli_harness_tools: boolean;
   /** Can attach workspace image files to a worker prompt as visual input. */
   image_input?: boolean;
+  /** Runs with its working directory set to `taskWorkspaceRoot` when the engine
+   * supplies one. A runtime that cannot must declare `false` rather than
+   * silently writing into the canonical workspace. */
+  honours_task_workspace: boolean;
 };
 
 export type RuntimeHealth = {
@@ -29,6 +33,10 @@ export type RuntimeHealth = {
 
 export type StageRunRequest = {
   workspaceDir: string;
+  /** Isolated workspace materialized from the unit's declared reads. When set,
+   * every runtime uses it as the working directory; the canonical workspace is
+   * never exposed to a worker that declared effects. */
+  taskWorkspaceRoot?: string;
   unitKey: string;
   owner: string;
   /** Rendered stage-contract prompt (also persisted to prompts/ by the engine). */
@@ -100,6 +108,8 @@ export const SINGLE_OUTPUT_API_CAPABILITIES: RuntimeCapabilities = {
   declared_command_tool: false,
   provider_tool_calling: false,
   cli_harness_tools: false,
+  // The engine writes the single output; the worker never chooses a path.
+  honours_task_workspace: true,
 };
 
 export const CLI_HARNESS_CAPABILITIES: RuntimeCapabilities = {
@@ -108,6 +118,7 @@ export const CLI_HARNESS_CAPABILITIES: RuntimeCapabilities = {
   declared_command_tool: true, // the harness can run the declared command itself
   provider_tool_calling: true,
   cli_harness_tools: true,
+  honours_task_workspace: true,
 };
 
 export const DETERMINISTIC_CAPABILITIES: RuntimeCapabilities = {
@@ -116,4 +127,5 @@ export const DETERMINISTIC_CAPABILITIES: RuntimeCapabilities = {
   declared_command_tool: true,
   provider_tool_calling: false,
   cli_harness_tools: false,
+  honours_task_workspace: true,
 };

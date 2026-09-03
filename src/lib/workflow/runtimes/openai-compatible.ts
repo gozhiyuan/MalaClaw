@@ -193,7 +193,7 @@ export class OpenAICompatibleRuntime implements WorkerRuntime {
           const toolResult = await runSubprocess({
             bin: req.command.cmd,
             args: req.command.args,
-            cwd: req.workspaceDir,
+            cwd: req.taskWorkspaceRoot ?? req.workspaceDir,
             timeoutMs: Math.max(1_000, Math.min(req.timeoutMs, 120_000)),
             logPath: toolLogPath,
             env: {

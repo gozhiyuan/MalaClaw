@@ -98,7 +98,7 @@ export class CodexRuntime implements WorkerRuntime {
     const result = await runSubprocess({
       bin: this.bin(),
       args,
-      cwd: req.workspaceDir,
+      cwd: req.taskWorkspaceRoot ?? req.workspaceDir,
       stdinText: req.instructions,
       timeoutMs: req.timeoutMs,
       logPath,
