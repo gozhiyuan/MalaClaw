@@ -401,6 +401,7 @@
               "expand_research",
               "ask_operator"
             ],
+            "verdict_inputs": [],
             "skippable": false,
             "enabled": true,
             "when": "review_score < 8"

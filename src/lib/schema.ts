@@ -519,6 +519,22 @@ export const ActionDispatchStage = z
     max_actions: z.number().int().min(1).max(20).default(6),
     /** Optional narrower allowlist than the workflow catalog. */
     allowed_actions: z.array(workflowId).default([]),
+    /** Turns one validated finding set into a concrete action instance.
+     *
+     * The kernel appends `--request <abs> --output <abs>` to the declared args
+     * and runs it, then parses the output file. A command with no defined
+     * transport can be described but never executed. */
+    materializer: WorkflowCommand.optional(),
+    /** Artifacts carrying pre-dispatch verdicts the kernel reads BEFORE
+     * selecting actions, so an objective proven unattainable never consumes a
+     * round. */
+    verdict_inputs: z.array(workspacePath).default([]),
+    /** Optional command returning a CostEstimate for the round about to be
+     * dispatched, compared against run_limits before anything is spent. */
+    cost_probe: WorkflowCommand.optional(),
+    /** Stage to run when a contract outcome maps to `diagnose`. Validated
+     * against the declared stage ids. */
+    on_diagnose: workflowId.optional(),
     /** Let a dispatch record an exhausted external timeout/rate-limit action
      * and continue with independent actions. The failed child remains durable
      * state for explicit operator retry; validation and plan errors still
@@ -593,6 +609,12 @@ export const RunLimits = z
     max_unit_minutes: z.number().positive().optional(),
     /** Total active worker time across the run (excludes approval waits). */
     max_active_run_minutes: z.number().positive().optional(),
+    /** Ceilings in the SAME units a cost probe reports. A budget in dollars
+     * and a token total cannot bound a projection expressed in model calls and
+     * renders, so comparing them would be arithmetic on unrelated quantities.
+     * Absent is unbounded, never zero. */
+    max_model_calls: z.number().int().nonnegative().optional(),
+    max_renders: z.number().int().nonnegative().optional(),
     /** Only pause is implemented; the field exists so intent is explicit. */
     on_limit: z.literal("pause").default("pause"),
   })
@@ -657,6 +679,15 @@ export const WorkflowDef = z
         });
       }
       seen.add(stage.id);
+    });
+    // A diagnosis target that names no declared stage would fail only when a
+    // contract outcome first mapped to `diagnose` — mid-run, after spend.
+    wf.stages.forEach((stage, i) => {
+      const target = (stage as { on_diagnose?: string }).on_diagnose;
+      if (target !== undefined && !seen.has(target)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["stages", i, "on_diagnose"],
+          message: `on_diagnose "${target}" is not a declared stage id` });
+      }
     });
     const actionIds = new Set<string>();
     wf.tool_catalog.forEach((action, i) => {

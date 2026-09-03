@@ -202,6 +202,14 @@
                   "type": "number",
                   "exclusiveMinimum": 0
                 },
+                "max_model_calls": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_renders": {
+                  "type": "integer",
+                  "minimum": 0
+                },
                 "on_limit": {
                   "type": "string",
                   "const": "pause",
@@ -913,6 +921,22 @@
                                     "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
                                   },
                                   "default": []
+                                },
+                                "materializer": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands/items"
+                                },
+                                "verdict_inputs": {
+                                  "type": "array",
+                                  "items": {
+                                    "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                                  },
+                                  "default": []
+                                },
+                                "cost_probe": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands/items"
+                                },
+                                "on_diagnose": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
                                 },
                                 "continue_on_recoverable_failure": {
                                   "type": "boolean"
