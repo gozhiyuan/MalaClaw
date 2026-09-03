@@ -78,6 +78,23 @@ flow
   });
 
 flow
+  .command("blocks")
+  .description("List unresolved contract blocks standing on this workspace")
+  .action(async () => {
+    const { runFlowBlocks } = await import("./commands/flow.js");
+    await runFlowBlocks();
+  });
+
+flow
+  .command("repair-block <blockId>")
+  .description("Dispatch only the declared corrective action for a standing block")
+  .requiredOption("--capability <name>", "Corrective capability the block declared")
+  .action(async (blockId, opts) => {
+    const { runFlowRepairBlockCommand } = await import("./commands/flow.js");
+    await runFlowRepairBlockCommand(blockId, opts.capability);
+  });
+
+flow
   .command("status")
   .description("Show current flow state")
   .action(async () => {

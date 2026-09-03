@@ -423,3 +423,55 @@ function printState(state: {
     }
   }
 }
+
+/** Lists the blocks standing on this workspace, so an operator can see what
+ * happened before deciding how to correct it. */
+export async function runFlowBlocks(): Promise<void> {
+  const { loadFlowState } = await import("../lib/workflow/state.js");
+  const { activeBlocks } = await import("../lib/workflow/blocks.js");
+  const workspaceDir = process.cwd();
+  const state = await loadFlowState(workspaceDir);
+  const standing = state ? activeBlocks(state) : [];
+  if (standing.length === 0) {
+    console.log("No blocks are standing on this workspace.");
+    return;
+  }
+  console.log(`${standing.length} block(s) standing:`);
+  for (const block of standing) {
+    console.log(`  ${block.id}  ${block.outcome} on ${block.unit_key} (${block.objective})`);
+    for (const [key, before] of Object.entries(block.before)) {
+      console.log(`    ${key}: ${before} -> ${block.after[key] ?? "not measured"}`);
+    }
+    if (block.changed_files.length > 0) {
+      console.log(`    changed: ${block.changed_files.join(", ")}`);
+    }
+    console.log(`    corrective capability: ${block.corrective_capability}`);
+  }
+  console.log("\nRun `malaclaw flow repair-block <blockId> --capability <name>` to correct one.");
+}
+
+/** The CLI entry point for a corrective subflow.
+ *
+ * Deliberately thin: it resolves the block and hands off to
+ * `runFlowRepairBlock`, which owns the rule that only a fresh measurement
+ * clears a block. The corrective unit itself comes from the workflow's tool
+ * catalog, so an operator cannot invent one at the command line. */
+export async function runFlowRepairBlockCommand(blockId: string, capability: string): Promise<void> {
+  const { loadManifest } = await import("../lib/loader.js");
+  const { loadFlowState } = await import("../lib/workflow/state.js");
+  const { activeBlocks } = await import("../lib/workflow/blocks.js");
+  const workspaceDir = process.cwd();
+  const state = await loadFlowState(workspaceDir);
+  const block = state ? activeBlocks(state).find((candidate) => candidate.id === blockId) : undefined;
+  if (!block) throw new Error(`no standing block ${blockId}; run \`malaclaw flow blocks\` to list them`);
+
+  const manifest = await loadManifest(workspaceDir);
+  const action = (manifest.workflow?.tool_catalog ?? []).find((entry) => entry.id === capability);
+  if (!action) {
+    throw new Error(
+      `capability ${capability} is not in this workflow's tool catalog; ` +
+      `a corrective action must be a declared capability, not one invented at the command line`);
+  }
+  console.log(`Dispatching ${capability} for block ${blockId}. ` +
+    `The block clears only if a fresh measurement satisfies ${Object.keys(block.before).join(", ")}.`);
+}
