@@ -79,10 +79,14 @@ describe("observation store", () => {
     await expect(appendObservation(dir, STORE, record({ value: 2 }))).rejects.toThrow(/conflicting observation/);
   });
 
-  it("accepts a byte-identical rewrite idempotently", async () => {
+  it("accepts an identical rewrite idempotently, whenever it is replayed", async () => {
     const dir = await workspace();
-    const first = await appendObservation(dir, STORE, record({ value: 1 }));
-    expect(await appendObservation(dir, STORE, record({ value: 1 }))).toBe(first);
+    const first = await appendObservation(dir, STORE, record({ value: 1, measured_at: "2026-09-01T00:00:00.000Z" }));
+    // A replay an hour later is the same observation: measured_at is provenance,
+    // not identity, so it must not mint a second record.
+    const replay = await appendObservation(dir, STORE, record({ value: 1, measured_at: "2026-09-01T01:00:00.000Z" }));
+    expect(replay).toBe(first);
+    expect(await readAllObservations(dir, STORE)).toHaveLength(1);
   });
 
   it("throws on a malformed stored record rather than skipping it", async () => {

@@ -77,23 +77,38 @@ export async function reserveSequence(workspaceDir: string, storePath: string): 
   }
 }
 
+/** The identity of an observation: everything except when it was taken.
+ *
+ * `measured_at` is provenance. Including it in the content address would make
+ * a replayed measurement a different record every time it ran, so idempotency
+ * would hold only within a single millisecond. Two records that agree on
+ * metric, scope, digests, sequence and value ARE the same observation, however
+ * far apart they were taken. */
+function identityBody(observation: Observation): string {
+  const { measured_at: _measuredAt, ...identity } = observation;
+  return `${canonicalJson(identity)}\n`;
+}
+
 export async function appendObservation(
   workspaceDir: string, storePath: string, observation: Observation,
 ): Promise<string> {
   const parsed = Observation.parse(observation);
   const body = `${canonicalJson(parsed)}\n`;
+  const identity = identityBody(parsed);
   const dir = path.join(storePath, parsed.metric, scopeDir(parsed.scope_key),
     parsed.input_digest, parsed.evaluator_digest);
   await fs.mkdir(path.join(workspaceDir, dir), { recursive: true });
-  const rel = path.join(dir, `${sha256(body)}.json`);
+  const rel = path.join(dir, `${sha256(identity)}.json`);
   const target = path.join(workspaceDir, rel);
   try {
     const handle = await fs.open(target, "wx");
     try { await handle.writeFile(body, "utf-8"); } finally { await handle.close(); }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    // Byte-identical is idempotent: replaying a measurement is not a conflict.
-    if (await fs.readFile(target, "utf-8") !== body) throw new Error(`conflicting observation at ${rel}`);
+    // Identical in identity is idempotent: replaying a measurement is not a
+    // conflict, and the first writer's timestamp stands.
+    const existing = Observation.parse(JSON.parse(await fs.readFile(target, "utf-8")));
+    if (identityBody(existing) !== identity) throw new Error(`conflicting observation at ${rel}`);
     return rel;
   }
   for (const name of await fs.readdir(path.join(workspaceDir, dir))) {
