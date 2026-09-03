@@ -190,3 +190,33 @@ describe("verification criteria", () => {
     })).toBe("accepted");
   });
 });
+
+describe("contract wellformedness", () => {
+  it("refuses a must_improve policy with no acceptance criterion behind it", () => {
+    // Reproduced: an unchanged 0.5 -> 0.5 returned accepted, because with no
+    // metric acceptance criteria `every` is vacuously true.
+    expect(() => evaluateContract({
+      acceptance: [], must_preserve: [],
+      must_improve: [{ metric: "m", scope_key: "", min_absolute_delta: 0.5, min_gap_fraction: 0.9, max_attempts: 3 }],
+      before: snap({ "m ": 0.5 }), after: snap({ "m ": 0.5 }),
+      attempts: 1, pending: [], unavailable: [],
+    })).toThrow(/exactly one/i);
+  });
+
+  it("refuses a must_improve policy matching more than one criterion", () => {
+    expect(() => evaluateContract({
+      acceptance: [coverage, coverage], must_preserve: [], must_improve: [improve],
+      before: snap({ "test_coverage ": 0.5 }), after: snap({ "test_coverage ": 0.5 }),
+      attempts: 1, pending: [], unavailable: [],
+    })).toThrow(/exactly one/i);
+  });
+
+  it("does not treat a missing baseline as zero", () => {
+    // Assuming zero turns "never measured" into "improved from nothing".
+    expect(evaluateContract({
+      acceptance: [coverage], must_preserve: [], must_improve: [improve],
+      before: snap({}), after: snap({ "test_coverage ": 0.4 }),
+      attempts: 1, pending: [], unavailable: [],
+    })).toBe("unmet");
+  });
+});

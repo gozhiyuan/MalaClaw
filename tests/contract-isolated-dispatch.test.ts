@@ -42,6 +42,41 @@ describe("isolated dispatch", () => {
     }
   });
 
+  it("keeps EVERY runtime's declared outputs inside the task workspace", async () => {
+    // The previous test only checked the process working directory. A runtime
+    // that resolved its output path against the canonical workspace still
+    // wrote outside the isolated tree, so the diff saw nothing, ownership was
+    // never validated, and neither rollback nor the commit journal knew.
+    const { DryRunRuntime } = await import("../src/lib/workflow/runtimes/dry-run.js");
+    const canonical = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-canon-"));
+    const task = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-task-"));
+    dirs.push(canonical, task);
+    await new DryRunRuntime().runStage({
+      workspaceDir: canonical, taskWorkspaceRoot: task,
+      unitKey: "u", owner: "x", instructions: "", outputs: ["out.txt"], timeoutMs: 10_000,
+    });
+    expect(await fs.readdir(task)).toContain("out.txt");
+    // Only engine-owned artifacts may appear canonically.
+    const leaked = (await fs.readdir(canonical)).filter((entry) => entry !== ".malaclaw");
+    expect(leaked, "worker effects leaked into the canonical workspace").toEqual([]);
+  });
+
+  it("tells a worker about the task workspace, never the canonical one", async () => {
+    // MALACLAW_WORKSPACE is what a script resolves its own paths against; the
+    // canonical path there defeats isolation for any worker that reads it.
+    const canonical = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-canon-"));
+    const task = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-task-"));
+    dirs.push(canonical, task);
+    await new ScriptRuntime().runStage({
+      workspaceDir: canonical, taskWorkspaceRoot: task,
+      unitKey: "u", owner: "x", instructions: "", outputs: ["seen.txt"],
+      command: { cmd: "node", args: ["-e", "require('fs').writeFileSync(process.env.MALACLAW_WORKSPACE + '/seen.txt','x')"] },
+      timeoutMs: 10_000,
+    });
+    expect(await fs.readdir(task)).toContain("seen.txt");
+    expect((await fs.readdir(canonical)).filter((e) => e !== ".malaclaw")).toEqual([]);
+  });
+
   it("falls back to the canonical workspace when no task root is supplied", async () => {
     const canonical = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-canon-"));
     dirs.push(canonical);

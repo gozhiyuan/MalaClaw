@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { resolveWithin } from "../safe-paths.js";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
-import { SINGLE_OUTPUT_API_CAPABILITIES } from "./base.js";
+import { SINGLE_OUTPUT_API_CAPABILITIES, effectRoot } from "./base.js";
 import { classifyCliFailure, collectProducedFiles } from "./classify.js";
 import { runSubprocess } from "./subprocess.js";
 
@@ -111,6 +111,19 @@ export class OpenAICompatibleRuntime implements WorkerRuntime {
   }
 
   async runStage(req: StageRunRequest): Promise<StageRunResult> {
+    const emit = req.onEvent ?? (() => {});
+    emit({ type: "started" });
+    const result = await this.execute(req);
+    // Reports what the runtime actually returned. A runtime that emits nothing
+    // can be supervised only by process liveness, which cannot renew a lease
+    // or record a checkpoint mid-run.
+    if (result.outcome === "success") emit({ type: "completed" });
+    else if (result.outcome === "cancelled") emit({ type: "interrupted", reason: "operator" });
+    else emit({ type: "failed", error: { code: result.outcome, message: result.message ?? result.outcome } });
+    return result;
+  }
+
+  private async execute(req: StageRunRequest): Promise<StageRunResult> {
     const concreteOutputs = req.outputs.filter(isConcrete);
     if (concreteOutputs.length !== 1) {
       return {
@@ -193,11 +206,11 @@ export class OpenAICompatibleRuntime implements WorkerRuntime {
           const toolResult = await runSubprocess({
             bin: req.command.cmd,
             args: req.command.args,
-            cwd: req.taskWorkspaceRoot ?? req.workspaceDir,
+            cwd: effectRoot(req),
             timeoutMs: Math.max(1_000, Math.min(req.timeoutMs, 120_000)),
             logPath: toolLogPath,
             env: {
-              MALACLAW_WORKSPACE: req.workspaceDir,
+              MALACLAW_WORKSPACE: effectRoot(req),
               MALACLAW_UNIT_KEY: req.unitKey,
               MALACLAW_STAGE_OUTPUTS: JSON.stringify(req.outputs),
               ...(req.promptPath ? { MALACLAW_PROMPT_PATH: req.promptPath } : {}),
@@ -248,12 +261,12 @@ export class OpenAICompatibleRuntime implements WorkerRuntime {
         return { outcome: "worker_error", producedFiles: [], message: "response did not include message content", logRef: logPath };
       }
 
-      const outputPath = resolveWithin(req.workspaceDir, concreteOutputs[0]);
+      const outputPath = resolveWithin(effectRoot(req), concreteOutputs[0]);
       await fs.mkdir(path.dirname(outputPath), { recursive: true });
       await fs.writeFile(outputPath, content, "utf-8");
       return {
         outcome: "success",
-        producedFiles: await collectProducedFiles(req.workspaceDir, concreteOutputs),
+        producedFiles: await collectProducedFiles(effectRoot(req), concreteOutputs),
         logRef: logPath,
         usage,
       };

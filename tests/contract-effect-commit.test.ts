@@ -188,3 +188,49 @@ describe("startup reconciliation", () => {
     expect(await fs.readFile(path.join(dir, "src/a.ts"), "utf-8")).toBe("changed");
   });
 });
+
+describe("crash between a canonical write and its journal entry", () => {
+  it("rolls back a write the manifest never recorded", async () => {
+    const { dir, ws } = await prepared({ "src/a.ts": "one", "src/b.ts": "two" });
+    await fs.writeFile(path.join(ws.root, "src/a.ts"), "changed", "utf-8");
+    await fs.writeFile(path.join(ws.root, "src/b.ts"), "also", "utf-8");
+    // The window: the bytes have landed, `done` does not name the path.
+    await expect(commitEffects(dir, ws, await diffTaskWorkspace(ws, unit), { failBetween: 0 }))
+      .rejects.toThrow(/before journaling/);
+    const [manifest] = await pendingCommits(dir);
+    expect(manifest.done).toEqual([]);
+    // Restoring only `done` would preserve the unrecorded write.
+    await reconcileCommit(dir, manifest, "rollback");
+    expect(await fs.readFile(path.join(dir, "src/a.ts"), "utf-8")).toBe("one");
+    expect(await fs.readFile(path.join(dir, "src/b.ts"), "utf-8")).toBe("two");
+  });
+
+  it("commits from the staged copy, so recovery applies identical bytes", async () => {
+    const { dir, ws } = await prepared({ "src/a.ts": "one", "src/b.ts": "two" });
+    await fs.writeFile(path.join(ws.root, "src/a.ts"), "changed", "utf-8");
+    await fs.writeFile(path.join(ws.root, "src/b.ts"), "also", "utf-8");
+    await expect(commitEffects(dir, ws, await diffTaskWorkspace(ws, unit), { failAfter: 1 })).rejects.toThrow();
+    const [manifest] = await pendingCommits(dir);
+    // The task workspace is gone after a restart; the staged copy is not.
+    await fs.rm(ws.root, { recursive: true, force: true });
+    await reconcileCommit(dir, manifest, "finish");
+    expect(await fs.readFile(path.join(dir, "src/a.ts"), "utf-8")).toBe("changed");
+    expect(await fs.readFile(path.join(dir, "src/b.ts"), "utf-8")).toBe("also");
+  });
+});
+
+describe("durable state reads fail closed", () => {
+  it("refuses to report an unreadable commit journal as nothing to recover", async () => {
+    const { dir } = await prepared({ "src/a.ts": "one" });
+    const commits = path.join(dir, ".malaclaw", "commits");
+    await fs.mkdir(commits, { recursive: true });
+    await fs.chmod(commits, 0o000);
+    try {
+      // "No recovery needed" about a workspace nobody could inspect is the
+      // most dangerous possible answer here.
+      await expect(pendingCommits(dir)).rejects.toThrow(/cannot read/i);
+    } finally {
+      await fs.chmod(commits, 0o755);
+    }
+  });
+});

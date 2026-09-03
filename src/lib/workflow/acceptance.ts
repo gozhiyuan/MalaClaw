@@ -140,6 +140,19 @@ export function evaluateContract(input: ContractInput): ContractOutcome {
   if (regressed) return advanced ? "partially_improved_with_regression" : "regressed";
   if (protectedMissing.length > 0) return "measurement_failed";
 
+  // A must_improve policy names an objective that must have an acceptance
+  // criterion behind it. Without one, metricAcceptance is empty and `every`
+  // below is vacuously true, so an unchanged value reports accepted — the
+  // contract asked for improvement and got none.
+  for (const policy of input.must_improve) {
+    const matching = metricAcceptance.filter((criterion) => key(criterion) === key(policy));
+    if (matching.length !== 1) {
+      throw new Error(
+        `must_improve names ${key(policy)} with ${matching.length} matching acceptance criteria; ` +
+        `exactly one is required, or the policy has nothing to improve toward`);
+    }
+  }
+
   // must_improve names metric objectives, so its keys join the metric ones.
   const required = [...metricAcceptance, ...input.must_improve].map(key);
   if (required.some((k) => input.unavailable.includes(k))) return "measurement_failed";
@@ -163,8 +176,11 @@ export function evaluateContract(input: ContractInput): ContractOutcome {
   for (const policy of input.must_improve) {
     const criterion = metricAcceptance.find((candidate) => key(candidate) === key(policy));
     if (!criterion) continue;
-    const before = input.before.get(key(policy)) ?? 0;
+    // A missing baseline is unknown, not zero. Assuming zero turns "we never
+    // measured this before" into "it improved from nothing".
+    const before = input.before.get(key(policy));
     const after = input.after.get(key(policy))!;
+    if (before === undefined) continue;
     if (absoluteProgress(criterion, before, after) < policy.min_absolute_delta) continue;
     if (closedGapFraction(criterion, before, after) < policy.min_gap_fraction) continue;
     anyImproved = true;

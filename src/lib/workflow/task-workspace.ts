@@ -25,8 +25,21 @@ export type TaskWorkspace = {
 
 const ENGINE_STATE = ".malaclaw";
 
+/** True only for "this path does not exist". An unreadable source directory
+ * silently materializes an EMPTY task workspace, so the worker sees none of its
+ * declared reads and every later diff is measured against nothing. */
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
 async function walk(dir: string, base: string): Promise<string[]> {
-  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw new Error(`cannot read ${dir} while materializing a task workspace: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
   const found: string[] = [];
   for (const entry of entries) {
     const full = path.join(dir, entry.name);

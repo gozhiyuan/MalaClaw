@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
-import { DETERMINISTIC_CAPABILITIES } from "./base.js";
+import { DETERMINISTIC_CAPABILITIES, effectRoot } from "./base.js";
 import { runSubprocess } from "./subprocess.js";
 
 type AdapterResponse = {
@@ -35,8 +35,8 @@ export class RemoteJobRuntime implements WorkerRuntime {
   private async invoke(req: StageRunRequest, operation: "submit" | "status" | "collect" | "cancel", logPath: string, abortSignal?: AbortSignal) {
     if (!req.command) throw new Error("remote-job runtime requires an adapter command");
     return runSubprocess({
-      bin: req.command.cmd, args: req.command.args, cwd: req.taskWorkspaceRoot ?? req.workspaceDir, timeoutMs: req.timeoutMs, logPath, abortSignal,
-      stdinText: JSON.stringify({ version: 1, operation, workspace: req.workspaceDir, unit_key: req.unitKey, outputs: req.outputs, job: req.remoteJob ?? null }),
+      bin: req.command.cmd, args: req.command.args, cwd: effectRoot(req), timeoutMs: req.timeoutMs, logPath, abortSignal,
+      stdinText: JSON.stringify({ version: 1, operation, workspace: effectRoot(req), unit_key: req.unitKey, outputs: req.outputs, job: req.remoteJob ?? null }),
       env: { MALACLAW_REMOTE_OPERATION: operation },
     });
   }
@@ -46,6 +46,19 @@ export class RemoteJobRuntime implements WorkerRuntime {
   }
 
   async runStage(req: StageRunRequest): Promise<StageRunResult> {
+    const emit = req.onEvent ?? (() => {});
+    emit({ type: "started" });
+    const result = await this.execute(req);
+    // Reports what the runtime actually returned. A runtime that emits nothing
+    // can be supervised only by process liveness, which cannot renew a lease
+    // or record a checkpoint mid-run.
+    if (result.outcome === "success") emit({ type: "completed" });
+    else if (result.outcome === "cancelled") emit({ type: "interrupted", reason: "operator" });
+    else emit({ type: "failed", error: { code: result.outcome, message: result.message ?? result.outcome } });
+    return result;
+  }
+
+  private async execute(req: StageRunRequest): Promise<StageRunResult> {
     if (!req.command) return { outcome: "tool_missing", producedFiles: [], message: "remote-job runtime requires an adapter command" };
     const logPath = req.logPath ?? path.join(req.workspaceDir, ".malaclaw", "flow", "logs", `${req.unitKey}.log`);
     const operation = req.remoteOperation ?? (req.remoteJob ? "status" : "submit");

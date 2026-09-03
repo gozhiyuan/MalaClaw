@@ -3,7 +3,7 @@ import path from "node:path";
 import type { StageRunOutcome } from "../../schema.js";
 import { resolveWithin } from "../safe-paths.js";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
-import { CLI_HARNESS_CAPABILITIES } from "./base.js";
+import { CLI_HARNESS_CAPABILITIES, effectRoot } from "./base.js";
 
 export type DryRunOptions = {
   /** Exact content for specific output paths. */
@@ -58,6 +58,19 @@ export class DryRunRuntime implements WorkerRuntime {
   }
 
   async runStage(req: StageRunRequest): Promise<StageRunResult> {
+    const emit = req.onEvent ?? (() => {});
+    emit({ type: "started" });
+    const result = await this.execute(req);
+    // Reports what the runtime actually returned. A runtime that emits nothing
+    // can be supervised only by process liveness, which cannot renew a lease
+    // or record a checkpoint mid-run.
+    if (result.outcome === "success") emit({ type: "completed" });
+    else if (result.outcome === "cancelled") emit({ type: "interrupted", reason: "operator" });
+    else emit({ type: "failed", error: { code: result.outcome, message: result.message ?? result.outcome } });
+    return result;
+  }
+
+  private async execute(req: StageRunRequest): Promise<StageRunResult> {
     const fault = this.faults[req.unitKey]?.shift();
     if (fault === "throw") throw new Error(`scripted runtime throw for ${req.unitKey}`);
     if (fault === "omit_outputs" || fault === "unchanged_outputs") {
@@ -72,7 +85,7 @@ export class DryRunRuntime implements WorkerRuntime {
     for (const output of req.outputs) {
       if (!isConcrete(output)) continue; // unresolved templates/globs are never written
       // Never write outside the workspace, whatever the manifest says.
-      const filePath = resolveWithin(req.workspaceDir, output);
+      const filePath = resolveWithin(effectRoot(req), output);
       await fs.mkdir(path.dirname(filePath), { recursive: true });
       // Workspace-provided fixtures let domain layers make dry runs satisfy
       // their own external validators without this runtime knowing anything

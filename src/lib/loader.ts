@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { parse as parseYaml, stringify } from "yaml";
 import { Manifest } from "./schema.js";
 import { resolveManifestPath } from "./paths.js";
+import { assertSupportedIrVersion } from "./workflow/validate.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -20,7 +21,12 @@ export async function loadManifest(projectDir?: string): Promise<Manifest> {
       `No malaclaw.yaml found in ${projectDir ?? process.cwd()}.\nCreate one with the SDK or copy a workflow example.`,
     );
   }
-  return Manifest.parse(parseYaml(await fs.readFile(filePath, "utf-8")));
+  const raw = parseYaml(await fs.readFile(filePath, "utf-8")) as { workflow?: unknown };
+  // Before Zod. A manifest that predates ir_version otherwise fails with
+  // "invalid literal", which tells an operator nothing about what to do; the
+  // guard exists precisely to give the migration instruction instead.
+  if (raw?.workflow !== undefined) assertSupportedIrVersion(raw.workflow);
+  return Manifest.parse(raw);
 }
 
 export async function writeManifest(manifest: Manifest, projectDir?: string): Promise<void> {

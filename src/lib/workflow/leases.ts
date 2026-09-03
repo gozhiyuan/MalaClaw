@@ -4,6 +4,13 @@ import { z } from "zod";
 import { canonicalJson } from "./canonical.js";
 import type { AttemptTransition } from "./attempts.js";
 
+/** True only for "this path does not exist". A permission or I/O failure means
+ * we could not look, and treating that as absence turns an inaccessible
+ * journal into "never attempted". */
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
 const LEASES = path.join(".malaclaw", "leases");
 
 export const Lease = z.object({
@@ -36,8 +43,15 @@ async function writeLease(workspaceDir: string, lease: Lease): Promise<void> {
 }
 
 export async function readLease(workspaceDir: string, unitKey: string): Promise<Lease | null> {
-  const raw = await fs.readFile(leasePath(workspaceDir, unitKey), "utf-8").catch(() => null);
-  return raw === null ? null : Lease.parse(JSON.parse(raw));
+  const file = leasePath(workspaceDir, unitKey);
+  try {
+    return Lease.parse(JSON.parse(await fs.readFile(file, "utf-8")));
+  } catch (error) {
+    // An unreadable lease read as absent lets a second worker acquire a unit
+    // someone else is holding.
+    if (isMissing(error)) return null;
+    throw new Error(`cannot read the lease ${file}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
 }
 
 export async function acquireLease(

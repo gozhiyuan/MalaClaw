@@ -95,3 +95,32 @@ describe("measurement ingestion", () => {
     expect(result.appended.map((o) => o.scope_key).sort()).toEqual(["module-a", "module-b"]);
   });
 });
+
+describe("envelope validation happens before any append", () => {
+  it("rejects an unavailable entry with no reason", async () => {
+    const dir = await withEnvelope([{ ...measured(), status: "unavailable", value: undefined }]);
+    await expect(ingestEnvelope(dir, STORE, "reports/measurements.json", unit)).rejects.toThrow(/state why/i);
+  });
+
+  it("rejects a value on an entry that was not measured", async () => {
+    // A number nobody took would enter the store as an invented observation.
+    const dir = await withEnvelope([{ ...measured(), status: "deferred" }]);
+    await expect(ingestEnvelope(dir, STORE, "reports/measurements.json", unit))
+      .rejects.toThrow(/only a measured entry/i);
+  });
+
+  it("rejects the same metric and scope reported twice", async () => {
+    const dir = await withEnvelope([measured({ value: 0.4 }), measured({ value: 0.6 })]);
+    await expect(ingestEnvelope(dir, STORE, "reports/measurements.json", unit))
+      .rejects.toThrow(/twice in one envelope/i);
+  });
+
+  it("stores nothing at all when a later entry is invalid", async () => {
+    const dir = await withEnvelope([measured(), { ...measured(), metric: "smuggled" }]);
+    await expect(ingestEnvelope(dir, STORE, "reports/measurements.json", unit)).rejects.toThrow();
+    // Validating inside the append loop left the first entry permanently
+    // stored, so a rejected envelope had still changed the store.
+    const { readAllObservations } = await import("../src/lib/workflow/observations.js");
+    expect(await readAllObservations(dir, STORE)).toEqual([]);
+  });
+});

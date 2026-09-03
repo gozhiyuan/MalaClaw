@@ -17,10 +17,27 @@ export type EffectDiff = {
 const COMMITS = path.join(".malaclaw", "commits");
 const ABSENT = "__absent__";
 
+/** True only for "this path does not exist". Every other failure means we could
+ * not look, which is not the same as looking and finding nothing — and treating
+ * it as absence turns an unreadable commit directory into "no recovery
+ * needed". */
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+async function readDirOrFail(dir: string): Promise<import("node:fs").Dirent[]> {
+  try {
+    return await fs.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw new Error(`cannot read ${dir}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
+}
+
 async function inventory(root: string): Promise<Map<string, string>> {
   const found = new Map<string, string>();
   async function scan(dir: string): Promise<void> {
-    for (const entry of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    for (const entry of await readDirOrFail(dir)) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) { await scan(full); continue; }
       const rel = path.relative(root, full).split(path.sep).join("/");
@@ -91,7 +108,18 @@ export async function stageBackups(
     const source = path.join(canonicalDir, rel);
     const target = path.join(backup, rel);
     await fs.mkdir(path.dirname(target), { recursive: true });
-    const bytes = await fs.readFile(source).catch(() => null);
+    let bytes: Buffer | null;
+    try {
+      bytes = await fs.readFile(source);
+    } catch (error) {
+      // Only "not there yet" is a legitimate absent backup. Anything else means
+      // we could not read the bytes we would need to restore, and committing
+      // without them would make the change irreversible.
+      if (!isMissing(error)) {
+        throw new Error(`cannot back up ${rel} before commit: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+      }
+      bytes = null;
+    }
     // An absent marker, not a missing file: "there was nothing here" and "the
     // backup step never ran" must not look the same to recovery.
     if (bytes === null) await fs.writeFile(`${target}.${ABSENT}`, "", "utf-8");
@@ -134,11 +162,26 @@ export async function clearCommitManifest(canonicalDir: string, invocationId: st
 
 export async function pendingCommits(canonicalDir: string): Promise<CommitManifest[]> {
   const dir = path.join(canonicalDir, COMMITS);
-  const ids = await fs.readdir(dir).catch(() => [] as string[]);
+  let ids: string[];
+  try {
+    ids = await fs.readdir(dir);
+  } catch (error) {
+    // An unreadable commit directory is not an empty one. Reporting it as
+    // empty says "no recovery needed" about a workspace we could not inspect.
+    if (isMissing(error)) return [];
+    throw new Error(`cannot read the commit journal at ${dir}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
   const found: CommitManifest[] = [];
   for (const id of ids) {
-    const raw = await fs.readFile(path.join(dir, id, "manifest.json"), "utf-8").catch(() => null);
-    if (raw !== null) found.push(CommitManifest.parse(JSON.parse(raw)));
+    const file = path.join(dir, id, "manifest.json");
+    let raw: string;
+    try {
+      raw = await fs.readFile(file, "utf-8");
+    } catch (error) {
+      if (isMissing(error)) continue;
+      throw new Error(`cannot read commit manifest ${file}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+    }
+    found.push(CommitManifest.parse(JSON.parse(raw)));
   }
   return found;
 }
@@ -154,7 +197,7 @@ export async function pendingCommits(canonicalDir: string): Promise<CommitManife
  * completed file from its backup — never guesses which half happened. */
 export async function commitEffects(
   canonicalDir: string, workspace: TaskWorkspace, diff: EffectDiff,
-  opts: { failAfter?: number } = {},
+  opts: { failAfter?: number; failBetween?: number } = {},
 ): Promise<string[]> {
   if (diff.undeclared.length > 0) throw new Error("refusing to commit a diff with undeclared writes");
   const planned = [...diff.declared, ...diff.owned];
@@ -177,8 +220,16 @@ export async function commitEffects(
     } else {
       await fs.mkdir(path.dirname(target), { recursive: true });
       const temporary = `${target}.tmp-${process.pid}-${crypto.randomUUID()}`;
-      await fs.copyFile(path.join(workspace.root, rel), temporary);
+      // From the STAGED copy, not the task workspace: normal commit and
+      // recovery then apply byte-identical content, so a finished recovery is
+      // indistinguishable from an uninterrupted commit.
+      await fs.copyFile(path.join(canonicalDir, staged_root, rel), temporary);
       await fs.rename(temporary, target);
+      // Crash injection sits BETWEEN the rename and the journal update, which
+      // is the window that used to leave an unrecorded write behind.
+      if (opts.failBetween !== undefined && committed.length === opts.failBetween) {
+        throw new Error(`commit interrupted after writing ${rel} and before journaling it`);
+      }
       committed.push(rel);
       // Spread the manifest rather than rebuilding it: the regular-file branch
       // previously dropped `deletions`, so recovery lost half the plan.
@@ -212,9 +263,13 @@ export async function reconcileCommit(
       await fs.copyFile(path.join(canonicalDir, manifest.staged_root, rel), target);
     }
   } else {
-    // Only what landed is restored. A path the commit never reached still
-    // holds its original bytes, and rewriting it would be a second change.
-    for (const rel of manifest.done) {
+    // EVERY planned path, not only the journaled ones. A crash between a
+    // canonical rename and the manifest update leaves new bytes on disk that
+    // `done` does not name, and restoring only `done` would preserve exactly
+    // that unrecorded write. Backups exist for every planned path, so
+    // restoring all of them is both safe and complete: a path the commit never
+    // reached is rewritten with the bytes it already held.
+    for (const rel of manifest.planned) {
       const target = path.join(canonicalDir, rel);
       const backup = path.join(dir, "backup", rel);
       if (await fs.stat(`${backup}.${ABSENT}`).then(() => true, () => false)) {

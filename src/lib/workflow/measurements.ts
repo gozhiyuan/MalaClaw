@@ -23,6 +23,16 @@ const Entry = z.object({
   if (entry.status === "measured" && entry.value === undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "a measured entry must carry a value" });
   }
+  // A value on an entry that was not measured is a number nobody took. Storing
+  // it would put an invented observation in the store.
+  if (entry.status !== "measured" && entry.value !== undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "only a measured entry may carry a value" });
+  }
+  // An unavailable input is a failure an operator must act on, so it names
+  // what was missing rather than reporting a bare absence.
+  if (entry.status === "unavailable" && !entry.reason) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["reason"], message: "an unavailable entry must state why" });
+  }
   // Trust comes from recorded acquisition, validation and reduction — enforced
   // by measurement_kind, not by convention.
   if (entry.measurement_kind === "model" && entry.status === "measured" && !entry.judgment) {
@@ -54,13 +64,25 @@ export async function ingestEnvelope(
   const envelope = MeasurementEnvelope.parse(raw);
   const declared = new Set(unit.writes_observations);
 
-  const result: IngestResult = { appended: [], unavailable: [], deferred: [], outcome: null };
+  // The WHOLE envelope is validated before anything is appended. Checking
+  // inside the loop meant an invalid later entry left earlier observations
+  // permanently stored, so a rejected envelope had still changed the store.
+  const seen = new Set<string>();
   for (const entry of envelope.measurements) {
     // A unit that records a metric it never declared is writing an observation
     // nobody scheduled, which no contract accounted for.
     if (!declared.has(entry.metric)) {
       throw new Error(`${unit.unitKey} did not declare observation ${entry.metric} in writes_observations`);
     }
+    const identity = `${entry.metric} ${entry.scope_key}`;
+    if (seen.has(identity)) {
+      throw new Error(`${unit.unitKey} reports ${identity} twice in one envelope; one measurement has one value`);
+    }
+    seen.add(identity);
+  }
+
+  const result: IngestResult = { appended: [], unavailable: [], deferred: [], outcome: null };
+  for (const entry of envelope.measurements) {
     if (entry.status === "unavailable") { result.unavailable.push(entry.metric); continue; }
     if (entry.status === "deferred") { result.deferred.push(entry.metric); continue; }
     const observation = Observation.parse({

@@ -2,7 +2,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
-import { DETERMINISTIC_CAPABILITIES } from "./base.js";
+import { DETERMINISTIC_CAPABILITIES, effectRoot } from "./base.js";
 import { runSubprocess } from "./subprocess.js";
 
 /** Deterministic-script worker: runs the stage's structured command
@@ -27,12 +27,12 @@ export class ScriptRuntime implements WorkerRuntime {
     const result = await runSubprocess({
       bin: req.command.cmd,
       args: req.command.args,
-      cwd: req.taskWorkspaceRoot ?? req.workspaceDir,
+      cwd: effectRoot(req),
       timeoutMs: req.timeoutMs,
       logPath,
       abortSignal: req.abortSignal,
       env: {
-        MALACLAW_WORKSPACE: req.workspaceDir,
+        MALACLAW_WORKSPACE: effectRoot(req),
         MALACLAW_UNIT_KEY: req.unitKey,
         MALACLAW_STAGE_OUTPUTS: JSON.stringify(req.outputs),
         ...(req.promptPath ? { MALACLAW_PROMPT_PATH: req.promptPath } : {}),
@@ -58,7 +58,7 @@ export class ScriptRuntime implements WorkerRuntime {
       // Report only the declared outputs the run actually produced; announcing
       // one that is absent would let a downstream unit read a promise as a fact.
       for (const rel of req.outputs) {
-        const full = path.join(req.taskWorkspaceRoot ?? req.workspaceDir, rel);
+        const full = path.join(effectRoot(req), rel);
         const bytes = await fsp.readFile(full).catch(() => null);
         if (bytes === null) continue;
         emit({ type: "artifact_changed", path: rel, digest: createHash("sha256").update(bytes).digest("hex") });

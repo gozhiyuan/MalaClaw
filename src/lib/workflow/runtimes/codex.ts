@@ -1,7 +1,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
-import { CLI_HARNESS_CAPABILITIES } from "./base.js";
+import { CLI_HARNESS_CAPABILITIES, effectRoot } from "./base.js";
 import { classifyCliFailure, collectProducedFiles, quotaRetryAfterMs } from "./classify.js";
 import { runSubprocess } from "./subprocess.js";
 
@@ -91,6 +91,19 @@ export class CodexRuntime implements WorkerRuntime {
   }
 
   async runStage(req: StageRunRequest): Promise<StageRunResult> {
+    const emit = req.onEvent ?? (() => {});
+    emit({ type: "started" });
+    const result = await this.execute(req);
+    // Reports what the runtime actually returned. A runtime that emits nothing
+    // can be supervised only by process liveness, which cannot renew a lease
+    // or record a checkpoint mid-run.
+    if (result.outcome === "success") emit({ type: "completed" });
+    else if (result.outcome === "cancelled") emit({ type: "interrupted", reason: "operator" });
+    else emit({ type: "failed", error: { code: result.outcome, message: result.message ?? result.outcome } });
+    return result;
+  }
+
+  private async execute(req: StageRunRequest): Promise<StageRunResult> {
     const logPath =
       req.logPath ?? path.join(req.workspaceDir, ".malaclaw", "flow", "logs", `${req.unitKey}.log`);
     const args = buildCodexArgs(req, this.options);
@@ -98,7 +111,7 @@ export class CodexRuntime implements WorkerRuntime {
     const result = await runSubprocess({
       bin: this.bin(),
       args,
-      cwd: req.taskWorkspaceRoot ?? req.workspaceDir,
+      cwd: effectRoot(req),
       stdinText: req.instructions,
       timeoutMs: req.timeoutMs,
       logPath,
@@ -118,7 +131,7 @@ export class CodexRuntime implements WorkerRuntime {
       const totalTokens = parseCodexTokensUsed(result.output);
       return {
         outcome: "success",
-        producedFiles: await collectProducedFiles(req.workspaceDir, req.outputs),
+        producedFiles: await collectProducedFiles(effectRoot(req), req.outputs),
         logRef: logPath,
         usage: totalTokens !== undefined ? { total_tokens: totalTokens } : undefined,
       };

@@ -4,6 +4,13 @@ import path from "node:path";
 import { z } from "zod";
 import { canonicalJson } from "./canonical.js";
 
+/** True only for "this path does not exist". A permission or I/O failure means
+ * we could not look, and treating that as absence turns an inaccessible
+ * journal into "never attempted". */
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
 const JOURNAL = path.join(".malaclaw", "attempts");
 const CLAIMS = path.join(".malaclaw", "claims");
 
@@ -65,8 +72,15 @@ export async function claimIdempotencyKey(
 }
 
 export async function lookupClaim(workspaceDir: string, key: string): Promise<Claim | null> {
-  const raw = await fs.readFile(path.join(workspaceDir, CLAIMS, `${key}.json`), "utf-8").catch(() => null);
-  return raw === null ? null : Claim.parse(JSON.parse(raw));
+  const file = path.join(workspaceDir, CLAIMS, `${key}.json`);
+  try {
+    return Claim.parse(JSON.parse(await fs.readFile(file, "utf-8")));
+  } catch (error) {
+    // An unreadable claim must never read as unclaimed: that is what lets a
+    // resumed run re-issue a paid provider call.
+    if (isMissing(error)) return null;
+    throw new Error(`cannot read the idempotency claim ${file}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
 }
 
 /** Append-only. One file per unit, one line per transition: overwriting a file
@@ -79,7 +93,17 @@ export async function appendTransition(workspaceDir: string, transition: Attempt
 }
 
 export async function readJournal(workspaceDir: string, unitKey: string): Promise<AttemptTransition[]> {
-  const raw = await fs.readFile(path.join(workspaceDir, JOURNAL, `${unitKey}.ndjson`), "utf-8").catch(() => "");
+  const file = path.join(workspaceDir, JOURNAL, `${unitKey}.ndjson`);
+  let raw: string;
+  try {
+    raw = await fs.readFile(file, "utf-8");
+  } catch (error) {
+    // No journal means no attempt. An unreadable journal means we do not know,
+    // and reporting that as "never attempted" is how a resumed run redoes work
+    // whose effects already landed.
+    if (isMissing(error)) return [];
+    throw new Error(`cannot read the attempt journal ${file}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
   return raw.split("\n").filter(Boolean).map((line, index) => {
     const parsed = AttemptTransition.safeParse(JSON.parse(line));
     if (!parsed.success) throw new Error(`malformed attempt journal entry at ${unitKey}.ndjson:${index + 1}`);

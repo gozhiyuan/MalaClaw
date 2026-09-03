@@ -130,6 +130,7 @@ export const SINGLE_OUTPUT_API_CAPABILITIES: RuntimeCapabilities = {
   cli_harness_tools: false,
   // The engine writes the single output; the worker never chooses a path.
   honours_task_workspace: true,
+  emits_progress: true,
 };
 
 export const CLI_HARNESS_CAPABILITIES: RuntimeCapabilities = {
@@ -139,6 +140,7 @@ export const CLI_HARNESS_CAPABILITIES: RuntimeCapabilities = {
   provider_tool_calling: true,
   cli_harness_tools: true,
   honours_task_workspace: true,
+  emits_progress: true,
 };
 
 export const DETERMINISTIC_CAPABILITIES: RuntimeCapabilities = {
@@ -150,3 +152,18 @@ export const DETERMINISTIC_CAPABILITIES: RuntimeCapabilities = {
   honours_task_workspace: true,
   emits_progress: true,
 };
+
+/** Where a worker's EFFECTS go.
+ *
+ * Everything a worker reads or writes resolves against this: its working
+ * directory, its declared outputs, the root it is told about. The canonical
+ * workspace is reserved for engine-owned artifacts — logs, prompts, flow state
+ * — which are not worker effects and must not travel into an isolated copy.
+ *
+ * Resolving an output against the canonical workspace while running the process
+ * in the task copy is the specific bug this exists to prevent: the file lands
+ * outside the isolated tree, so the diff sees nothing, ownership is never
+ * validated, and neither rollback nor the commit journal knows it happened. */
+export function effectRoot(req: Pick<StageRunRequest, "workspaceDir" | "taskWorkspaceRoot">): string {
+  return req.taskWorkspaceRoot ?? req.workspaceDir;
+}

@@ -81,3 +81,25 @@ describe("worker events", () => {
     expect(new ScriptRuntime().capabilities.emits_progress).toBe(true);
   });
 });
+
+describe("every runtime reports its outcome", () => {
+  it("emits started and a terminal event from a non-script runtime", async () => {
+    // Only ScriptRuntime emitted before. A runtime that emits nothing can be
+    // supervised by process liveness alone, which cannot renew a lease.
+    const dir = await workspace();
+    const events: WorkerEvent[] = [];
+    await new DryRunRuntime().runStage({
+      workspaceDir: dir, unitKey: "u", owner: "x", instructions: "", outputs: ["out.txt"],
+      timeoutMs: 10_000, onEvent: (event) => events.push(event),
+    });
+    expect(events[0].type).toBe("started");
+    expect(["completed", "failed", "interrupted"]).toContain(events[events.length - 1].type);
+  });
+
+  it("declares progress emission on every registered runtime", async () => {
+    const { listWorkerRuntimes } = await import("../src/lib/workflow/runtimes/registry.js");
+    for (const runtime of listWorkerRuntimes()) {
+      expect(runtime.capabilities.emits_progress, runtime.id).toBe(true);
+    }
+  });
+});
