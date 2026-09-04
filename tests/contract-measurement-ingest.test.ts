@@ -44,8 +44,11 @@ describe("measurement ingestion", () => {
       { ...measured(), metric: "row_validity", status: "deferred", value: undefined },
     ]);
     const result = await ingestEnvelope(dir, STORE, "reports/measurements.json", unit);
-    expect(result.unavailable).toEqual(["test_coverage"]);
-    expect(result.deferred).toEqual(["row_validity"]);
+    // Scope travels with the identity: a per-scope deferral is not a deferral
+    // of the whole objective.
+    expect(result.unavailable).toEqual([
+      { metric: "test_coverage", scope_key: "", reason: "corpus missing" }]);
+    expect(result.deferred).toEqual([{ metric: "row_validity", scope_key: "" }]);
     expect(result.outcome).toBe("measurement_failed");
   });
 

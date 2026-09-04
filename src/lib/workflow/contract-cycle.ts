@@ -1,5 +1,4 @@
 import path from "node:path";
-import crypto from "node:crypto";
 import { isMetricCriterion, type Criterion, type MetricCriterion, type MustImprove } from "../schema.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
 import { evaluateContract } from "./acceptance.js";
@@ -12,6 +11,7 @@ import { bindBefore, bindFrom, resolveBinding, snapshotKey, type ObservationBind
 import { executionAction, type ContractOutcome, type ExecutionOutcome } from "./outcomes.js";
 import { isRepeatedStrategy, objectiveKey, recordAttempt, strategyFingerprint, type StagnationState } from "./stagnation.js";
 import { createTaskWorkspace, destroyTaskWorkspace, type TaskWorkspace } from "./task-workspace.js";
+import { resolveInside } from "./safe-envelope.js";
 
 export type ContractUnit = {
   unitKey: string;
@@ -50,7 +50,13 @@ function toExecutionOutcome(result: StageRunResult): ExecutionOutcome {
   if (result.outcome === "success") return "completed";
   if (result.outcome === "timeout") return "timeout";
   if (result.outcome === "cancelled") return "cancelled";
-  if (result.outcome === "rate_limited") return "quota_exhausted";
+  // Every shape of "the provider would not serve us" is an infrastructure
+  // interruption, not a strategy that was tried and did not work. Mapping only
+  // rate_limited here left quota and budget exhaustion counting as failures
+  // that consume an objective's attempt budget.
+  if (result.outcome === "rate_limited" || result.outcome === "budget_exceeded") {
+    return "quota_exhausted";
+  }
   return "failed";
 }
 
@@ -74,8 +80,14 @@ export async function runContractCycle(
     templateId: string;
     effectId: string;
     leaseTtlMs?: number;
+    /** The capability authorized to correct a block this unit raises. Supplied
+     * by the domain layer: the kernel inventing `restore_<unit>` names a
+     * capability that may not exist, so the block could never be corrected. */
+    correctiveCapability: string;
+    onWarning?: (message: string) => void;
   },
 ): Promise<CycleResult> {
+  const onWarning = context.onWarning;
   const metricAcceptance = unit.acceptance.filter(isMetricCriterion);
   const objectives = metricAcceptance.map((criterion) =>
     objectiveKey(criterion, [], unit.writes));
@@ -124,17 +136,27 @@ export async function runContractCycle(
   const token = lease.lease!.token;
   const stopHeartbeat = startHeartbeat(workspaceDir, unit.unitKey, token, 30_000);
 
-  const workspace = await createTaskWorkspace(workspaceDir, unit, {
-    invocationId: context.invocationId, snapshotId: context.snapshotId,
-  });
+  // Everything after the lease is taken lives inside the try, so a failure
+  // materializing the workspace releases the lease and stops the heartbeat
+  // rather than leaving a unit locked by a process that gave up.
+  let workspace: TaskWorkspace | undefined;
   const measurementWorkspaces: TaskWorkspace[] = [];
   try {
+    workspace = await createTaskWorkspace(workspaceDir, unit, {
+      invocationId: context.invocationId, snapshotId: context.snapshotId,
+    });
     await journal("dispatched");
     const run = await unit.run(workspace);
     const executionOutcome = toExecutionOutcome(run);
     if (executionOutcome !== "completed") {
       await journal(executionOutcome === "cancelled" ? "cancelled" : "interrupted");
-      return { executionOutcome, contractOutcome: "not_applicable", progress: context.progress, committed: [] };
+      // NOT not_applicable: that claims the unit has no objective, when in fact
+      // it has one nobody has measured yet. The objective's state is unknown,
+      // which is a measurement failure.
+      const contractOutcome: ContractOutcome =
+        unit.acceptance.length === 0 && unit.must_preserve.length === 0 && unit.must_improve.length === 0
+          ? "not_applicable" : "measurement_failed";
+      return { executionOutcome, contractOutcome, progress: context.progress, committed: [] };
     }
 
     const diff = await diffTaskWorkspace(workspace, unit);
@@ -145,7 +167,8 @@ export async function runContractCycle(
       await journal("failed", { detail: `${violation}: ${diff.undeclared.join(", ")}` });
       return {
         executionOutcome, contractOutcome: violation, progress: context.progress, committed: [],
-        block: blockFor(unit, violation, before, new Map(), diff.undeclared, context),
+        block: blockFor(unit, violation, await snapshotOf(workspaceDir, storePath, before),
+          new Map(), diff.undeclared, context),
       };
     }
 
@@ -158,6 +181,8 @@ export async function runContractCycle(
     // Measurements run against the POST-mutation canonical state, each in its
     // own isolated workspace.
     const appended = [];
+    // Keyed by metric AND scope. Reconstructing these as global metrics made a
+    // per-section deferral look like a deferral of the whole objective.
     const unavailable: string[] = [];
     const pending: string[] = [];
     for (const measurement of unit.evaluate_with) {
@@ -168,14 +193,16 @@ export async function runContractCycle(
       measurementWorkspaces.push(measureWorkspace);
       const measured = await measurement.run(measureWorkspace);
       if (measured.outcome !== "success") {
-        unavailable.push(measurement.unitKey);
+        // Every metric this unit was supposed to report is now unknown; naming
+        // the unit instead would leave the criteria looking simply absent.
+        unavailable.push(...measurement.writes_observations.map((metric) => snapshotKey(metric, "")));
         continue;
       }
       const ingested = await ingestEnvelope(workspaceDir, storePath,
-        path.join(measureWorkspace.root, measurement.envelopePath), measurement);
+        resolveInside(measureWorkspace.root, measurement.envelopePath, "measurement envelope"), measurement);
       appended.push(...ingested.appended);
-      unavailable.push(...ingested.unavailable);
-      pending.push(...ingested.deferred);
+      unavailable.push(...ingested.unavailable.map((entry) => snapshotKey(entry.metric, entry.scope_key)));
+      pending.push(...ingested.deferred.map((entry) => snapshotKey(entry.metric, entry.scope_key)));
     }
     const after = bindFrom(appended);
     await journal("measured", { applied_effects: committed, observation_bindings: { before, after } });
@@ -187,8 +214,7 @@ export async function runContractCycle(
     const contractOutcome = evaluateContract({
       acceptance: unit.acceptance, must_improve: unit.must_improve, must_preserve: unit.must_preserve,
       before: beforeSnapshot, after: afterSnapshot, attempts: context.attempts,
-      pending: pending.map((metric) => snapshotKey(metric, "")),
-      unavailable: unavailable.map((metric) => snapshotKey(metric, "")),
+      pending, unavailable,
     });
 
     let progress = context.progress;
@@ -203,12 +229,18 @@ export async function runContractCycle(
     await journal("committed", { applied_effects: committed, observation_bindings: { before, after } });
     return {
       executionOutcome, contractOutcome, progress, committed,
-      block: blockFor(unit, contractOutcome, before, afterSnapshot, committed, context),
+      block: blockFor(unit, contractOutcome, beforeSnapshot, afterSnapshot, committed, context),
     };
   } finally {
     stopHeartbeat();
-    await releaseLease(workspaceDir, unit.unitKey, token).catch(() => {});
-    await destroyTaskWorkspace(workspace);
+    // A release failure means this unit stays locked until its lease expires,
+    // which an operator needs to know about. Swallowing it hides a unit that
+    // will refuse to run for the next ten minutes with no explanation.
+    await releaseLease(workspaceDir, unit.unitKey, token).catch((error: unknown) => {
+      onWarning?.(`could not release the lease for ${unit.unitKey}: ${
+        error instanceof Error ? error.message : String(error)}`);
+    });
+    if (workspace) await destroyTaskWorkspace(workspace);
     for (const measureWorkspace of measurementWorkspaces) await destroyTaskWorkspace(measureWorkspace);
   }
 }
@@ -228,21 +260,21 @@ async function snapshotOf(
  * authority on which those are. */
 function blockFor(
   unit: ContractUnit, outcome: ContractOutcome,
-  before: ObservationBinding[], after: Map<string, number>,
-  changed: string[], context: { invocationId: string },
+  before: Map<string, number>, after: Map<string, number>,
+  changed: string[], context: { invocationId: string; correctiveCapability: string },
 ): Block | undefined {
   const candidate: Block = {
     id: `block-${context.invocationId}`,
     outcome, unit_key: unit.unitKey,
     objective: unit.acceptance.filter(isMetricCriterion)
       .map((criterion) => snapshotKey(criterion.metric, criterion.scope_key)).join(", ") || unit.unitKey,
-    before: Object.fromEntries(before.map((binding) => [snapshotKey(binding.metric, binding.scope_key), 0])),
+    // The values actually measured. Recording every before-value as zero told
+    // an operator that everything regressed from nothing.
+    before: Object.fromEntries(before),
     after: Object.fromEntries(after),
     changed_files: changed,
     created_at: new Date().toISOString(),
-    corrective_capability: `restore_${unit.unitKey}`,
+    corrective_capability: context.correctiveCapability,
   };
   return raiseBlock({ blocks: [] }, candidate).blocks[0];
 }
-
-export { crypto as _crypto };

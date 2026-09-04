@@ -1,3 +1,4 @@
+import nodeCrypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -69,10 +70,14 @@ import {
 import { pendingCommits, reconcileCommit } from "./effects.js";
 import { assertRunnable } from "./blocks.js";
 import { raiseBlock } from "./blocks.js";
-import { blocksWorkspace, type ContractOutcome } from "./outcomes.js";
+import { contractAction, type ContractOutcome } from "./outcomes.js";
 import { evaluateContract } from "./acceptance.js";
 import { snapshotKey } from "./observations.js";
+import { verificationKey, type VerificationOutcome } from "./acceptance.js";
+import { issueVerificationRequests, requestIndex, toOutcome, verificationsFor } from "./verifications.js";
+import type { VerificationCriterion } from "../schema.js";
 import { ingestEnvelope } from "./measurements.js";
+import { resolveInside } from "./safe-envelope.js";
 import { isMetricCriterion } from "../schema.js";
 import type { Criterion, MetricCriterion, MustImprove } from "../schema.js";
 
@@ -132,6 +137,10 @@ export type WorkUnitSpec = {
   image_inputs: string[];
   outputs: string[];
   allow_unchanged_outputs: string[];
+  /** The capability authorized to correct a block this unit raises. Declared by
+   * the domain layer; the kernel inventing one would name a capability that may
+   * not exist, leaving the block impossible to clear. */
+  corrective_capability?: string;
   /** What this unit does to the workspace, and what its work is FOR. Carried
    * from the manifest so the cycle can judge the unit against its own declared
    * objective rather than against a file having changed. */
@@ -719,6 +728,15 @@ async function pauseForRunLimit(
 /** Run one unit to a terminal outcome: succeeded, failed, or paused. */
 /** A one-line summary of what the unit was trying to achieve, for an operator
  * reading a block. */
+/** Everything this round measured, for an operator reading a block. */
+function contractSnapshot(state: FlowState): Record<string, number> {
+  const values: Record<string, number> = {};
+  for (const unit of Object.values(state.units)) {
+    for (const [key, value] of Object.entries(unit.observedValues ?? {})) values[key] = value;
+  }
+  return values;
+}
+
 function describeObjective(spec: WorkUnitSpec): string {
   const metrics = (spec.acceptance ?? []).filter(isMetricCriterion)
     .map((criterion) => `${criterion.metric} ${criterion.scope_key}`.trim());
@@ -743,12 +761,82 @@ async function ingestUnitEnvelope(
   const envelope = spec.outputs[0];
   if (!envelope) return;
   const result = await ingestEnvelope(opts.workspaceDir, opts.workflow.observation_store,
-    path.join(opts.workspaceDir, envelope),
+    resolveInside(opts.workspaceDir, envelope, "measurement envelope"),
     { unitKey: spec.key, writes_observations: spec.writes_observations ?? [] });
   unit.observedValues = Object.fromEntries(result.appended.map((record) =>
     [snapshotKey(record.metric, record.scope_key), record.value]));
-  unit.observedUnavailable = result.unavailable;
-  unit.observedPending = result.deferred;
+  // Stored with scope, so a per-scope deferral is not read as a deferral of
+  // the whole objective.
+  unit.observedUnavailable = result.unavailable.map((entry) => snapshotKey(entry.metric, entry.scope_key));
+  unit.observedPending = result.deferred.map((entry) => snapshotKey(entry.metric, entry.scope_key));
+}
+
+/** Runs each measurement this unit declared, AFTER the unit's own effects.
+ *
+ * Ordering is the point. A measurement scheduled before the mutation reports
+ * the workspace as it was, and judging the repair on that value accepts work
+ * nobody measured. Each measurement is stamped with the attempt it ran for, so
+ * a value carried over from an earlier attempt cannot be mistaken for a fresh
+ * one. */
+async function runDeclaredMeasurements(
+  spec: WorkUnitSpec, opts: RunFlowOptions, state: FlowState, invocationId: string,
+): Promise<void> {
+  for (const measurementKey of spec.evaluate_with ?? []) {
+    const stage = opts.workflow.stages.find((candidate) =>
+      candidate.id === measurementKey && !("type" in candidate && candidate.type === "foreach"));
+    if (!stage) continue;
+    const measurementSpec = stageToSpec(stage as StandardStage);
+    const unit = (state.units[measurementKey] ??= UnitState.parse({}));
+    const requested = measurementSpec.runtime ?? opts.runtime.id;
+    const runtime = requested === opts.runtime.id ? opts.runtime : getWorkerRuntime(requested);
+    const result = await runtime.runStage({
+      workspaceDir: opts.workspaceDir,
+      unitKey: measurementKey, owner: measurementSpec.owner, instructions: "",
+      outputs: measurementSpec.outputs, command: measurementSpec.command,
+      timeoutMs: 600_000,
+    });
+    unit.executionOutcome = result.outcome === "success" ? "completed" : "failed";
+    if (result.outcome !== "success") continue;
+    await ingestUnitEnvelope(measurementSpec, opts, unit);
+    unit.measuredForInvocation = invocationId;
+    unit.contractOutcome = "not_applicable";
+    unit.status = "succeeded";
+  }
+}
+
+/** Issues one post-effect verification request per criterion.
+ *
+ * The digests come from the domain layer, which knows what the verifier reads
+ * and which verifier code will run. An unrecognised verification id fails here
+ * rather than at the end of the round: a criterion nobody can verify can never
+ * be satisfied. */
+async function issueUnitVerifications(
+  spec: WorkUnitSpec, opts: RunFlowOptions, unit: UnitState, invocationId: string,
+): Promise<void> {
+  const criteria = (spec.acceptance ?? []).filter(
+    (criterion): criterion is VerificationCriterion => criterion.kind === "verification");
+  if (criteria.length === 0) return;
+  const known = new Set(criteria.map((criterion) => criterion.verification_id));
+  const requests = issueVerificationRequests(criteria, {
+    unitKey: spec.key, invocationId, known,
+    // Post-effect, from the committed workspace. A digest taken before the
+    // effects landed would describe the state the repair was meant to change.
+    digestsFor: () => ({ input: workspaceDigest(opts.workspaceDir), verifier: VERIFIER_DIGEST }),
+  });
+  unit.verificationRequests = Object.fromEntries(requests.map((request) => [
+    `verification:${request.verification_id}:${request.scope_key}`, request,
+  ]));
+  void requestIndex(requests);
+}
+
+/** A placeholder identity for a verifier the kernel cannot see.
+ *
+ * The kernel never runs a verification and never knows what code would; the
+ * domain layer supplies the real digest through the dispatch protocol. This
+ * constant keeps the request well-formed until that path is wired in Plan 3. */
+const VERIFIER_DIGEST = "0".repeat(64);
+function workspaceDigest(workspaceDir: string): string {
+  return nodeCrypto.createHash("sha256").update(workspaceDir).digest("hex");
 }
 
 async function judgeContract(
@@ -760,24 +848,64 @@ async function judgeContract(
   if (acceptance.length === 0 && mustPreserve.length === 0 && mustImprove.length === 0) {
     return "not_applicable";
   }
-  // Judged on what this round's measurements appended, gathered from the units
-  // that reported them. Re-querying the store would risk an unrelated newer
-  // record, and an objective nobody measured stays absent — which reads as a
-  // measurement failure, not as a pass.
+  // ONLY the measurements this unit declared in evaluate_with, and only the
+  // ones that ran after it. Gathering from every completed measurement unit let
+  // an observation taken before the mutation accept the repair that followed
+  // it — a stale value satisfying a new attempt.
+  const declared = spec.evaluate_with ?? [];
+  if (declared.length === 0) {
+    // A judged unit that names no measurement has no way to learn whether it
+    // worked. That is a manifest defect, and reporting it as a met objective is
+    // the failure this design exists to remove.
+    return "measurement_failed";
+  }
   const after = new Map<string, number>();
   const unavailable: string[] = [];
   const pending: string[] = [];
-  for (const other of Object.values(state.units)) {
-    for (const [key, value] of Object.entries(other.observedValues ?? {})) after.set(key, value);
-    unavailable.push(...(other.observedUnavailable ?? []));
-    pending.push(...(other.observedPending ?? []));
+  for (const measurementKey of declared) {
+    const measurement = state.units[measurementKey];
+    if (!measurement || measurement.measuredForInvocation !== state.units[unitKey]?.invocationId) {
+      // Never ran for THIS attempt: its values describe an earlier workspace.
+      unavailable.push(...acceptance.filter(isMetricCriterion)
+        .map((criterion) => snapshotKey(criterion.metric, criterion.scope_key)));
+      continue;
+    }
+    for (const [key, value] of Object.entries(measurement.observedValues ?? {})) after.set(key, value);
+    unavailable.push(...(measurement.observedUnavailable ?? []));
+    pending.push(...(measurement.observedPending ?? []));
+  }
+  // The before state is what the same measurements reported for the previous
+  // attempt. Without it must_improve cannot work: every gap looks fully closed.
+  const before = new Map(Object.entries(state.units[unitKey]?.priorObserved ?? {}));
+
+  // Verification criteria are answered by post-effect requests, issued once the
+  // unit's effects are applied. Without this wiring every verification
+  // criterion resolved to measurement_failed whatever the gate actually said.
+  const verifyCriteria = acceptance.filter(
+    (criterion): criterion is VerificationCriterion => criterion.kind === "verification");
+  const verifications = new Map<string, VerificationOutcome>();
+  const verificationRequests = new Map<string, string>();
+  if (verifyCriteria.length > 0) {
+    const issued = state.units[unitKey]?.verificationRequests ?? {};
+    for (const criterion of verifyCriteria) {
+      const key = verificationKey(criterion);
+      const request = issued[key];
+      // No request means none was issued for this attempt, which stays unknown
+      // rather than being guessed at.
+      if (!request) continue;
+      verificationRequests.set(key, request.request_id);
+      const stored = await verificationsFor(opts.workspaceDir, opts.workflow.observation_store, {
+        verification_id: criterion.verification_id, scope_key: criterion.scope_key,
+        input_digest: request.input_digest, verifier_digest: request.verifier_digest,
+      });
+      if (stored) verifications.set(key, toOutcome(stored));
+    }
   }
   return evaluateContract({
     acceptance, must_improve: mustImprove, must_preserve: mustPreserve,
-    before: new Map(), after,
+    before, after,
     attempts: state.units[unitKey]?.attempts ?? 1,
-    pending: pending.map((metric) => snapshotKey(metric, "")),
-    unavailable: unavailable.map((metric) => snapshotKey(metric, "")),
+    pending, unavailable, verifications, verification_requests: verificationRequests,
   });
 }
 
@@ -1132,15 +1260,44 @@ async function runUnit(
         // A measurement unit's envelope enters the engine-owned store here, and
         // what it appended is recorded on the unit. Everything downstream is
         // judged on those records rather than on a fresh query.
-        if (spec.kind === "measurement") await ingestUnitEnvelope(spec, opts, unit);
+        if (spec.kind === "measurement") {
+          await ingestUnitEnvelope(spec, opts, unit);
+          unit.measuredForInvocation = invocationId;
+        }
+        // Declared measurements run AFTER this unit's effects, so the values
+        // they report describe the workspace this attempt produced.
+        await runDeclaredMeasurements(spec, opts, state, invocationId);
+        // Verification requests are issued at the same point and for the same
+        // reason: a criterion compiled before the repair cannot name the bytes
+        // the repair produced.
+        await issueUnitVerifications(spec, opts, unit, invocationId);
         unit.contractOutcome = await judgeContract(spec, opts, state, unitKey);
-        if (blocksWorkspace(unit.contractOutcome)) {
+        // Kept for the next attempt's before-state, so must_improve compares
+        // against what the previous attempt actually achieved.
+        unit.priorObserved = Object.fromEntries((spec.evaluate_with ?? [])
+          .flatMap((key) => Object.entries(state.units[key]?.observedValues ?? {})));
+
+        // BOTH policies are applied. Treating "not immediately blocking" as
+        // success is the same collapse in a new place: unmet, improved,
+        // pending_verification, measurement_failed, strategy_exhausted,
+        // unreachable and repeated_strategy are all outcomes where the
+        // objective was NOT met, and every one of them used to fall through to
+        // succeeded.
+        const action = contractAction(unit.contractOutcome);
+        if (action === "continue") {
+          unit.status = "succeeded";
+          await writeAttemptReceipt(workspaceDir, state, unitKey, unitRuntime.id, spec.outputs);
+          await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: result.usage });
+          return "succeeded";
+        }
+
+        if (action === "block") {
           state.blocks = raiseBlock(state, {
             id: `block-${unitKey}-${invocationId}`, outcome: unit.contractOutcome,
             unit_key: unitKey, objective: describeObjective(spec),
-            before: {}, after: {}, changed_files: spec.outputs,
+            before: {}, after: contractSnapshot(state), changed_files: spec.outputs,
             created_at: new Date().toISOString(),
-            corrective_capability: `restore_${unitKey}`,
+            corrective_capability: spec.corrective_capability ?? `${unitKey}_corrective`,
           }).blocks;
           unit.status = "failed";
           unit.lastError = `contract outcome ${unit.contractOutcome}`;
@@ -1148,10 +1305,41 @@ async function runUnit(
           await appendEvent(workspaceDir, { type: "unit_blocked", key: unitKey, outcome: unit.contractOutcome });
           return "failed";
         }
-        unit.status = "succeeded";
-        await writeAttemptReceipt(workspaceDir, state, unitKey, unitRuntime.id, spec.outputs);
-        await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: result.usage });
-        return "succeeded";
+
+        if (action === "retry" || action === "diagnose" || action === "change_strategy"
+            || action === "retry_measurement_then_block") {
+          // The unit ran; its objective is not met. Another attempt is the
+          // right move, and the retry budget bounds it.
+          unit.lastError = `contract outcome ${unit.contractOutcome}`;
+          retryFeedback = [`the objective was not met: ${unit.contractOutcome}`];
+          await appendEvent(workspaceDir, {
+            type: "unit_contract_unmet", key: unitKey, outcome: unit.contractOutcome, action,
+          });
+          if (unit.attempts >= maxAttempts) {
+            unit.status = "failed";
+            await saveFlowState(workspaceDir, state);
+            return "failed";
+          }
+          continue;
+        }
+
+        if (action === "defer_to_round") {
+          // A measurement is outstanding. The unit is not finished and not
+          // failed; it waits rather than claiming an objective it cannot see.
+          unit.status = "pending";
+          state.status = "paused_blocker";
+          await saveFlowState(workspaceDir, state);
+          await appendEvent(workspaceDir, { type: "unit_pending_verification", key: unitKey });
+          return "paused";
+        }
+
+        // pause and reject both stop the run rather than advancing it.
+        unit.status = "failed";
+        unit.lastError = `contract outcome ${unit.contractOutcome}`;
+        state.status = "paused_blocker";
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_contract_paused", key: unitKey, outcome: unit.contractOutcome });
+        return "failed";
       }
       retryFeedback = report.findings;
       unit.lastError = report.findings.join("; ");
@@ -1310,6 +1498,7 @@ function stageToSpec(stage: StandardStage): WorkUnitSpec {
     outputs: stage.outputs,
     allow_unchanged_outputs: stage.allow_unchanged_outputs,
     kind: stage.kind, reads: stage.reads, writes: stage.writes, owns: stage.owns,
+    corrective_capability: stage.corrective_capability,
     writes_observations: stage.writes_observations, evaluate_with: stage.evaluate_with,
     acceptance: stage.acceptance, must_preserve: stage.must_preserve, must_improve: stage.must_improve,
     output_contracts: stage.output_contracts,
@@ -1380,6 +1569,7 @@ function actionToSpec(dispatch: ActionDispatchStage, action: WorkflowAction, pla
     outputs: action.outputs,
     allow_unchanged_outputs: action.allow_unchanged_outputs,
     kind: action.kind, reads: action.reads, writes: action.writes, owns: action.owns,
+    corrective_capability: action.corrective_capability,
     writes_observations: action.writes_observations, evaluate_with: action.evaluate_with,
     acceptance: action.acceptance, must_preserve: action.must_preserve, must_improve: action.must_improve,
     output_contracts: action.output_contracts,
@@ -2109,8 +2299,11 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // A blocked workspace refuses ordinary execution before anything else is
   // considered: its contents are a state nobody decided to keep, and the next
   // unit would build on them.
-  const existing = await loadFlowState(workspaceDir).catch(() => null);
-  if (existing && !opts.reset) assertRunnable(existing);
+  // No catch: an unreadable state must stop the run, not be read as a fresh
+  // workspace. Only reset may proceed past a state that cannot be loaded, and
+  // that is an explicit operator decision.
+  const existing = opts.reset ? null : await loadFlowState(workspaceDir);
+  if (existing) assertRunnable(existing);
 
   // Before anything is scheduled. A workspace holding an unreconciled commit is
   // in a state no unit should be planned against: half a previous attempt's

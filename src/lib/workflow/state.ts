@@ -5,6 +5,7 @@ import { z } from "zod";
 import { StageRunOutcome, type WorkflowDef } from "../schema.js";
 import { Block } from "./blocks.js";
 import { RunPin } from "./pinning.js";
+import { VerificationRequest } from "./verifications.js";
 import { ContractOutcome, ExecutionOutcome } from "./outcomes.js";
 import { ObjectiveProgress } from "./stagnation.js";
 import { workflowHash } from "./hash.js";
@@ -43,6 +44,15 @@ export const UnitState = z.object({
    * zero and must never read as a satisfied objective. */
   observedUnavailable: z.array(z.string().min(1)).default([]),
   observedPending: z.array(z.string().min(1)).default([]),
+  /** The attempt this measurement ran for. A value from an earlier attempt
+   * describes an earlier workspace and must not accept a later repair. */
+  measuredForInvocation: z.string().optional(),
+  /** What this unit's declared measurements reported on the PREVIOUS attempt,
+   * which is the before-state must_improve compares against. */
+  priorObserved: z.record(z.number().finite()).optional(),
+  /** Verification requests this attempt issued, keyed by criterion. Only a
+   * result carrying one of these request ids can satisfy this attempt. */
+  verificationRequests: z.record(VerificationRequest).optional(),
   lastOutcome: StageRunOutcome.optional(),
   lastError: z.string().optional(),
   retryAt: z.string().datetime().optional(),
@@ -242,8 +252,18 @@ export async function loadFlowState(workspaceDir: string): Promise<FlowState | n
   let raw: string;
   try {
     raw = await fs.readFile(statePath(workspaceDir), "utf-8");
-  } catch {
-    return null;
+  } catch (error) {
+    // Only "there is no state" means no state. A permission or I/O failure
+    // means we could not read it, and returning null there lets the engine
+    // reinitialize over a run whose journal, leases and blocks it never saw —
+    // the same reasoning that already refuses to reinitialize over invalid
+    // state below.
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw new Error(
+      `Flow state at ${statePath(workspaceDir)} could not be read ` +
+      `(${(error as NodeJS.ErrnoException)?.code ?? String(error)}). ` +
+      "Refusing to treat an unreadable run as an absent one.",
+    );
   }
   try {
     return FlowState.parse(JSON.parse(raw));

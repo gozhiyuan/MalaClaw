@@ -607,6 +607,10 @@
                     },
                     "default": []
                   },
+                  "corrective_capability": {
+                    "type": "string",
+                    "minLength": 1
+                  },
                   "max_invocations": {
                     "type": "integer",
                     "minimum": 1,
@@ -857,6 +861,9 @@
                                       },
                                       "must_improve": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/must_improve"
+                                      },
+                                      "corrective_capability": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/corrective_capability"
                                       }
                                     },
                                     "required": [
@@ -1075,6 +1082,9 @@
                                 },
                                 "must_improve": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/must_improve"
+                                },
+                                "corrective_capability": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/corrective_capability"
                                 },
                                 "type": {
                                   "type": "string",

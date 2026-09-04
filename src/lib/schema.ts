@@ -409,6 +409,12 @@ const workUnitFields = {
    * regress, and a verification either passes or does not. */
   must_preserve: z.array(MetricCriterion).default([]),
   must_improve: z.array(MustImprove).default([]),
+  /** The capability authorized to correct a block this unit raises.
+   *
+   * Declared by the domain layer, because the kernel does not know what can
+   * undo this unit's work; inventing a name would produce a block nobody is
+   * permitted to clear. */
+  corrective_capability: z.string().min(1).optional(),
 };
 
 /** Rejects effect declarations that contradict the unit's own kind.

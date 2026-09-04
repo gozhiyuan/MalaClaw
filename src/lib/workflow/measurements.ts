@@ -49,10 +49,14 @@ export const MeasurementEnvelope = z.object({
   measurements: z.array(Entry).max(2_000),
 }).strict();
 
+/** Identity of a metric that was NOT measured. Scope is carried because a
+ * per-section deferral is not a deferral of the whole objective. */
+export type UnmeasuredEntry = { metric: string; scope_key: string; reason?: string };
+
 export type IngestResult = {
   appended: Observation[];
-  unavailable: string[];
-  deferred: string[];
+  unavailable: UnmeasuredEntry[];
+  deferred: UnmeasuredEntry[];
   outcome: ContractOutcome | null;
 };
 
@@ -90,8 +94,14 @@ export async function ingestEnvelope(
 
   const result: IngestResult = { appended: [], unavailable: [], deferred: [], outcome: null };
   for (const entry of envelope.measurements) {
-    if (entry.status === "unavailable") { result.unavailable.push(entry.metric); continue; }
-    if (entry.status === "deferred") { result.deferred.push(entry.metric); continue; }
+    if (entry.status === "unavailable") {
+      result.unavailable.push({ metric: entry.metric, scope_key: entry.scope_key, reason: entry.reason });
+      continue;
+    }
+    if (entry.status === "deferred") {
+      result.deferred.push({ metric: entry.metric, scope_key: entry.scope_key });
+      continue;
+    }
     const observation = Observation.parse({
       metric: entry.metric, scope_key: entry.scope_key, value: entry.value,
       target: entry.target, operator: entry.operator, tolerance: entry.tolerance, direction: entry.direction,

@@ -20,6 +20,28 @@ export const CheckpointEntry = z.object({
   outputs: z.array(z.string()).default([]),
   actualRuntime: z.string().optional(),
   actualModel: z.string().optional(),
+  /** What the unit ran against. A checkpoint without it can say a unit
+   * finished but not what it finished ON, so a resume cannot tell whether the
+   * inputs have moved underneath it. */
+  input_digest: z.string().optional(),
+  /** The run definition in force. Resuming a checkpoint taken under a
+   * different pin mixes two runs in one measurement series. */
+  pin_digest: z.string().optional(),
+  /** Opaque worker state a runtime asked to have preserved, so a resumed unit
+   * continues rather than restarting. */
+  worker_state: z.unknown().optional(),
+  /** A provider-side handle — a job id, a stream cursor — that lets a resumed
+   * attempt rejoin work already paid for instead of reissuing it. */
+  provider_continuation: z.string().optional(),
+  /** Which fan-out items finished, so a partial fan-out resumes only what is
+   * incomplete. */
+  fanout_progress: z.record(z.enum(["pending", "succeeded", "failed"])).default({}),
+  /** Effects already committed at this checkpoint, so recovery knows what
+   * landed without re-deriving it from the filesystem. */
+  effect_journal: z.array(z.string().min(1)).default([]),
+  /** Engine-allocated ordering. Two checkpoints for one unit are ordered by
+   * this, never by a timestamp that two writers can tie on. */
+  sequence: z.number().int().nonnegative().default(0),
 }).strict();
 export type CheckpointEntry = z.infer<typeof CheckpointEntry>;
 

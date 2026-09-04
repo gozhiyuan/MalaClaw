@@ -96,7 +96,8 @@ export async function runFlowRepairBlock(opts: RepairBlockOptions): Promise<Repa
     const outcome = evaluateContract({
       acceptance: criteria, must_improve: [], must_preserve: criteria,
       before: new Map(Object.entries(block.before)), after,
-      attempts: 1, pending: [], unavailable: ingested.unavailable,
+      attempts: 1, pending: [],
+      unavailable: ingested.unavailable.map((entry) => snapshotKey(entry.metric, entry.scope_key)),
     });
 
     const cleared = outcome === "accepted";
