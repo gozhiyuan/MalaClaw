@@ -119,15 +119,15 @@ into MalaClaw workflows. It owns scientific meaning; MalaClaw owns execution.
   screening, full-text evidence packets with exact locators, a citation ledger, outline review, drafting, adversarial
   review rounds, LaTeX/PDF, and deterministic release gates. Comparable in spirit to AutoResearch V2 — with the
   difference that every claim must resolve to a verified locator or the corpus gate stops the run.
-  <br><sub>📝 *Write-up coming to [gozhiyuan.github.io](https://gozhiyuan.github.io) — link TBD*</sub>
+  <br><sub>📝 *Operator documentation: [MrMaLiang flagship runbooks](https://github.com/gozhiyuan/MrMaLiang/tree/main/docs/flagships)*</sub>
 - **🧬 Autonomous experiments.** A bounded champion/candidate search: propose → critique → materialize an immutable
   candidate commit → verify against a mutation policy → execute on GPU → audit → promote or record a dead end.
   Verified end to end on a nanochat-style optimization target.
-  <br><sub>📝 *Write-up — link TBD*</sub>
+  <br><sub>📝 *Operator documentation: [MrMaLiang empirical runbooks](https://github.com/gozhiyuan/MrMaLiang/tree/main/docs/flagships)*</sub>
 - **🔬 Paper reproduction.** Claim-by-claim reproduction with anchored claims, artifact-availability audits, and
   verdicts that distinguish exact from reduced-scale, mechanism-only, and blocked — aimed at challenges like the
   ICML agent reproduction track.
-  <br><sub>📝 *Write-up — link TBD*</sub>
+  <br><sub>📝 *Operator documentation: [MrMaLiang template catalog](https://github.com/gozhiyuan/MrMaLiang/blob/main/docs/templates.md)*</sub>
 
 ### 🏁 Verified flagship runs
 
@@ -336,6 +336,33 @@ runtime contract, so a skill can never widen a stage's blast radius.
 | `loop` | Repeat until a metric threshold | `max_rounds` + `stop_when` |
 | `action_dispatch` | A planner picks from an allowlisted catalog | `max_actions` |
 
+**Objectives are the contract (IR v2).** A manifest declares `ir_version: 2`. Beyond artifacts, a unit can declare
+what it changes and how it is judged — and success is never inferred from the fact that a file changed:
+
+```yaml
+workflow:
+  ir_version: 2
+  stages:
+    - id: raise_coverage
+      owner: engineer
+      kind: mutation
+      reads: [src/**]
+      writes: [src/index.ts]        # its effect envelope; anything outside it is refused
+      owns: [src/**]
+      evaluate_with: [measure]      # runs AFTER the effect, so it measures what the attempt produced
+      acceptance:
+        - kind: metric
+          metric: coverage
+          operator: at_least
+          target: 0.9
+          direction: maximize
+      on_diagnose: triage           # runs when the objective is unmet — retrying the same repair is not a plan
+```
+
+A mutation executes against an isolated copy of exactly what it declared it reads, validators inspect that copy,
+and only then does it commit — so a rejected attempt leaves nothing behind. Two axes are recorded separately:
+whether the unit **ran**, and whether its **objective was met**. See [`docs/workflow-ir.md`](docs/workflow-ir.md).
+
 **Artifacts are the contract.** A stage declares `inputs` and `outputs` as paths and succeeds only if its declared
 outputs exist and pass validation. An output can carry a JSON Schema:
 
@@ -377,9 +404,19 @@ reports/
 | `flow migrate` | Apply an edited workflow to an existing run |
 | `flow fork` | Branch into a new workspace with recorded provenance |
 | `flow recover-orphan` | Reclaim a run whose process died holding the lock |
+| `flow blocks` | List unresolved contract blocks, their criteria, changed files, and declared corrective capability |
+| `flow repair-block <id> --capability <name>` | Run only the block's declared corrective action, then remeasure its protected criteria |
+| `flow resolve-block <id> --resolution <text>` | Record an operator resolution for a block no declared capability can clear; `--force` records an explicit override |
 
 **Reopen is not fork.** Reopen mutates this run; fork creates an independent workspace with a recorded parent —
 which is how you try a different runtime without destroying the original.
+
+**Blocks are not ordinary failed units.** Run `malaclaw flow blocks` first. For a repairable block, use exactly the
+capability it declares; the corrective subflow must produce a fresh measurement that satisfies the original criteria.
+If a deliberately revised evaluator differs from the evaluator that raised the block, review the change and rerun
+`flow repair-block` with `--accept-rebased-evaluator`; without that explicit acknowledgement the block remains
+standing. Use `flow resolve-block --resolution "…" --force` only for work that no declared capability can perform,
+and treat the recorded resolution as an operator decision rather than a measurement result.
 
 ## 🔌 Worker Runtimes
 

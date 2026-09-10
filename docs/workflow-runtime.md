@@ -491,18 +491,25 @@ Standard stages can run bounded improvement loops:
 - id: revise
   owner: editor
   outputs:
-    - reports/metrics.json
+    - chapters/revised-section.md
+  evaluate_with:
+    - measure_revision_quality
   max_rounds: 5
   stop_when: review_score >= 8.0
   # Optional. Default is succeed, which records exhaustion as best effort.
   on_exhaustion: fail
 ```
 
-The condition is evaluated against `reports/metrics.json`. Hitting `max_rounds`
-without satisfying the condition is a bounded completion by default, not an
-infinite loop. Set `on_exhaustion: fail` for a release gate: the stage fails
-with `revision_rounds_exhausted` recorded in the event log, and downstream
-stages do not run. Earlier artifacts remain available for `flow reopen`.
+The condition is evaluated against the latest accepted value in the IR-v2
+engine-owned observation store (by default `.malaclaw/observations`), not by
+reading a mutable `reports/metrics.json` file. A measurement unit writes a
+`reports/measurements.json` envelope; the engine validates, sequences, and
+stores its observations before a loop or conditional can consume them. Hitting
+`max_rounds` without satisfying the condition is a bounded completion by
+default, not an infinite loop. Set `on_exhaustion: fail` for a release gate:
+the stage fails with `revision_rounds_exhausted` recorded in the event log, and
+downstream stages do not run. Earlier artifacts remain available for `flow
+reopen`.
 
 ## Loop Groups
 
@@ -735,8 +742,8 @@ never synthesize or auto-approve a response.
 ## Conditional Units (`when`)
 
 Where `enabled: false` is a configuration-time decision, `when` is a *measured*
-one: run this unit only if a numeric metric in `reports/metrics.json` satisfies
-the expression.
+one: run this unit only if the latest accepted numeric observation in the
+engine-owned store satisfies the expression.
 
 ```yaml
 - id: repair_citations

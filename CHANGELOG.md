@@ -1,5 +1,55 @@
 # Changelog
 
+## 3.0.0 — 2026-09-04
+
+Breaking: IR v2. `ir_version: 2` is required and never defaulted; a v1 manifest
+is rejected with a migration message. Existing runs need `--reset`, which keeps
+artifacts on disk and reinitializes state only.
+
+### Breaking
+
+- **`ir_version: 2` is required.** v1 manifests are refused rather than
+  reinterpreted: the two generations disagree about what a completed unit
+  record means.
+- **Success is no longer inferred from changed outputs.** A unit that declares
+  acceptance criteria is judged on measured values. The freshness heuristic
+  remains only for units that declare no criteria, which is the only signal
+  they have.
+- **Outcomes are two axes.** `executionOutcome` says whether the unit ran;
+  `contractOutcome` says whether its objective was met. `not_applicable` is a
+  unit with no objective, and is not success.
+
+### Added
+
+- **Engine-owned observations.** Measurements emit a declared envelope; the
+  kernel validates, sequences and stores it. Identity is
+  (metric, scope, input digest, evaluator digest), so a stale value cannot
+  satisfy a later attempt.
+- **Transactional task workspaces.** A mutation runs against an isolated copy
+  of exactly what it declared it reads, under a fenced lease and an idempotency
+  claim. Validators inspect that copy; only then does it commit, journaled
+  prepared -> dispatched -> applied -> measured -> committed.
+- **Typed contract outcomes with distinct actions.** Unmet objectives go to a
+  declared diagnosis stage, stalls demand a different strategy, unmeasurable
+  objectives re-run the measurement and then block, and deferred verifications
+  resume as verifications rather than repeating a committed mutation.
+- **Run pinning.** A run records the manifest digest plus its model profile,
+  evaluator configuration and any domain registry generations. A resume under a
+  changed pin fails with `PinMismatchError` naming what drifted.
+- **A shipped wire-contract conformance corpus** (`fixtures/wire-contract/`),
+  exported through `malaclaw/sdk` alongside the criterion, envelope and
+  acceptance surfaces, so a domain layer validates against the engine's schemas
+  and arithmetic rather than a second copy of them.
+
+### Fixed
+
+- Fan-out items are scheduled by declared envelope: disjoint items run
+  together, overlapping ones serialize instead of racing for a lease.
+- Loop stop conditions read the engine-owned observation store, not only
+  `reports/metrics.json`.
+- Recovery treats an attempt that applied effects and then failed as uncertain
+  rather than resumable.
+
 ## 2.3.0 — 2026-08-29
 
 ### Added
