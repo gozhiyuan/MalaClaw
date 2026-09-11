@@ -48,7 +48,15 @@ export function snapshotKey(metric: string, scopeKey: string): string {
 }
 
 async function filesUnder(dir: string): Promise<string[]> {
-  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  // Only "there is no such directory" means an empty store. A permission or
+  // I/O failure read as emptiness turns "I cannot see the observations" into
+  // "there are no observations" — and every contract judged on that reports a
+  // metric as unmeasured rather than as unreadable.
+  const entries = await fs.readdir(dir, { withFileTypes: true })
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [] as import("node:fs").Dirent[];
+      throw new Error(`cannot read the observation store at ${dir}: ${error.code ?? String(error)}`);
+    });
   const found: string[] = [];
   for (const entry of entries) {
     const full = path.join(dir, entry.name);

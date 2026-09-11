@@ -1,0 +1,254 @@
+[
+  {
+    "name": "one entry per scope for a scoped metric",
+    "expect": "accepted",
+    "reason": "scope is part of identity; two scopes are two observations, not one overwritten",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "module-a",
+          "status": "measured",
+          "value": 0.4,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        },
+        {
+          "metric": "m",
+          "scope_key": "module-b",
+          "status": "measured",
+          "value": 0.9,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a model measurement carrying judgment",
+    "expect": "accepted",
+    "reason": "trust comes from recorded reasons, confidence and rubric, not from convention",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "measured",
+          "value": 0.5,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "model",
+          "judgment": {
+            "reasons": [
+              "reads cleanly"
+            ],
+            "confidence": 0.8,
+            "rubric_version": "r1",
+            "evidence_refs": [
+              "p1"
+            ],
+            "adjudicated": true,
+            "disagreement": "none"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "a model measurement missing judgment",
+    "expect": "rejected",
+    "reason": "a model number with no recorded judgment is an opinion presented as a measurement",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "measured",
+          "value": 0.5,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "model"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a script measurement carrying judgment",
+    "expect": "rejected",
+    "reason": "a script does not judge; carrying judgment claims a provenance it does not have",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "measured",
+          "value": 0.5,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script",
+          "judgment": {
+            "reasons": [
+              "reads cleanly"
+            ],
+            "confidence": 0.8,
+            "rubric_version": "r1",
+            "evidence_refs": [
+              "p1"
+            ],
+            "adjudicated": true,
+            "disagreement": "none"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "a measured entry with no value",
+    "expect": "rejected",
+    "reason": "measured means a number was taken; without one the status is a claim about nothing",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "measured",
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        }
+      ]
+    }
+  },
+  {
+    "name": "an unavailable entry with no reason",
+    "expect": "rejected",
+    "reason": "an unavailable input is a failure an operator must act on, so it names what was missing",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "unavailable",
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        }
+      ]
+    }
+  },
+  {
+    "name": "an unavailable entry stating why",
+    "expect": "accepted",
+    "reason": "unknown is a first-class status and must never read as zero",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "unavailable",
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script",
+          "reason": "collector offline"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a deferred entry",
+    "expect": "accepted",
+    "reason": "deferred says the answer is coming, which sends a round somewhere different from unavailable",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "deferred",
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a deferred entry carrying a value",
+    "expect": "rejected",
+    "reason": "a value on an entry nobody measured would put an invented observation in the store",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "deferred",
+          "value": 0.5,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        }
+      ]
+    }
+  },
+  {
+    "name": "an unrecognized envelope version",
+    "expect": "rejected",
+    "reason": "a version the kernel does not know may mean something different by the same fields",
+    "envelope": {
+      "version": 2,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "measured",
+          "value": 0.5,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script"
+        }
+      ]
+    }
+  },
+  {
+    "name": "an entry with an unknown field",
+    "expect": "rejected",
+    "reason": "strict by construction: a field the kernel ignores is a contract term one side thinks it has",
+    "envelope": {
+      "version": 1,
+      "measurements": [
+        {
+          "metric": "m",
+          "scope_key": "",
+          "status": "measured",
+          "value": 0.5,
+          "evaluator": "e",
+          "evaluator_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "input_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "measurement_kind": "script",
+          "confidence": 0.9
+        }
+      ]
+    }
+  }
+]

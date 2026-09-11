@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { withFileLock } from "./file-lock.js";
 import { canonicalJson } from "./canonical.js";
 import type { AttemptTransition } from "./attempts.js";
 
@@ -25,6 +26,13 @@ export const Lease = z.object({
    * after its lease was taken. */
   token: z.string().min(1),
   lease_expires_at: z.string().datetime(),
+  /** The attempt this lease is held FOR.
+   *
+   * Recovery asks "is the attempt that left these effects still running?", and
+   * a lease naming only `unitKey@pid` cannot answer it: the owner string and an
+   * invocation id are different kinds of name, and comparing them can only ever
+   * be false. Recorded here so the question has an answer. */
+  invocation_id: z.string().min(1).optional(),
   /** Monotonic per attempt. The engine compares it rather than trusting a
    * renewal to mean progress: a worker looping forever renews happily. */
   progress_sequence: z.number().int().nonnegative().default(0),
@@ -64,6 +72,24 @@ export async function readLease(workspaceDir: string, unitKey: string): Promise<
 
 export type AcquireResult = { status: "acquired" | "held_by_other"; lease?: Lease };
 
+/** How long an acquisition lock may be held before it is presumed abandoned.
+ *
+ * Generous relative to the work it guards — reading one small file and writing
+ * another — so a merely slow filesystem is never mistaken for a dead process,
+ * and short enough that a crash does not wedge a unit for the life of the
+ * workspace. */
+const LOCK_TTL_MS = 30_000;
+/** How long a lease DECISION waits for its turn.
+ *
+ * Generous on purpose, and unrelated to how long a lease itself lasts. The
+ * section this guards is tiny — read one small file, write one small file — so
+ * waiting is never waiting on work, only on a queue. What makes the queue long
+ * is contention and a busy machine, and giving up there turns "someone else is
+ * deciding right now" into a hard failure for a caller that would have got its
+ * answer a moment later. */
+const LOCK_WAIT_MS = 60_000;
+
+
 /** Exclusive by construction.
  *
  * Temp-and-rename is atomic REPLACEMENT, not atomic acquisition: two callers
@@ -72,42 +98,54 @@ export type AcquireResult = { status: "acquired" | "held_by_other"; lease?: Leas
  * create on a per-unit lock file, so exactly one caller can make it. */
 export async function acquireLease(
   workspaceDir: string, unitKey: string, owner: string, ttlMs: number, now: number,
+  invocationId?: string,
 ): Promise<AcquireResult> {
-  const lock = `${leasePath(workspaceDir, unitKey)}.lock`;
-  await fs.mkdir(path.dirname(lock), { recursive: true });
-  let handle;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      handle = await fs.open(lock, "wx");
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (attempt > 200) throw new Error(`could not take the acquisition lock for ${unitKey}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  }
-  try {
+  return withLeaseLock(workspaceDir, unitKey, async () => {
     const held = await readLease(workspaceDir, unitKey);
-    // A live lease held by someone else is the only refusal. An expired one is
-    // available, and the same owner reacquiring is resuming its own attempt.
-    if (held && held.lease_owner !== owner && Date.parse(held.lease_expires_at) > now) {
-      return { status: "held_by_other" };
+    // A LIVE lease is only available to the attempt that already holds it.
+    //
+    // The owner is `unitKey@pid`, which is the same string for every attempt a
+    // process makes on a unit — so "the same owner is resuming" let a second,
+    // different invocation take a lease still held by a live first one, and two
+    // attempts then ran against one unit with the fence believing all was well.
+    // Resuming means the SAME invocation; anything else must wait or reconcile.
+    if (held && Date.parse(held.lease_expires_at) > now) {
+      const resuming = held.lease_owner === owner
+        && held.invocation_id !== undefined
+        && invocationId !== undefined
+        && held.invocation_id === invocationId;
+      if (!resuming) return { status: "held_by_other" as const };
     }
     const lease = Lease.parse({
       unit_key: unitKey, lease_owner: owner,
       generation: (held?.generation ?? 0) + 1,
       token: crypto.randomUUID(),
       lease_expires_at: new Date(now + ttlMs).toISOString(),
+      ...(invocationId === undefined ? {} : { invocation_id: invocationId }),
       progress_sequence: held?.lease_owner === owner ? held.progress_sequence : 0,
       renewals_without_progress: 0,
       last_progress_at: new Date(now).toISOString(),
     });
     await writeLease(workspaceDir, lease);
-    return { status: "acquired", lease };
-  } finally {
-    await handle.close();
-    await fs.rm(lock, { force: true });
-  }
+    return { status: "acquired" as const, lease };
+  });
+}
+
+/** The one lock every lease decision is made under.
+ *
+ * Acquire, renew, release and the pre-commit check all read the lease and then
+ * act on what they read. Done outside a lock those are two operations, and a
+ * takeover landing between them is exactly the fencing failure the lease
+ * exists to prevent: a stale renewal extending a lease it no longer owns, a
+ * stale release deleting its successor's. */
+async function withLeaseLock<T>(
+  workspaceDir: string, unitKey: string, fn: () => Promise<T>,
+): Promise<T> {
+  return withFileLock(`${leasePath(workspaceDir, unitKey)}.lock`, {
+    holder: `${unitKey}@${process.pid}`,
+    ttlMs: LOCK_TTL_MS,
+    waitMs: LOCK_WAIT_MS,
+  }, fn);
 }
 
 /** Confirms the caller still holds the lease it thinks it does.
@@ -115,6 +153,24 @@ export async function acquireLease(
  * Called before anything that could still land an effect. Without it a slow
  * worker commits after takeover, and two attempts write the same unit. */
 export async function assertLeaseHeld(
+  workspaceDir: string, unitKey: string, token: string,
+): Promise<void> {
+  await withLeaseLock(workspaceDir, unitKey, () => assertHeldUnderLock(workspaceDir, unitKey, token));
+}
+
+/** The same check, for a caller that already holds the lease lock and is about
+ * to write an effect under it. Checking and then committing outside the lock
+ * leaves a window in which a takeover lands between the two. */
+export async function withLeaseFence<T>(
+  workspaceDir: string, unitKey: string, token: string, fn: () => Promise<T>,
+): Promise<T> {
+  return withLeaseLock(workspaceDir, unitKey, async () => {
+    await assertHeldUnderLock(workspaceDir, unitKey, token);
+    return fn();
+  });
+}
+
+async function assertHeldUnderLock(
   workspaceDir: string, unitKey: string, token: string,
 ): Promise<void> {
   const held = await readLease(workspaceDir, unitKey);
@@ -127,6 +183,14 @@ export async function assertLeaseHeld(
 }
 
 export async function renewLease(
+  workspaceDir: string, unitKey: string, token: string,
+  progressSequence: number, ttlMs: number, now: number,
+): Promise<Lease> {
+  return withLeaseLock(workspaceDir, unitKey, () =>
+    renewUnderLock(workspaceDir, unitKey, token, progressSequence, ttlMs, now));
+}
+
+async function renewUnderLock(
   workspaceDir: string, unitKey: string, token: string,
   progressSequence: number, ttlMs: number, now: number,
 ): Promise<Lease> {
@@ -169,14 +233,17 @@ export function startHeartbeat(
 }
 
 export async function releaseLease(workspaceDir: string, unitKey: string, token: string): Promise<void> {
-  const held = await readLease(workspaceDir, unitKey);
-  // Token only. An owner-name overload would be a second way to release a
-  // lease, which is exactly how a superseded owner keeps releasing someone
-  // else's.
-  if (held && held.token !== token) {
-    throw new Error(`stale lease token for ${unitKey}; the lease is at generation ${held.generation}`);
-  }
-  await fs.rm(leasePath(workspaceDir, unitKey), { force: true });
+  await withLeaseLock(workspaceDir, unitKey, async () => {
+    const held = await readLease(workspaceDir, unitKey);
+    // Token only. An owner-name overload would be a second way to release a
+    // lease, which is exactly how a superseded owner keeps releasing someone
+    // else's. Read and delete are one decision here, so a takeover cannot land
+    // between them and have its lease deleted by the owner it replaced.
+    if (held && held.token !== token) {
+      throw new Error(`stale lease token for ${unitKey}; the lease is at generation ${held.generation}`);
+    }
+    await fs.rm(leasePath(workspaceDir, unitKey), { force: true });
+  });
 }
 
 /** Distinct from the runtime's `timeoutMs`, which is an explicitly configured

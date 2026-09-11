@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createTaskWorkspace, destroyTaskWorkspace } from "../src/lib/workflow/task-workspace.js";
+import { createTaskWorkspace, destroyTaskWorkspace, injectProducerReceipts } from "../src/lib/workflow/task-workspace.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -45,6 +45,27 @@ describe("task workspace", () => {
     await expect(fs.access(path.join(ws.root, ".malaclaw"))).rejects.toThrow();
   });
 
+  it("injects immutable producer receipts without exposing flow state", async () => {
+    const dir = await canonical({
+      "src/a.ts": "one",
+      ".malaclaw/flow/state.json": '{"units":{"review":{}}}',
+      ".malaclaw/flow/artifacts/review.json": JSON.stringify({
+        version: 2, producer_reads: ["src/**"], outputs: [{ path: "src/a.ts" }],
+      }),
+      ".malaclaw/flow/artifacts/unrelated.json": JSON.stringify({
+        version: 2, producer_reads: ["reports/**"], outputs: [{ path: "reports/other.json" }],
+      }),
+    });
+    const ws = await createTaskWorkspace(dir, unit, { invocationId: "i1", snapshotId: "s1" });
+    dirs.push(ws.root);
+    await injectProducerReceipts(dir, ws);
+    expect(JSON.parse(await fs.readFile(path.join(ws.root, ".malaclaw/flow/artifacts/review.json"), "utf-8")))
+      .toMatchObject({ outputs: [{ path: "src/a.ts" }] });
+    expect(ws.baseline.get(".malaclaw/flow/artifacts/review.json")).toMatch(/^[0-9a-f]{64}$/);
+    await expect(fs.access(path.join(ws.root, ".malaclaw/flow/artifacts/unrelated.json"))).rejects.toThrow();
+    await expect(fs.access(path.join(ws.root, ".malaclaw/flow/state.json"))).rejects.toThrow();
+  });
+
   it("records the canonical digest of what it materialized", async () => {
     const dir = await canonical({ "src/a.ts": "one", "src/b.ts": "two" });
     const ws = await createTaskWorkspace(dir, unit, { invocationId: "i1", snapshotId: "s1" });
@@ -67,5 +88,41 @@ describe("task workspace", () => {
     const ws = await createTaskWorkspace(dir, unit, { invocationId: "i1", snapshotId: "s1" });
     await destroyTaskWorkspace(ws);
     await expect(fs.access(ws.root)).rejects.toThrow();
+  });
+});
+
+describe("symlinked reads", () => {
+  it("does not materialize a link whose target is outside the workspace", async () => {
+    const canonicalDir = await canonical({ "src/a.ts": "inside\n" });
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-outside-"));
+    dirs.push(outside);
+    await fs.writeFile(path.join(outside, "secret.txt"), "SECRET", "utf-8");
+    await fs.symlink(path.join(outside, "secret.txt"), path.join(canonicalDir, "src", "leak.ts"));
+
+    const ws = await createTaskWorkspace(canonicalDir, {
+      unitKey: "u", reads: ["src/**"], writes: [], owns: [], outputs: [],
+    }, { invocationId: "inv", snapshotId: "snap" });
+    try {
+      // The declaration said src/**. Following the link would hand the worker
+      // bytes from outside the workspace under a name that looks declared.
+      await expect(fs.readFile(path.join(ws.root, "src", "leak.ts"), "utf-8")).rejects.toThrow();
+      expect(await fs.readFile(path.join(ws.root, "src", "a.ts"), "utf-8")).toBe("inside\n");
+      expect([...ws.baseline.keys()]).toEqual(["src/a.ts"]);
+    } finally {
+      await destroyTaskWorkspace(ws);
+    }
+  });
+
+  it("materializes a link that stays inside the workspace", async () => {
+    const canonicalDir = await canonical({ "src/a.ts": "inside\n" });
+    await fs.symlink(path.join(canonicalDir, "src", "a.ts"), path.join(canonicalDir, "src", "alias.ts"));
+    const ws = await createTaskWorkspace(canonicalDir, {
+      unitKey: "u", reads: ["src/**"], writes: [], owns: [], outputs: [],
+    }, { invocationId: "inv", snapshotId: "snap" });
+    try {
+      expect(await fs.readFile(path.join(ws.root, "src", "alias.ts"), "utf-8")).toBe("inside\n");
+    } finally {
+      await destroyTaskWorkspace(ws);
+    }
   });
 });

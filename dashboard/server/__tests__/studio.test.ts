@@ -12,6 +12,7 @@ project:
   id: studio-fixture
   attached_agents: [architect]
 workflow:
+  ir_version: 2
   stages:
     - id: analyze
       owner: architect
@@ -46,7 +47,7 @@ describe("studio preflight", () => {
     const dir = await workspace();
     // A stage without an id cannot be addressed by state, retry, or approval,
     // so the schema rejects it outright.
-    const result = await preflightManifest("version: 1\nproject:\n  id: ok\nworkflow:\n  stages:\n    - owner: architect\n", dir);
+    const result = await preflightManifest("version: 1\nproject:\n  id: ok\nworkflow:\n  ir_version: 2\n  stages:\n    - owner: architect\n", dir);
     expect(result.valid).toBe(false);
     expect(result.diagnostics.some((item) => item.severity === "error")).toBe(true);
     expect(result.diagnostics[0].path).toBeTruthy();
@@ -59,6 +60,7 @@ describe("studio preflight", () => {
 project:
   id: studio-fixture
 workflow:
+  ir_version: 2
   stages:
     - id: publish
       owner: architect
@@ -80,7 +82,7 @@ describe("studio save", () => {
 
   it("refuses to write an invalid manifest", async () => {
     const dir = await workspace();
-    await expect(saveManifest("version: 1\nproject:\n  id: ok\nworkflow:\n  stages:\n    - owner: architect\n", { confirmed: true }, dir)).rejects.toMatchObject({ statusCode: 422 });
+    await expect(saveManifest("version: 1\nproject:\n  id: ok\nworkflow:\n  ir_version: 2\n  stages:\n    - owner: architect\n", { confirmed: true }, dir)).rejects.toMatchObject({ statusCode: 422 });
     // The file on disk is untouched.
     expect(await fs.readFile(path.join(dir, "malaclaw.yaml"), "utf8")).toBe(VALID);
   });

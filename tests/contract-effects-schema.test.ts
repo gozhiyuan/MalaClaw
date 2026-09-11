@@ -62,6 +62,9 @@ describe("IR v2 effect declarations", () => {
                      target: 0.9, tolerance: 0.000001, direction: "maximize" }],
       must_preserve: [{ kind: "metric", metric: "row_validity", scope_key: "", operator: "at_least",
                         target: 1, tolerance: 0, direction: "maximize" }],
+      // Required alongside must_preserve: a unit that can break an invariant
+      // must say who may put it back.
+      corrective_capability: "restore_rows",
     }]);
     const stage = wf.stages[0] as { acceptance: Array<{ scope_key: string; tolerance: number }> };
     expect(stage.acceptance[0].scope_key).toBe("module-a");
@@ -102,8 +105,17 @@ describe("IR v2 effect declarations", () => {
   it("keeps must_preserve metric-only", () => {
     expect(() => v2([{
       id: "repair", owner: "eng", kind: "mutation", owns: ["src/**"],
+      corrective_capability: "restore_rows",
       must_preserve: [{ kind: "verification", verification_id: "x", scope_key: "" }],
     }])).toThrow();
+  });
+
+  it("requires a corrective capability wherever an invariant is protected", () => {
+    expect(() => v2([{
+      id: "repair", owner: "eng", kind: "mutation", owns: ["src/**"],
+      must_preserve: [{ kind: "metric", metric: "row_validity", scope_key: "", operator: "at_least",
+                        target: 1, tolerance: 0, direction: "maximize" }],
+    }])).toThrow(/corrective_capability/);
   });
 
   it("declares the observation store rather than hardcoding one", () => {

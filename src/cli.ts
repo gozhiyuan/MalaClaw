@@ -89,9 +89,22 @@ flow
   .command("repair-block <blockId>")
   .description("Dispatch only the declared corrective action for a standing block")
   .requiredOption("--capability <name>", "Corrective capability the block declared")
-  .action(async (blockId, opts) => {
+  .option("--accept-rebased-evaluator",
+    "Accept a fresh measurement from a different evaluator than the one that raised the block")
+  .action(async (blockId, opts: { capability: string; acceptRebasedEvaluator?: boolean }) => {
     const { runFlowRepairBlockCommand } = await import("./commands/flow.js");
-    await runFlowRepairBlockCommand(blockId, opts.capability);
+    await runFlowRepairBlockCommand(blockId, opts.capability,
+      { acceptRebasedEvaluator: opts.acceptRebasedEvaluator });
+  });
+
+flow
+  .command("resolve-block <blockId>")
+  .description("Record an operator's resolution of a block no capability can repair")
+  .requiredOption("--resolution <text>", "What was actually done, recorded in the block's history")
+  .option("--force", "Clear even though the protected measurements are not yet satisfied")
+  .action(async (blockId, opts: { resolution: string; force?: boolean }) => {
+    const { runFlowResolveBlockCommand } = await import("./commands/flow.js");
+    await runFlowResolveBlockCommand(blockId, opts.resolution, { force: opts.force });
   });
 
 flow

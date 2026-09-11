@@ -33,9 +33,22 @@ export type StopEvaluation = {
 export async function evaluateStopCondition(
   workspaceDir: string,
   expression: string,
+  /** Values the engine has already ingested this run, keyed by metric.
+   *
+   * Consulted FIRST. A stop condition that can only read a file the domain
+   * layer writes cannot see the observation store the kernel owns, so a loop
+   * measured through `writes_observations` ran to its round cap with the
+   * engine holding the very number the condition asks about. The file remains
+   * the fallback, so v1 manifests keep working unchanged. */
+  observed?: Record<string, number>,
 ): Promise<StopEvaluation> {
   const condition = parseStopCondition(expression);
   if (!condition) return { met: false };
+
+  const ingested = observed?.[condition.metric];
+  if (typeof ingested === "number" && !Number.isNaN(ingested)) {
+    return { met: compare(condition, ingested), current: ingested };
+  }
 
   let metrics: Record<string, unknown>;
   try {
@@ -48,12 +61,13 @@ export async function evaluateStopCondition(
   const value = metrics[condition.metric];
   if (typeof value !== "number" || Number.isNaN(value)) return { met: false };
 
-  const met =
-    condition.op === ">=" ? value >= condition.threshold :
+  return { met: compare(condition, value), current: value };
+}
+
+function compare(condition: { op: string; threshold: number }, value: number): boolean {
+  return condition.op === ">=" ? value >= condition.threshold :
     condition.op === ">" ? value > condition.threshold :
     condition.op === "<=" ? value <= condition.threshold :
     condition.op === "<" ? value < condition.threshold :
     value === condition.threshold;
-
-  return { met, current: value };
 }

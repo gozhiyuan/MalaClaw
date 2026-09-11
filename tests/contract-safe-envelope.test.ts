@@ -25,3 +25,38 @@ describe("envelope path containment", () => {
       .toBe(path.resolve("/tmp/ws/reports/m.json"));
   });
 });
+
+describe("symlinked envelopes", () => {
+  it("refuses an in-workspace name whose target is outside", async () => {
+    const fsp = await import("node:fs/promises");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const root = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "malaclaw-link-"));
+    const outside = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "malaclaw-out-"));
+    try {
+      await fsp.writeFile(nodePath.join(outside, "secret.json"), "{}", "utf-8");
+      await fsp.symlink(nodePath.join(outside, "secret.json"), nodePath.join(root, "envelope.json"));
+      // A lexical check passes this: the NAME is inside the root. What gets
+      // read is the target.
+      expect(() => resolveInside(root, "envelope.json", "envelope")).toThrow(/outside|link/);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+      await fsp.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a link that stays inside the root", async () => {
+    const fsp = await import("node:fs/promises");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const root = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "malaclaw-link2-"));
+    try {
+      await fsp.mkdir(nodePath.join(root, "reports"), { recursive: true });
+      await fsp.writeFile(nodePath.join(root, "reports", "real.json"), "{}", "utf-8");
+      await fsp.symlink(nodePath.join(root, "reports", "real.json"), nodePath.join(root, "envelope.json"));
+      expect(() => resolveInside(root, "envelope.json", "envelope")).not.toThrow();
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+});

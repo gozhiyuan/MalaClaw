@@ -37,9 +37,13 @@ const COUNTS: ReadonlySet<ContractOutcome> = new Set<ContractOutcome>([
   "partially_improved_with_regression", "strategy_exhausted",
 ]);
 
+/** `before` and `after` are optional because a measurement that was never
+ * taken has no value. Substituting zero for it invented a progress history:
+ * an unmeasured objective looked like one sitting at zero, and the next
+ * attempt looked like an improvement from it. */
 export function recordAttempt(
   state: StagnationState, objective: string, fingerprint: string,
-  outcome: ContractOutcome, before: number, after: number,
+  outcome: ContractOutcome, before: number | undefined, after: number | undefined,
 ): { state: StagnationState; progress: ObjectiveProgress } {
   const held = state[objective] ?? ObjectiveProgress.parse({ objective });
   if (!COUNTS.has(outcome)) return { state, progress: held };
@@ -47,7 +51,7 @@ export function recordAttempt(
   const progress = ObjectiveProgress.parse({
     objective,
     before: held.before ?? before,
-    after,
+    after: after ?? held.after,
     consecutive_unmet: advanced ? 0 : held.consecutive_unmet + 1,
     strategies_attempted: held.strategies_attempted.includes(fingerprint)
       ? held.strategies_attempted : [...held.strategies_attempted, fingerprint],
@@ -55,6 +59,14 @@ export function recordAttempt(
   return { state: { ...state, [objective]: progress }, progress };
 }
 
+/** A strategy is "repeated" only when it was already tried AND the objective
+ * did not move. Firing on the fingerprint alone rejected the second attempt of
+ * a strategy that was working, which made `improved -> retry` unreachable: the
+ * kernel would say "keep going" and then refuse the next attempt. An advancing
+ * attempt resets consecutive_unmet, so that counter is the record of whether
+ * the objective actually changed. */
 export function isRepeatedStrategy(state: StagnationState, objective: string, fingerprint: string): boolean {
-  return (state[objective]?.strategies_attempted ?? []).includes(fingerprint);
+  const held = state[objective];
+  if (!held?.strategies_attempted.includes(fingerprint)) return false;
+  return held.consecutive_unmet > 0;
 }

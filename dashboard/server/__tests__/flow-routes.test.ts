@@ -64,6 +64,7 @@ beforeAll(async () => {
       "  id: flow-fixture",
       "  name: flow-fixture",
       "workflow:",
+      "  ir_version: 2",
       "  tool_catalog:",
       "    - id: expand_research",
       "      owner: researcher",

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 /** Resolves a declared envelope path inside a root, refusing to escape it.
@@ -10,12 +11,33 @@ import path from "node:path";
  *
  * `path.resolve` rather than `path.join`, because join happily produces a path
  * outside the root and only resolve gives an absolute form the prefix check
- * can be trusted on. */
+ * can be trusted on.
+ *
+ * The check is repeated against the REAL path, because a lexical check alone
+ * passes a symlink whose name sits inside the root and whose target does not —
+ * and it is the target that gets read. */
 export function resolveInside(root: string, rel: string, what: string): string {
   const base = path.resolve(root);
   const candidate = path.resolve(base, rel);
   if (candidate !== base && !candidate.startsWith(`${base}${path.sep}`)) {
     throw new Error(`${what} "${rel}" escapes ${base}`);
+  }
+  // Only ENOENT means "not created yet", and only that is safe to let through
+  // on its lexical containment alone. EACCES, ELOOP and friends mean we could
+  // not LOOK — which is not the same as looking and finding nothing, and
+  // treating them alike is a containment check that fails open exactly when
+  // something is wrong.
+  let real: string;
+  try {
+    real = fs.realpathSync(candidate);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return candidate;
+    throw new Error(`${what} "${rel}" could not be resolved (${code ?? String(error)}), so it cannot be trusted`);
+  }
+  const realBase = fs.realpathSync(base);
+  if (real !== realBase && !real.startsWith(`${realBase}${path.sep}`)) {
+    throw new Error(`${what} "${rel}" resolves through a link to ${real}, outside ${realBase}`);
   }
   return candidate;
 }

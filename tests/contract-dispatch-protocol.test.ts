@@ -145,6 +145,21 @@ describe("dispatch protocol", () => {
     expect(affordable({ model_calls: 3, renders: 0 }, wf.run_limits!)).toBe(true);
   });
 
+  it("charges an estimate against what the run has already spent", () => {
+    const limits = { max_model_calls: 10, max_renders: 4 };
+    // Individually affordable, and affordable again, and again — which is how
+    // ten rounds of three calls each spent thirty against a ceiling of ten
+    // while every single check passed.
+    expect(affordable({ model_calls: 3, renders: 1 }, limits, { model_calls: 0, renders: 0 })).toBe(true);
+    expect(affordable({ model_calls: 3, renders: 1 }, limits, { model_calls: 6, renders: 2 })).toBe(true);
+    expect(affordable({ model_calls: 3, renders: 1 }, limits, { model_calls: 9, renders: 3 })).toBe(false);
+    // The renders ceiling binds independently of the calls ceiling.
+    expect(affordable({ model_calls: 1, renders: 2 }, limits, { model_calls: 0, renders: 3 })).toBe(false);
+    // Omitting consumption keeps the old meaning, so a caller that has nothing
+    // to report is not charged for a run it never made.
+    expect(affordable({ model_calls: 10, renders: 4 }, limits)).toBe(true);
+  });
+
   it("treats an absent limit as unbounded rather than zero", () => {
     const wf = WorkflowDef.parse({ ir_version: 2, run_limits: {}, stages: [{ id: "a", owner: "x" }] });
     expect(affordable({ model_calls: 99, renders: 9 }, wf.run_limits!)).toBe(true);

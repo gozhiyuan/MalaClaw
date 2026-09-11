@@ -4,6 +4,15 @@ import { parseStopCondition } from "./stop-condition.js";
 export type WorkflowValidationResult = {
   errors: string[];
   warnings: string[];
+  /** Units that promise artifacts and declare no effects.
+   *
+   * A channel of its own rather than a warning, because it is a MIGRATION
+   * measure: it is expected to be non-empty for a workflow that has not
+   * finished declaring its envelopes, and folding it into the general warnings
+   * would drown the ones that mean something is wrong right now. A workflow
+   * that sets `require_declared_effects` gets these as errors instead, which is
+   * how the migration is finished and kept finished. */
+  underspecified: string[];
 };
 
 function escapeRegex(s: string): string {
@@ -33,7 +42,29 @@ type WorkUnit = {
   enabled: boolean;
   skippable: boolean;
   disabledReason?: string;
+  /** Does it promise artifacts, and does it admit to producing them? A unit
+   * that answers yes and no is one the engine runs unisolated while its own
+   * manifest says it changes the workspace. */
+  producesArtifacts?: boolean;
+  declaresEffects?: boolean;
 };
+
+/** As the ENGINE decides it, not as a reader would guess: `kind`, `owns` or
+ * `writes`. Kept beside the engine's own rule deliberately — two definitions of
+ * "has effects" is how a unit ends up isolated by one and not the other. */
+function declaredEffects(unit: {
+  kind?: string; owns?: string[]; writes?: string[];
+}): boolean {
+  // `kind` defaults to "plain", which is precisely the value that declares
+  // NOTHING — so testing for its presence would mark every unit as declared and
+  // this check would never fire.
+  return unit.kind === "mutation" || unit.kind === "measurement"
+    || (unit.owns?.length ?? 0) > 0 || (unit.writes?.length ?? 0) > 0;
+}
+
+function concreteArtifacts(outputs: readonly string[]): boolean {
+  return outputs.some((output) => !output.includes("*") && !output.includes("{{"));
+}
 
 /** Flatten a stage into ordered work units. Foreach steps keep their declared
  *  order, so within an item pipeline earlier steps' outputs count as produced
@@ -86,6 +117,8 @@ function toWorkUnits(stage: WorkflowStage, prefix?: string): WorkUnit[] {
       inputs: step.inputs,
       outputs: step.outputs,
       modelTier: step.model_tier,
+      producesArtifacts: concreteArtifacts(step.outputs),
+      declaresEffects: declaredEffects(step),
       enabled: stage.enabled && step.enabled,
       skippable: stage.skippable || step.skippable,
       disabledReason: !stage.enabled ? stage.disabled_reason : step.disabled_reason,
@@ -108,6 +141,8 @@ function toWorkUnits(stage: WorkflowStage, prefix?: string): WorkUnit[] {
     inputs: stage.inputs,
     outputs: stage.outputs,
     modelTier: stage.model_tier,
+    producesArtifacts: concreteArtifacts(stage.outputs),
+    declaresEffects: declaredEffects(stage),
     enabled: stage.enabled,
     skippable: stage.skippable,
     disabledReason: stage.disabled_reason,
@@ -131,6 +166,7 @@ export function validateWorkflowSemantics(
 ): WorkflowValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
+  const underspecified: string[] = [];
   // Seed with user/environment-provided artifacts so they never trigger warnings.
   const producedOutputs: string[] = [...workflow.external_inputs];
   const disabledOutputs: string[] = [];
@@ -154,6 +190,19 @@ export function validateWorkflowSemantics(
         errors.push(
           `Stage "${unit.label}": owner "${unit.owner}" is not an agent in any selected team or attached agent`,
         );
+      }
+      // A unit that promises artifacts and declares no effects is saying two
+      // contradictory things, and the engine believes the quieter one: with no
+      // `kind`, `owns` or `writes` it runs straight in the canonical workspace,
+      // with no isolated copy, no diff validation, and no way to notice a write
+      // it never declared. Reported always, so the gap is countable; fatal only
+      // when the workflow has declared it has finished migrating.
+      if (unit.producesArtifacts && !unit.declaresEffects) {
+        const message =
+          `Stage "${unit.label}": declares outputs but no kind/owns/writes, so it runs ` +
+          `unisolated and its undeclared writes cannot be detected`;
+        underspecified.push(message);
+        if (workflow.require_declared_effects) errors.push(message);
       }
       if (unit.modelTier && !(workflow.model_tiers && unit.modelTier in workflow.model_tiers)) {
         errors.push(
@@ -181,7 +230,7 @@ export function validateWorkflowSemantics(
     }
   }
 
-  return { errors, warnings };
+  return { errors, warnings, underspecified };
 }
 
 export const SUPPORTED_IR_VERSION = 2;

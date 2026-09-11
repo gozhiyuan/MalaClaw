@@ -21,6 +21,7 @@
       "inputs/brief.md"
     ],
     "observation_store": ".malaclaw/observations",
+    "verifiers": [],
     "max_parallel": 3,
     "runtime_policy": {
       "primary": "dry-run",

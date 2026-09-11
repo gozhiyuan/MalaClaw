@@ -1,3 +1,6 @@
+import sdkPath from "node:path";
+import { fileURLToPath } from "node:url";
+
 /**
  * MalaClaw authoring SDK.
  *
@@ -68,3 +71,48 @@ export type {
   StepInput,
   WorkflowInput,
 } from "./types.js";
+
+/** The wire-contract surface, exported so a domain layer validates its compiled
+ * criteria and emitted envelopes against the ENGINE's schemas and arithmetic
+ * rather than against a second copy of them. Two implementations of one
+ * contract is how the two repositories drift apart while both pass their own
+ * tests. */
+export { Criterion, MustImprove, MetricCriterion, VerificationCriterion } from "../lib/schema.js";
+export { MeasurementEnvelope } from "../lib/workflow/measurements.js";
+export { satisfies, closedGapFraction, absoluteProgress, evaluateContract } from "../lib/workflow/acceptance.js";
+/** The kernel's own input-digest arithmetic, exported so a domain measurement
+ * identifies its inputs the way the engine does. Hashing declared paths with
+ * `readFile` treats a directory as absent, which is exactly how a digest over
+ * `chapters/` stopped moving when the chapters did. */
+export { declaredReadsDigest } from "../lib/workflow/engine.js";
+export { matchesEnvelope } from "../lib/schema.js";
+export { ContractOutcome, ExecutionOutcome, contractAction, executionAction } from "../lib/workflow/outcomes.js";
+
+/** The dispatch protocol, exported so a domain layer returns exactly what the
+ * kernel can parse.
+ *
+ * `MaterializationResult` is the union of both legitimate answers: work this
+ * engine can run, or a blocker only an operator can clear. A domain layer that
+ * declared `Promise<ActionInstance>` and returned a blocker would type-check on
+ * its own and fail at the boundary. */
+export {
+  ActionInstance, OperatorRequiredBlocker, MaterializationResult,
+  PreDispatchVerdict, CostEstimate, affordable,
+  parseActionInstance, parseMaterializationResult,
+  // The corrective loop's two other wire types. `DiagnosisResult` is what the
+  // kernel PARSES and dispatches on, so a domain diagnosis schema that drifts
+  // from it produces a decision the engine will refuse; `AttemptOutcome` is
+  // what the kernel hands back after judging, so the domain's attempt ledger
+  // records what actually happened rather than what was attempted.
+  DiagnosisResult, DIAGNOSIS_DECISIONS, AttemptOutcome, outsideEnvelope,
+} from "../lib/workflow/dispatch-protocol.js";
+
+/** Absolute path to the shipped conformance corpus.
+ *
+ * Resolved from this module's own location, so it works from `dist/` in an
+ * installed package: a source-tree path resolves to nothing once MalaClaw is a
+ * dependency, which is exactly how the consumer ends up testing against its own
+ * copy of the fixtures instead of the shipped ones. */
+export function wireContractFixtureDir(version = "v1"): string {
+  return sdkPath.join(fileURLToPath(new URL("../../fixtures/wire-contract", import.meta.url)), version);
+}

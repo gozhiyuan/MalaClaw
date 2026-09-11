@@ -20,6 +20,7 @@ beforeAll(async () => {
     "project:",
     `  id: ${RUN_ID}`,
     "workflow:",
+    "  ir_version: 2",
     "  stages:",
     "    - id: build",
     "      owner: pm",

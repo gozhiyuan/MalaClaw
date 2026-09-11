@@ -1,0 +1,52 @@
+[
+  {
+    "file": "src/sdk/define-module.ts",
+    "terms": [
+      "citation"
+    ],
+    "reason": "A doc-comment example of a module id. The SDK never reads the string.",
+    "occurrences": [
+      "/** Stable module identity, e.g. \"citation-audit\". */"
+    ]
+  },
+  {
+    "file": "src/lib/workflow/verifications.ts",
+    "terms": [
+      "manuscript"
+    ],
+    "reason": "Illustrates A -> B -> A staleness in a comment. Two unrelated examples are given so neither reads as the domain.",
+    "occurrences": [
+      "* Inputs move A \u2192 B \u2192 A: a manuscript is edited and reverted, a template is"
+    ]
+  },
+  {
+    "file": "src/lib/workflow/validator-types.ts",
+    "terms": [
+      "chapter"
+    ],
+    "reason": "A sample validator finding in a doc comment, showing the shape of a structured code/message pair.",
+    "occurrences": [
+      "*   {\"code\":\"missing_evidence_locator\",\"message\":\"chapter-2 cites source-17 without an exact locator\","
+    ]
+  },
+  {
+    "file": "src/lib/workflow/engine.ts",
+    "terms": [
+      "chapter"
+    ],
+    "reason": "An example item id inside a foreach error message, so an author sees the shape the artifact must have.",
+    "occurrences": [
+      "`e.g. \"chapter-001\"). Stage \"${stage.id}\" creates one work item per id \u2014 without them it cannot run. ` +"
+    ]
+  },
+  {
+    "file": "src/lib/workflow/runtimes/dry-run.ts",
+    "terms": [
+      "chapter"
+    ],
+    "reason": "Simulated fan-out items produced by the dry-run runtime so a --simulate run expands a foreach stage.",
+    "occurrences": [
+      "chapters: [{ id: \"chapter-1\" }, { id: \"chapter-2\" }],"
+    ]
+  }
+]

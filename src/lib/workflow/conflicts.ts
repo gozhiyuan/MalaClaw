@@ -29,6 +29,18 @@ export function envelopesOverlap(a: string[], b: string[]): boolean {
   return false;
 }
 
+/** Everything a unit may change: its declared writes AND its ownership
+ * envelope.
+ *
+ * `owns` alone is not the write set. The schema only requires writes to sit
+ * inside `owns` when an envelope is declared at all, so a mutation may declare
+ * `writes: [shared.json]` and no `owns` — and comparing envelopes alone then
+ * reported no conflict between two units writing the same file, which is
+ * exactly the race this graph exists to prevent. */
+function writeEnvelope(unit: ConflictUnit): string[] {
+  return [...unit.owns, ...unit.writes];
+}
+
 /** Prevention, not detection. Hashing afterward proves two workers raced; it
  * does not stop them.
  *
@@ -42,10 +54,12 @@ export function conflictGraph(units: ConflictUnit[]): Map<string, Set<string>> {
     for (let j = i + 1; j < units.length; j += 1) {
       const left = units[i]!;
       const right = units[j]!;
+      const leftWrites = writeEnvelope(left);
+      const rightWrites = writeEnvelope(right);
       const conflicts =
-        envelopesOverlap(left.owns, right.owns)
-        || envelopesOverlap(left.owns, right.reads)
-        || envelopesOverlap(right.owns, left.reads);
+        envelopesOverlap(leftWrites, rightWrites)
+        || envelopesOverlap(leftWrites, right.reads)
+        || envelopesOverlap(rightWrites, left.reads);
       if (!conflicts) continue;
       graph.get(left.id)!.add(right.id);
       graph.get(right.id)!.add(left.id);
@@ -79,8 +93,10 @@ export function exclusiveLeasePaths(units: ConflictUnit[]): string[] {
   const contended = new Set<string>();
   for (let i = 0; i < units.length; i += 1) {
     for (let j = i + 1; j < units.length; j += 1) {
-      for (const left of units[i]!.owns) {
-        for (const right of units[j]!.owns) {
+      // Same write set as the conflict graph: a path contended through a bare
+      // `writes` declaration still needs a lease to arbitrate it.
+      for (const left of writeEnvelope(units[i]!)) {
+        for (const right of writeEnvelope(units[j]!)) {
           if (!envelopesOverlap([left], [right])) continue;
           // The narrower declaration is the one a lease must name: it is the
           // actual contended path rather than the envelope containing it.

@@ -79,6 +79,40 @@
               "minLength": 1,
               "default": ".malaclaw/observations"
             },
+            "verifiers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": []
+            },
+            "verifier_command": {
+              "type": "object",
+              "properties": {
+                "cmd": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "args": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                }
+              },
+              "required": [
+                "cmd"
+              ],
+              "additionalProperties": false
+            },
+            "outcome_command": {
+              "$ref": "#/definitions/Manifest/properties/workflow/properties/verifier_command"
+            },
+            "require_declared_effects": {
+              "type": "boolean"
+            },
             "max_parallel": {
               "type": "integer",
               "minimum": 1,
@@ -335,24 +369,7 @@
                   "validator_commands": {
                     "type": "array",
                     "items": {
-                      "type": "object",
-                      "properties": {
-                        "cmd": {
-                          "type": "string",
-                          "minLength": 1
-                        },
-                        "args": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          },
-                          "default": []
-                        }
-                      },
-                      "required": [
-                        "cmd"
-                      ],
-                      "additionalProperties": false
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/verifier_command"
                     },
                     "default": []
                   },
@@ -432,7 +449,7 @@
                     "type": "string"
                   },
                   "command": {
-                    "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands/items"
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/verifier_command"
                   },
                   "kind": {
                     "type": "string",
@@ -479,6 +496,15 @@
                       "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
                     },
                     "default": []
+                  },
+                  "refresh_producers": {
+                    "type": "boolean"
+                  },
+                  "refresh_producer_outputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
+                    }
                   },
                   "acceptance": {
                     "type": "array",
@@ -610,6 +636,12 @@
                   "corrective_capability": {
                     "type": "string",
                     "minLength": 1
+                  },
+                  "on_diagnose": {
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
+                  },
+                  "diagnosis_output": {
+                    "$ref": "#/definitions/Manifest/properties/workflow/properties/external_inputs/items"
                   },
                   "max_invocations": {
                     "type": "integer",
@@ -853,6 +885,12 @@
                                       "evaluate_with": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/evaluate_with"
                                       },
+                                      "refresh_producers": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/refresh_producers"
+                                      },
+                                      "refresh_producer_outputs": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/refresh_producer_outputs"
+                                      },
                                       "acceptance": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/acceptance"
                                       },
@@ -864,6 +902,12 @@
                                       },
                                       "corrective_capability": {
                                         "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/corrective_capability"
+                                      },
+                                      "on_diagnose": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/on_diagnose"
+                                      },
+                                      "diagnosis_output": {
+                                        "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/diagnosis_output"
                                       }
                                     },
                                     "required": [
@@ -930,7 +974,7 @@
                                   "default": []
                                 },
                                 "materializer": {
-                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands/items"
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/verifier_command"
                                 },
                                 "verdict_inputs": {
                                   "type": "array",
@@ -940,7 +984,7 @@
                                   "default": []
                                 },
                                 "cost_probe": {
-                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/validator_commands/items"
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/verifier_command"
                                 },
                                 "on_diagnose": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/id"
@@ -1074,6 +1118,12 @@
                                 "evaluate_with": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/evaluate_with"
                                 },
+                                "refresh_producers": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/refresh_producers"
+                                },
+                                "refresh_producer_outputs": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/refresh_producer_outputs"
+                                },
                                 "acceptance": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/acceptance"
                                 },
@@ -1085,6 +1135,12 @@
                                 },
                                 "corrective_capability": {
                                   "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/corrective_capability"
+                                },
+                                "on_diagnose": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/on_diagnose"
+                                },
+                                "diagnosis_output": {
+                                  "$ref": "#/definitions/Manifest/properties/workflow/properties/tool_catalog/items/properties/diagnosis_output"
                                 },
                                 "type": {
                                   "type": "string",

@@ -323,6 +323,12 @@ export type MustImprove = z.infer<typeof MustImprove>;
  * pattern nobody reads carefully. */
 export function matchesEnvelope(pattern: string, filePath: string): boolean {
   if (pattern.endsWith("/**")) return filePath.startsWith(pattern.slice(0, -2));
+  // A pattern ending in a bare slash names a DIRECTORY, and no file is ever
+  // called `chapters/`. Matching it literally meant such a read copied nothing
+  // into the task workspace, and every evaluator reading that directory
+  // reported its metric unavailable from an empty copy — a workspace defect
+  // that looked exactly like an unmeasurable objective.
+  if (pattern.endsWith("/")) return filePath.startsWith(pattern);
   if (pattern.endsWith("/*")) {
     const prefix = pattern.slice(0, -1);
     return filePath.startsWith(prefix) && !filePath.slice(prefix.length).includes("/");
@@ -404,6 +410,14 @@ const workUnitFields = {
   writes_observations: z.array(z.string().min(1)).default([]),
   /** Measurement units that must run before this unit's contract is judged. */
   evaluate_with: z.array(workflowId).default([]),
+  /** Rebuild and rerun direct producers before this measurement.  Used for
+   * reductions of model judgments: a post-repair acquisition must reduce a
+   * newly produced review, never a pre-repair artifact. */
+  refresh_producers: z.boolean().optional(),
+  /** Exact raw artifacts whose producers must be refreshed before this
+   * measurement. Kept narrow so an acquisition does not revive unrelated
+   * optional inputs such as an adjudication record. */
+  refresh_producer_outputs: z.array(workspacePath).optional(),
   acceptance: z.array(Criterion).default([]),
   /** Metric objectives only: preservation is measured as a value that must not
    * regress, and a verification either passes or does not. */
@@ -415,6 +429,22 @@ const workUnitFields = {
    * undo this unit's work; inventing a name would produce a block nobody is
    * permitted to clear. */
   corrective_capability: z.string().min(1).optional(),
+  /** Stage to run when this unit's contract outcome maps to `diagnose`.
+   * Validated against declared stage ids. */
+  on_diagnose: workflowId.optional(),
+  /** Declared by a DIAGNOSING stage: where it writes the decision the kernel
+   * will act on.
+   *
+   * Its presence is the promise. A hook stage that declares this path must
+   * leave a parseable `DiagnosisResult` there, and an unreadable or invalid one
+   * becomes an operator block rather than a resume — because the alternative is
+   * carrying on with no idea whether the next attempt differs from the one that
+   * just failed. A hook that declares nothing here is an advisory corrective
+   * stage: it runs, it discharges the gate by succeeding, and it steers
+   * nothing. Making the promise explicit is what keeps "diagnosis chose a
+   * different strategy" from being indistinguishable from "diagnosis wrote a
+   * report nobody read". */
+  diagnosis_output: workspacePath.optional(),
 };
 
 /** Rejects effect declarations that contradict the unit's own kind.
@@ -424,6 +454,8 @@ const workUnitFields = {
 function checkEffects(unit: {
   id: string; kind: string; writes: string[]; owns: string[];
   writes_observations: string[];
+  must_preserve: unknown[];
+  corrective_capability?: string;
   /** Accepts either output form: this runs before normalizeOutputs. */
   outputs: ReadonlyArray<string | { path: string }>;
 }, ctx: z.RefinementCtx): void {
@@ -434,6 +466,15 @@ function checkEffects(unit: {
   if (unit.kind === "measurement" && (unit.writes.length > 0 || unit.owns.length > 0)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["writes"],
       message: `a measurement unit may not declare writes or an owns envelope; ${unit.id} would change what it observes` });
+  }
+  // A unit that protects an invariant can break it, and a broken invariant
+  // blocks the workspace. Someone has to be authorized to put it back, and the
+  // kernel must not invent that name: a made-up capability produces a block
+  // nobody is permitted to clear. Refused here rather than mid-run.
+  if (unit.must_preserve.length > 0 && !unit.corrective_capability) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["corrective_capability"],
+      message: `${unit.id} declares must_preserve but no corrective_capability; ` +
+        `a block it raises could never be corrected` });
   }
   if (unit.owns.length === 0) return;
   const outputs = unit.outputs.map((output) => typeof output === "string" ? output : output.path);
@@ -655,6 +696,48 @@ export const WorkflowDef = z
     /** Where the engine keeps observations and verification results. Declared
      * rather than hardcoded so a workspace can relocate it. */
     observation_store: z.string().min(1).default(".malaclaw/observations"),
+    /** Verification ids the domain layer can actually run.
+     *
+     * Declared by the workflow, not inferred from the criteria that reference
+     * them: deriving the set from its own consumers makes every requested
+     * verifier automatically known, so an unregistered one is undetectable and
+     * its criterion could never be satisfied. */
+    verifiers: z.array(z.string().min(1)).default([]),
+    /** The command that ANSWERS verification requests.
+     *
+     * The kernel issues a request after an attempt's effects are applied, but
+     * it never verifies anything itself — it does not know what any of these
+     * ids mean. This command does. The kernel appends
+     * `--request <abs> --output <abs>` exactly as it does for a materializer,
+     * and ingests the returned envelope. Without it, every verification
+     * criterion stays pending forever and the units carrying them report
+     * `measurement_failed` on a repair that may well have worked. */
+    verifier_command: WorkflowCommand.optional(),
+    /** The command told how each dispatched attempt was JUDGED.
+     *
+     * The kernel appends `--record <abs>` and runs it once per judged attempt.
+     * The domain layer owns the attempt ledger a diagnosis reads — it is the
+     * only side that knows what a strategy fingerprint meant — but only the
+     * kernel knows the outcome. Without this channel every attempt stays
+     * recorded as `dispatched`, and the diagnosing unit is asked to pick a
+     * different strategy from a history in which nothing has failed yet. */
+    outcome_command: WorkflowCommand.optional(),
+    /** Refuse to run a unit that produces artifacts without declaring that it
+     * does.
+     *
+     * A unit with no `kind`, no `owns` and no `writes` has, as far as the
+     * kernel is concerned, no effects: it runs directly in the canonical
+     * workspace, with no isolated copy, no diff validation and no way to notice
+     * an undeclared write. A unit that also promises OUTPUTS is therefore
+     * saying two contradictory things, and the kernel believes the quieter one.
+     *
+     * Off by default because turning it on is a migration: every such unit
+     * needs an envelope wide enough for what its command really writes, and a
+     * read set wide enough to work from an isolated copy. Declaring the switch
+     * is what makes that migration finishable — a workflow can turn it on once
+     * and never regress — rather than a warning everyone learns to scroll
+     * past. `malaclaw flow validate` reports the offenders either way. */
+    require_declared_effects: z.boolean().optional(),
     // Global cap on concurrently running foreach items across the workflow.
     max_parallel: z.number().int().min(1).default(2),
     runtime_policy: RuntimePolicy.optional(),

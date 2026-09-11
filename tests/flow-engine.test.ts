@@ -124,7 +124,7 @@ describe("runFlow", () => {
     const receipt = JSON.parse(await fs.readFile(
       path.join(ws, ".malaclaw", "flow", "artifacts", "plan.json"), "utf-8",
     ));
-    expect(receipt).toMatchObject({ version: 1, producer_stage: "plan", producer_attempt: 1 });
+    expect(receipt).toMatchObject({ version: 2, producer_stage: "plan", producer_attempt: 1 });
     expect(receipt.outputs).toEqual([expect.objectContaining({ path: "plan.md" })]);
   });
 

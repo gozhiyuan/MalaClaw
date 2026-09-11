@@ -71,3 +71,26 @@ describe("conflict scheduling", () => {
     expect(joinSnapshotId([writeA, writeB], before)).toBe(joinSnapshotId([writeB, writeA], before));
   });
 });
+
+describe("declared writes count as writes", () => {
+  const bare = (id: string) => ({ id, kind: "mutation" as const, owns: [], writes: ["shared.json"], reads: [] });
+
+  it("conflicts two units writing the same path with no ownership envelope", () => {
+    // The schema permits `writes` without `owns`. Comparing envelopes alone
+    // reported no edge here, so both units were scheduled at once and raced
+    // for the same file.
+    const graph = conflictGraph([bare("a"), bare("b")]);
+    expect([...graph.get("a")!]).toEqual(["b"]);
+    expect([...graph.get("b")!]).toEqual(["a"]);
+    expect(schedulableBatches([bare("a"), bare("b")])).toEqual([["a"], ["b"]]);
+  });
+
+  it("conflicts a bare write against a reader of the same path", () => {
+    const reader = { id: "r", kind: "measurement" as const, owns: [], writes: [], reads: ["shared.json"] };
+    expect([...conflictGraph([bare("a"), reader]).get("a")!]).toEqual(["r"]);
+  });
+
+  it("names a path contended only through writes as needing an exclusive lease", () => {
+    expect(exclusiveLeasePaths([bare("a"), bare("b")])).toEqual(["shared.json"]);
+  });
+});

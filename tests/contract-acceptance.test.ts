@@ -116,6 +116,10 @@ describe("acceptance arithmetic", () => {
       Array<{ name: string; criterion: typeof coverage; before: number; after: number; expect: string }>;
     expect(fixtures.length).toBeGreaterThan(8);
     for (const fixture of fixtures) {
+      // Cases the SCHEMA must refuse are not arithmetic cases: there is no
+      // outcome to compare because the criterion never compiles.
+      // tests/contract-conformance.test.ts owns that half of the corpus.
+      if (fixture.expect === "rejected") continue;
       const outcome = evaluateContract({
         acceptance: [fixture.criterion],
         must_improve: [{ metric: fixture.criterion.metric, scope_key: fixture.criterion.scope_key,

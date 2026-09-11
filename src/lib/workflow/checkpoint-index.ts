@@ -1,3 +1,6 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { z } from "zod";
 import type { WorkflowDef, WorkflowStage } from "../schema.js";
 import type { FlowState } from "./state.js";
@@ -49,7 +52,23 @@ export const CheckpointIndex = z.object({
   version: z.literal(1),
   generatedAt: z.string().datetime(),
   workflowHash: z.string(),
+  /** Identity of this checkpoint build. Two index files with the same content
+   * are not the same checkpoint, and a resume has to be able to say which one
+   * it is reading — a timestamp alone ties. */
+  invocation_id: z.string().min(1),
   entries: z.array(CheckpointEntry).default([]),
+  /** Attempts that stopped without completing: paused for quota, cancelled,
+   * or lost to a crash. Kept apart from `entries`, which is the set of
+   * finished units a fork may carry — an unfinished unit's artifacts are not
+   * something to hand to a new workspace. Recovery reads these to decide
+   * whether the next run resumes an attempt or starts one. */
+  interrupted: z.array(z.object({
+    unitKey: z.string().min(1),
+    invocation_id: z.string().min(1),
+    input_digest: z.string().min(1),
+    idempotency_key: z.string().min(1).optional(),
+    at: z.string().datetime(),
+  }).strict()).default([]),
 }).strict();
 export type CheckpointIndex = z.infer<typeof CheckpointIndex>;
 
@@ -73,6 +92,38 @@ export function stageIdOf(unitKey: string): string {
   return cut === undefined ? unitKey : unitKey.slice(0, cut);
 }
 
+/** Which fan-out children of this unit finished, so a partial fan-out resumes
+ * only what is incomplete rather than re-running items already paid for.
+ *
+ * Children are keyed `stage.step[item]` — the separator is the dot. Matching
+ * `stage-` instead found nothing a real run produces, so every fan-out looked
+ * complete. */
+function fanoutProgressFor(unitKey: string, state: FlowState): Record<string, "pending" | "succeeded" | "failed"> {
+  const progress: Record<string, "pending" | "succeeded" | "failed"> = {};
+  for (const [key, child] of Object.entries(state.units)) {
+    if (key === unitKey || !key.startsWith(`${unitKey}.`)) continue;
+    progress[key] = child.status === "succeeded" ? "succeeded"
+      : child.status === "failed" ? "failed" : "pending";
+  }
+  return progress;
+}
+
+/** The part of a unit's runtime state a resume has to carry forward.
+ *
+ * Deliberately small and declared: enough to continue the unit, never a dump
+ * of engine internals a later version would have to keep honoring. */
+function workerStateOf(unit: FlowState["units"][string]): Record<string, unknown> | undefined {
+  const rounds = unit.rounds ?? 0;
+  if (unit.attempts === 0 && rounds === 0 && !unit.invocationId) return undefined;
+  return {
+    attempts: unit.attempts,
+    rounds,
+    ...(unit.invocationId ? { invocation_id: unit.invocationId } : {}),
+    ...(unit.actualModel ? { model: unit.actualModel } : {}),
+    ...(unit.lastOutcome ? { last_outcome: unit.lastOutcome } : {}),
+  };
+}
+
 export function buildCheckpointIndex(workflow: WorkflowDef, state: FlowState): CheckpointIndex {
   const outputsByStage = new Map(workflow.stages.map((stage) => [stage.id, declaredOutputs(stage)]));
 
@@ -89,13 +140,47 @@ export function buildCheckpointIndex(workflow: WorkflowDef, state: FlowState): C
       outputs: (outputsByStage.get(stageId) ?? []).filter(isConcrete),
       actualRuntime: unit.actualRuntime,
       actualModel: unit.actualModel,
+      // Recovery data, populated rather than defaulted. A checkpoint carrying
+      // only the old fields can say a unit finished but not what it finished
+      // ON, under which definition, or what it had already committed — so a
+      // resume cannot tell whether the ground moved underneath it.
+      //
+      // The digest is of the unit's INPUTS. An invocation id is random per
+      // attempt: it identifies the attempt, and comparing two of them can only
+      // ever say "a different attempt", never "different inputs".
+      input_digest: unit.inputDigest,
+      pin_digest: state.pinDigest,
+      effect_journal: unit.committedEffects ?? [],
+      fanout_progress: fanoutProgressFor(unitKey, state),
+      // What a resumed attempt needs to rejoin work already paid for, rather
+      // than reissuing it.
+      worker_state: workerStateOf(unit),
+      provider_continuation: unit.remoteJob?.jobId,
+      // Allocated by the engine when the unit completed, so it is stable
+      // across index builds. Numbering entries as they are emitted renumbered
+      // every unit whenever the set of finished units changed.
+      sequence: unit.completedSequence ?? 0,
     }));
   }
+
+  const interrupted = Object.entries(state.units)
+    .filter(([, unit]) => unit.status !== "succeeded" && unit.status !== "skipped"
+      && unit.invocationId !== undefined && unit.inputDigest !== undefined)
+    .map(([unitKey, unit]) => ({
+      unitKey,
+      invocation_id: unit.invocationId!,
+      input_digest: unit.inputDigest!,
+      ...(unit.idempotencyKey ? { idempotency_key: unit.idempotencyKey } : {}),
+      at: state.updatedAt ?? new Date().toISOString(),
+    }))
+    .sort((a, b) => a.unitKey.localeCompare(b.unitKey));
 
   return CheckpointIndex.parse({
     version: 1,
     generatedAt: new Date().toISOString(),
     workflowHash: state.workflowHash,
+    invocation_id: crypto.randomUUID(),
+    interrupted,
     entries: entries.sort((a, b) => a.unitKey.localeCompare(b.unitKey)),
   });
 }
@@ -136,4 +221,38 @@ export function artifactsToCarry(
     for (const output of entry.outputs) paths.add(output);
   }
   return [...paths].sort();
+}
+
+function indexPath(workspaceDir: string): string {
+  return path.join(workspaceDir, ".malaclaw", "flow", "checkpoints", "index.json");
+}
+
+/** Persists the index so the NEXT process can read it.
+ *
+ * Built only in memory, it could describe a fork but could tell a resume
+ * nothing: the decision to continue an attempt or start a new one has to
+ * survive the process that made the attempt. */
+export async function writeCheckpointIndex(
+  workspaceDir: string, workflow: WorkflowDef, state: FlowState,
+): Promise<CheckpointIndex> {
+  const index = buildCheckpointIndex(workflow, state);
+  const target = indexPath(workspaceDir);
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, `${JSON.stringify(index, null, 2)}\n`, "utf-8");
+  return index;
+}
+
+export async function readCheckpointIndex(workspaceDir: string): Promise<CheckpointIndex | null> {
+  const target = indexPath(workspaceDir);
+  let raw: string;
+  try {
+    raw = await fs.readFile(target, "utf-8");
+  } catch (error) {
+    // Absent means no checkpoint yet. Unreadable means we do not know, and
+    // reporting that as "no checkpoint" is how a resume restarts work that had
+    // already been paid for.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new Error(`cannot read the checkpoint index ${target}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+  }
+  return CheckpointIndex.parse(JSON.parse(raw));
 }

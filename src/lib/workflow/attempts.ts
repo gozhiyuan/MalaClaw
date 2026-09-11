@@ -35,6 +35,13 @@ export const AttemptTransition = z.object({
   intended_effects: z.array(z.string().min(1)).default([]),
   applied_effects: z.array(z.string().min(1)).default([]),
   detail: z.string().max(2_000).optional(),
+  /** Which PROCESS wrote this transition.
+   *
+   * Recovery is about what another process left behind: an entry this run
+   * wrote itself is history it already knows. An absent runner id is treated
+   * as foreign, because a journal written before the field existed came from
+   * a process this one cannot vouch for. */
+  runner_id: z.string().min(1).optional(),
   /** The exact observation records this attempt is judged against. Recorded so
    * a later reader sees the measurements the decision actually used, not
    * whatever the store holds when they look. */
@@ -44,6 +51,10 @@ export const AttemptTransition = z.object({
   }).strict().optional(),
 }).strict();
 export type AttemptTransition = z.infer<typeof AttemptTransition>;
+
+/** Identity of this process's engine. Allocated once per process, so two runs
+ * in one process share it and two processes never do. */
+export const RUNNER_ID = crypto.randomUUID();
 
 export const Claim = z.object({
   idempotency_key: z.string().min(1),
@@ -143,13 +154,23 @@ export async function reconcile(
   workspaceDir: string, unitKey: string,
 ): Promise<{ resumable: AttemptTransition[]; uncertain: AttemptTransition[] }> {
   const byInvocation = new Map<string, AttemptTransition>();
-  for (const entry of await readJournal(workspaceDir, unitKey)) byInvocation.set(entry.invocation_id, entry);
+  // Whether an invocation EVER applied effects, not merely whether its last
+  // entry says so. Effects are recorded on the `applied` transition; reading
+  // only the final entry, an attempt that applied its effects and then failed
+  // looked like one that had done nothing, and recovery offered to replay it
+  // from scratch on top of bytes already on disk.
+  const everApplied = new Set<string>();
+  for (const entry of await readJournal(workspaceDir, unitKey)) {
+    byInvocation.set(entry.invocation_id, entry);
+    if (entry.to === "applied" || entry.applied_effects.length > 0) everApplied.add(entry.invocation_id);
+  }
 
   const resumable: AttemptTransition[] = [];
   const uncertain: AttemptTransition[] = [];
   for (const entry of byInvocation.values()) {
     if (entry.to === "committed" || entry.to === "reconciled") continue;
-    if (entry.to === "dispatched" || entry.to === "uncertain" || entry.applied_effects.length > 0) {
+    if (entry.to === "dispatched" || entry.to === "uncertain"
+      || entry.applied_effects.length > 0 || everApplied.has(entry.invocation_id)) {
       uncertain.push(entry);
       continue;
     }

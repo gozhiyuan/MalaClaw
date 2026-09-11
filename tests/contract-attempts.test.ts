@@ -107,3 +107,23 @@ describe("attempt journal", () => {
     await expect(readJournal(dir, "repair")).rejects.toThrow(/malformed attempt journal/);
   });
 });
+
+describe("an attempt that applied effects is never merely resumable", () => {
+  it("classifies applied-then-failed as uncertain", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-recon-"));
+    try {
+      const base = { unit_key: "repair", idempotency_key: "k1", invocation_id: "inv-1",
+                     intended_effects: ["src/a.ts"] };
+      await appendTransition(dir, { ...base, to: "prepared", at: new Date().toISOString(), applied_effects: [] });
+      await appendTransition(dir, { ...base, to: "applied", at: new Date().toISOString(), applied_effects: ["src/a.ts"] });
+      // The terminal entry carries no effects, so reading only the last entry
+      // reported this attempt as having done nothing.
+      await appendTransition(dir, { ...base, to: "failed", at: new Date().toISOString(), applied_effects: [] });
+      const { resumable, uncertain } = await reconcile(dir, "repair");
+      expect(resumable).toEqual([]);
+      expect(uncertain.map((entry) => entry.to)).toEqual(["failed"]);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

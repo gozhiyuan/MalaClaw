@@ -16,7 +16,12 @@ def manifest(project_id: str, stages: Sequence[Mapping[str, Any]], *, attached_a
     value = {
         "version": 1,
         "project": {"id": project_id, **({"attached_agents": list(attached_agents)} if attached_agents else {})},
-        "workflow": {"stages": [dict(item) for item in stages], **workflow},
+        # The kernel refuses a manifest that does not say which IR it was
+        # written against: an unversioned one used to be read as v1, and under
+        # v2 that silence would let a workflow with no effect declarations run
+        # as though it had declared none deliberately. An explicit caller may
+        # still override it, which is how a migration test writes a v1.
+        "workflow": {"ir_version": 2, "stages": [dict(item) for item in stages], **workflow},
     }
     return validate_manifest(value)
 

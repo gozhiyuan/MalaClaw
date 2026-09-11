@@ -170,10 +170,20 @@ export async function readAllVerifications(
  * has since changed says nothing about the check as it exists now. */
 export async function verificationsFor(
   workspaceDir: string, storePath: string,
-  request: { verification_id: string; scope_key: string; input_digest: string; verifier_digest: string },
+  request: {
+    request_id?: string;
+    verification_id: string; scope_key: string; input_digest: string; verifier_digest: string;
+  },
 ): Promise<VerificationResult | null> {
   const matching = (await readAllVerifications(workspaceDir, storePath)).filter((record) =>
-    record.verification_id === request.verification_id
+    // The request THIS attempt issued, when the caller knows it. Two concurrent
+    // attempts over identical bytes and identical verifier code produce
+    // identical digests, so digest matching alone lets one attempt's answer
+    // satisfy the other's criterion — the answers are interchangeable only if
+    // the questions were, and "which attempt asked" is precisely what the
+    // request id records.
+    (request.request_id === undefined || record.request_id === request.request_id)
+    && record.verification_id === request.verification_id
     && record.scope_key === request.scope_key
     && record.input_digest === request.input_digest
     && record.verifier_digest === request.verifier_digest);

@@ -25,7 +25,7 @@ export async function resolveManifest(
 
   if (!manifest.workflow) return { project, workflowWarnings };
 
-  const { errors, warnings } = validateWorkflowSemantics(
+  const { errors, warnings, underspecified } = validateWorkflowSemantics(
     manifest.workflow,
     new Set(project.attachedAgents),
   );
@@ -33,5 +33,15 @@ export async function resolveManifest(
     throw new Error(`Workflow validation failed:\n${errors.map((error) => `  - ${error}`).join("\n")}`);
   }
   workflowWarnings.push(...warnings);
+  // Summarised rather than listed one line per unit: a workflow midway through
+  // declaring its envelopes has dozens, and fifty lines an operator scrolls
+  // past is the same as no line at all. The count is the number that matters,
+  // and `flow validate --verbose` prints them.
+  if (underspecified.length > 0) {
+    workflowWarnings.push(
+      `${underspecified.length} unit(s) declare outputs but no kind/owns/writes, so they run ` +
+      `unisolated and their undeclared writes cannot be detected; ` +
+      `set workflow.require_declared_effects once every one of them declares an envelope`);
+  }
   return { project, workflow: manifest.workflow, workflowWarnings };
 }

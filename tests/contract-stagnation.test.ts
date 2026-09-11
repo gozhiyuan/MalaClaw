@@ -50,6 +50,23 @@ describe("per-objective stagnation", () => {
     expect(isRepeatedStrategy(state, key, strategyFingerprint(key, "repair_module", "add_cases"))).toBe(false);
   });
 
+  it("allows a second attempt at a strategy that moved the objective", () => {
+    const key = objectiveKey(moduleA, [], []);
+    const fingerprint = strategyFingerprint(key, "repair_module", "rewrite_tests");
+    const { state } = recordAttempt({}, key, fingerprint, "improved", 0.5, 0.7);
+    // `improved` maps to `retry`. Rejecting the retry as a repeat would make
+    // that action unreachable and end a run that was making progress.
+    expect(isRepeatedStrategy(state, key, fingerprint)).toBe(false);
+  });
+
+  it("rejects the strategy once it stops moving the objective", () => {
+    const key = objectiveKey(moduleA, [], []);
+    const fingerprint = strategyFingerprint(key, "repair_module", "rewrite_tests");
+    const first = recordAttempt({}, key, fingerprint, "improved", 0.5, 0.7);
+    const second = recordAttempt(first.state, key, fingerprint, "unmet", 0.7, 0.7);
+    expect(isRepeatedStrategy(second.state, key, fingerprint)).toBe(true);
+  });
+
   it("does not count an infrastructure interruption as an attempted strategy", () => {
     const key = objectiveKey(moduleA, [], []);
     const fingerprint = strategyFingerprint(key, "repair_module", "rewrite_tests");

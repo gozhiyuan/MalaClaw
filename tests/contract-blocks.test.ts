@@ -4,9 +4,17 @@ import {
   authorizedCorrective, BlockedWorkspaceError,
 } from "../src/lib/workflow/blocks.js";
 
+/** A block a repair can actually clear: typed criteria, a stage that produces
+ * them, and a floor telling fresh evidence from stale. Anything less is
+ * operator-owned, which is the invariant exercised below. */
 const block = {
   id: "b1", outcome: "regressed" as const, unit_key: "repair", objective: "obj1",
   before: { "row_validity ": 1 }, after: { "row_validity ": 0.8 },
+  criteria: [{
+    kind: "metric" as const, metric: "row_validity", scope_key: "",
+    operator: "at_least" as const, target: 1, tolerance: 0, direction: "maximize" as const,
+  }],
+  measurement_stages: ["measure_rows"], observed_through: 0,
   changed_files: ["data/rows.csv"], created_at: "2026-09-01T12:00:00.000Z",
   corrective_capability: "restore_rows",
 };
@@ -31,6 +39,32 @@ describe("blocked workspace", () => {
     const state = raiseBlock({ blocks: [] }, block);
     expect(authorizedCorrective(state, "b1", "restore_rows")).toBe(true);
     expect(authorizedCorrective(state, "b1", "keep_going")).toBe(false);
+  });
+
+  it("gives a block no measurement can answer to an operator", () => {
+    // Reported and reproduced as a dead end: a block naming an automated
+    // capability while carrying nothing to measure was refused by
+    // `repair-block` (which sent the operator to `resolve-block --force`) and
+    // refused right back by `resolve-block` (because the capability was not
+    // `operator`). Neither command was wrong; the block was. Classifying it
+    // here, once, at the moment it is created, is what makes the contradiction
+    // unrepresentable.
+    for (const incomplete of [
+      { ...block, criteria: [] },
+      { ...block, measurement_stages: [] },
+      { ...block, observed_through: undefined },
+    ]) {
+      const raised = activeBlocks(raiseBlock({ blocks: [] }, incomplete))[0]!;
+      expect(raised.corrective_capability).toBe("operator");
+      expect(raised.unbindable).toBeTruthy();
+      expect(authorizedCorrective({ blocks: [raised] }, "b1", "restore_rows")).toBe(false);
+    }
+  });
+
+  it("leaves a block a repair CAN clear with its declared capability", () => {
+    const raised = activeBlocks(raiseBlock({ blocks: [] }, block))[0]!;
+    expect(raised.corrective_capability).toBe("restore_rows");
+    expect(raised.unbindable).toBeUndefined();
   });
 
   it("runs again once cleared, and keeps the block in history", () => {
@@ -81,4 +115,51 @@ describe("a blocked workspace refuses to run", () => {
       await fs.rm(ws, { recursive: true, force: true });
     }
   });
+});
+
+/** What a block is bound to at the moment it is raised.
+ *
+ * Both of these fail OPEN if they are got wrong, which is the dangerous
+ * direction: the block still appears, still stops the run, and still looks
+ * clearable — but what it would accept as proof is weaker than what the unit
+ * actually promised. */
+describe("binding a block to its contract", () => {
+  const criterion = (
+    operator: "at_least" | "at_most", target: number, tolerance = 0,
+  ) => ({
+    kind: "metric" as const, metric: "quality", scope_key: "", operator, target, tolerance,
+    direction: operator === "at_least" ? "maximize" as const : "minimize" as const,
+  });
+
+  it("keeps two constraints on one metric as two constraints", async () => {
+    // Deduplicating by metric and scope collapsed `>= 0.8` and `<= 0.95` into
+    // whichever was compiled first, so half of what the unit promised silently
+    // stopped being part of what the block requires.
+    const { blockClearance } = await import("../src/lib/workflow/blocks.js");
+    const raised = activeBlocks(raiseBlock({ blocks: [] }, {
+      ...block, criteria: [criterion("at_least", 0.8), criterion("at_most", 0.95)],
+      before: { "quality ": 0.9 }, after: { "quality ": 0.5 },
+      measured_by: { "quality ": "a".repeat(64) },
+    }))[0]!;
+    expect(raised.criteria).toHaveLength(2);
+
+    const observed = (value: number) => [{
+      metric: "quality", scope_key: "", value, sequence: 1,
+      evaluator_digest: "a".repeat(64),
+    }];
+    // Satisfies the lower bound and breaks the upper one. With one criterion
+    // recorded this cleared.
+    expect(blockClearance(raised, observed(0.99)).cleared).toBe(false);
+    expect(blockClearance(raised, observed(0.7)).cleared).toBe(false);
+    expect(blockClearance(raised, observed(0.9)).cleared).toBe(true);
+  });
+
+  it("keeps the same bound at two different tolerances", async () => {
+    const raised = activeBlocks(raiseBlock({ blocks: [] }, {
+      ...block, criteria: [criterion("at_least", 0.8, 0), criterion("at_least", 0.8, 0.1)],
+      before: { "quality ": 0.9 }, after: { "quality ": 0.5 },
+    }))[0]!;
+    expect(raised.criteria).toHaveLength(2);
+  });
+
 });

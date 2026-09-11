@@ -140,6 +140,7 @@ project:
   attached_agents:
     - automation
 workflow:
+  ir_version: 2
   external_inputs:
     - plan.mjs
     - work.mjs

@@ -103,3 +103,36 @@ describe("every runtime reports its outcome", () => {
     }
   });
 });
+
+describe("a stopped worker is actually stopped", () => {
+  it("does not resolve a timeout until the process has exited", async () => {
+    const { runSubprocess } = await import("../src/lib/workflow/runtimes/subprocess.js");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const fsp = await import("node:fs/promises");
+    const dir = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "malaclaw-kill-"));
+    const marker = nodePath.join(dir, "still-running.txt");
+    try {
+      // Ignores SIGTERM and keeps writing. Resolving on the signal alone would
+      // let the engine commit, release the lease and retry while this is still
+      // holding the workspace.
+      const script =
+        `process.on("SIGTERM", () => {});` +
+        `const fs = require("fs");` +
+        `setInterval(() => fs.appendFileSync(${JSON.stringify(marker)}, "x"), 5);`;
+      const result = await runSubprocess({
+        bin: process.execPath, args: ["-e", script], cwd: dir,
+        logPath: nodePath.join(dir, "log.txt"), timeoutMs: 300,
+      });
+      expect(result.timedOut).toBe(true);
+      const sizeAtResolve = await fsp.stat(marker).then((s) => s.size).catch(() => 0);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const sizeAfter = await fsp.stat(marker).then((s) => s.size).catch(() => 0);
+      // The process is gone by the time the promise settles, so nothing more
+      // is written after the engine regains control.
+      expect(sizeAfter).toBe(sizeAtResolve);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

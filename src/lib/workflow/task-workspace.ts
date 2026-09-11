@@ -32,6 +32,19 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+/** Does this path, followed all the way through, still land inside the
+ * workspace? A broken link resolves to nothing and is excluded: there is no
+ * content to materialize and no way to say where it would have pointed. */
+async function resolvesInside(candidate: string, base: string): Promise<boolean> {
+  try {
+    const real = await fs.realpath(candidate);
+    const realBase = await fs.realpath(base);
+    return real === realBase || real.startsWith(`${realBase}${path.sep}`);
+  } catch {
+    return false;
+  }
+}
+
 async function walk(dir: string, base: string): Promise<string[]> {
   let entries;
   try {
@@ -45,10 +58,25 @@ async function walk(dir: string, base: string): Promise<string[]> {
     const full = path.join(dir, entry.name);
     const rel = path.relative(base, full).split(path.sep).join("/");
     if (rel === ENGINE_STATE || rel.startsWith(`${ENGINE_STATE}/`)) continue;
+    // A symlink is a name here and a target somewhere else, and copyFile
+    // follows the target. Treated as an ordinary file, a link inside the
+    // workspace pulled outside content into the isolated copy — so the
+    // declaration said one thing and the worker read another. Containment is
+    // checked against the REAL path, exactly as it is for envelopes.
+    if (entry.isSymbolicLink() && !(await resolvesInside(full, base))) continue;
     if (entry.isDirectory()) found.push(...await walk(full, base));
     else found.push(rel);
   }
   return found;
+}
+
+/** Every file in the canonical workspace, excluding engine state.
+ *
+ * Exported so the attempt's input digest is computed over exactly the set the
+ * task workspace materializes: a digest taken over a different set than the
+ * one the worker sees is a digest of something the attempt never ran on. */
+export async function listWorkspaceFiles(canonicalDir: string): Promise<string[]> {
+  return (await walk(canonicalDir, canonicalDir)).sort();
 }
 
 /** A worker sees only what it declared. This is what makes undeclared reads
@@ -70,6 +98,97 @@ export async function createTaskWorkspace(
     baseline.set(rel, crypto.createHash("sha256").update(await fs.readFile(source)).digest("hex"));
   }
   return { root, unitKey: unit.unitKey, invocationId: opts.invocationId, snapshotId: opts.snapshotId, baseline };
+}
+
+/** Inject only the kernel-issued producer receipts into an isolated task.
+ *
+ * Engine state itself is intentionally never materialized: handing a worker
+ * state.json would expose mutable control-plane data.  Acquisitions do need a
+ * narrow, immutable-at-materialization proof of who produced a model artifact,
+ * so copy just the receipts and register their hashes in the diff baseline.
+ * Any worker attempt to alter one is therefore an undeclared write.
+ */
+export async function injectProducerReceipts(
+  canonicalDir: string, workspace: TaskWorkspace,
+  /** What the consuming unit DECLARED it reads. A receipt names the paths its
+   * producer read, and copying those in because the receipt says so hands a
+   * measurement artifacts it never declared — which is the one guarantee this
+   * whole mechanism exists to provide. */
+  declaredReads: readonly string[] = [],
+): Promise<void> {
+  const sourceDir = path.join(canonicalDir, ENGINE_STATE, "flow", "artifacts");
+  const names = await fs.readdir(sourceDir, { withFileTypes: true }).catch((error: unknown) => {
+    if (isMissing(error)) return [] as import("node:fs").Dirent[];
+    throw error;
+  });
+  const producerReads = new Set<string>();
+  const injectedReceipts: string[] = [];
+  for (const entry of names) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const source = path.join(sourceDir, entry.name);
+    const rel = `${ENGINE_STATE}/flow/artifacts/${entry.name}`;
+    const bytes = await fs.readFile(source);
+    // The receipt is kernel-authored, but do not trust it to be well-shaped
+    // just because it is JSON: malformed legacy artifacts are ignored here
+    // and rejected by the consumer's strict receipt parser.
+    let relevant = false;
+    try {
+      const parsed = JSON.parse(bytes.toString("utf-8")) as {
+        producer_reads?: unknown;
+        outputs?: unknown;
+      };
+      // A task needs receipts only for producers of artifacts it was actually
+      // given. Copying every receipt unions every producer's broad read set
+      // into an acquisition — including a different stage's
+      // reports/measurements.json — and makes the consumer's merged envelope
+      // look like an undeclared observation. Its raw producer output is
+      // already in this task's baseline, so it is an exact relevance key.
+      relevant = Array.isArray(parsed.outputs) && parsed.outputs.some((output) =>
+        output !== null && typeof output === "object"
+        && typeof (output as { path?: unknown }).path === "string"
+        && workspace.baseline.has((output as { path: string }).path));
+      if (relevant && Array.isArray(parsed.producer_reads)) {
+        for (const read of parsed.producer_reads) if (typeof read === "string") producerReads.add(read);
+      }
+    } catch { /* consumer reports an invalid relevant receipt */ }
+    if (!relevant) continue;
+    const target = path.join(workspace.root, rel);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, bytes);
+    workspace.baseline.set(rel, crypto.createHash("sha256").update(bytes).digest("hex"));
+    injectedReceipts.push(entry.name);
+  }
+  // Producer reads are NOT copied in on the receipt's say-so.
+  //
+  // A receipt naming `sources/**` would otherwise pull every source record into
+  // a measurement that declared none — the receipt is kernel-authored, but what
+  // it names is the PRODUCER's business, and trusting it here makes "a worker
+  // sees only what its unit declared" false for every unit that consumes one.
+  // A path the consumer already declared is copied by the ordinary read loop;
+  // anything else stays out, and the acquisition is told which paths it cannot
+  // verify so it can fail closed and name the missing declaration.
+  const undeclared = [...producerReads]
+    .filter((pattern) => !declaredReads.some((declared) => declared === pattern))
+    .sort();
+
+  // The index is deliberately present even when no producer has a receipt.
+  // Its presence tells a domain acquisition that it is inside a kernel task
+  // workspace and must fail closed rather than taking the legacy no-kernel
+  // compatibility path.
+  const indexRel = `${ENGINE_STATE}/flow/producer-receipts.json`;
+  const indexBytes = Buffer.from(`${JSON.stringify({
+    version: 1,
+    receipts: injectedReceipts.sort(),
+    // Paths a producer read that this unit did not declare. Present so an
+    // acquisition can say "I cannot verify this producer's inputs because my
+    // own manifest does not declare them" rather than silently verifying
+    // against bytes it was handed without asking.
+    undeclared_producer_reads: undeclared,
+  })}\n`, "utf-8");
+  const indexTarget = path.join(workspace.root, indexRel);
+  await fs.mkdir(path.dirname(indexTarget), { recursive: true });
+  await fs.writeFile(indexTarget, indexBytes);
+  workspace.baseline.set(indexRel, crypto.createHash("sha256").update(indexBytes).digest("hex"));
 }
 
 export async function destroyTaskWorkspace(workspace: TaskWorkspace): Promise<void> {

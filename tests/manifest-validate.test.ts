@@ -79,7 +79,12 @@ workflow:
     const result = await validateProjectManifest(dir);
     expect(result.ok).toBe(true);
     expect(result.errors).toEqual([]);
-    expect(result.warnings).toEqual([]);
+    // `outline` promises an artifact and declares no envelope, so the engine
+    // runs it unisolated. Counted rather than listed, and reported as the
+    // migration measure it is.
+    expect(result.warnings).toEqual([
+      expect.stringContaining("1 unit(s) declare outputs but no kind/owns/writes"),
+    ]);
   });
 
   it("rejects a manifest with an unknown stage owner", async () => {
