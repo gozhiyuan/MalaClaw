@@ -12,3 +12,11 @@ state files by hand.
 Use `malaclaw flow status`, `malaclaw flow supervise`, and the generated
 reports to diagnose a unit. Retry/reopen the smallest failed unit only after
 its missing input, validator finding, or operator decision is resolved.
+
+Blocks are durable contract states, not ordinary failed units. Start with
+`malaclaw flow blocks`. For a repairable block, run exactly its declared
+`malaclaw flow repair-block <id> --capability <name>` action; it must produce
+a fresh measurement for the blocked criteria. If an evaluator was deliberately
+rebased, review it and add `--accept-rebased-evaluator`. Use
+`malaclaw flow resolve-block <id> --resolution "…" --force` only when no
+declared capability can clear the block, and preserve that operator decision.

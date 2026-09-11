@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.1 — 2026-09-11
+
+### Fixed
+
+- Repair the published skill plugin manifests: every listed skill now exists,
+  and the Codex plugin manifest exposes the complete skills directory.
+- Update public installation guidance for Claude Code and Codex, and update
+  workflow, validator, and operator skills for IR v2 block and observation
+  semantics.
+
 ## 3.0.0 — 2026-09-04
 
 Breaking: IR v2. `ir_version: 2` is required and never defaulted; a v1 manifest

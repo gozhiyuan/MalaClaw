@@ -240,7 +240,13 @@ export async function acquireFileLock(
         pid: process.pid,
         host: HOST,
       });
-      return { path: lockPath, token };
+      // A stale contender may have inspected the previous owner just before
+      // our mkdir. Confirm that the canonical path still names this claim;
+      // otherwise the contender moved this directory aside while we were
+      // writing its record and must either restore it or discard it.
+      if ((await readLockRecord(lockPath))?.token === token) {
+        return { path: lockPath, token };
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
@@ -251,21 +257,36 @@ export async function acquireFileLock(
       ? Date.now() - held.since >= UNEXPLAINED_GRACE_MS
       : Date.parse(held.record.expires_at) <= Date.now() && holderAlive(held.record) !== true;
     const record = held.state === "held" ? held.record : null;
+    // Our initial confirmation can race a stale contender restoring the claim
+    // it briefly moved aside. Once it is canonical again, this token is a
+    // valid acquisition rather than somebody else's live holder.
+    if (record?.token === token) return { path: lockPath, token };
     if (stale) {
-      const claimed = await claimAside(lockPath, "stale");
-      if (claimed.taken) {
-        const current = claimed.held;
-        const stillLive = current.state === "held"
-          && (Date.parse(current.record.expires_at) > Date.now()
-            || holderAlive(current.record) === true);
-        if (stillLive || (current.state === "unexplained"
-          && Date.now() - current.since < UNEXPLAINED_GRACE_MS)) {
-          // We took a lock that had been renewed or replaced since the check,
-          // or whose holder is demonstrably still running. Either way it is
-          // live and it is not ours; put it back and keep waiting.
-          await restore(lockPath, claimed.aside);
-        } else {
-          await fs.rm(claimed.aside, { recursive: true, force: true });
+      // The first stale observation is advisory. Re-read immediately before
+      // moving the directory so an acquisition that completed in the interim
+      // cannot be displaced on the strength of an obsolete record.
+      const latest = await readHeld(lockPath);
+      const stillStale = latest.state === "unexplained"
+        ? Date.now() - latest.since >= UNEXPLAINED_GRACE_MS
+        : latest.state === "held"
+          && Date.parse(latest.record.expires_at) <= Date.now()
+          && holderAlive(latest.record) !== true;
+      if (stillStale) {
+        const claimed = await claimAside(lockPath, "stale");
+        if (claimed.taken) {
+          const current = claimed.held;
+          const stillLive = current.state === "held"
+            && (Date.parse(current.record.expires_at) > Date.now()
+              || holderAlive(current.record) === true);
+          if (stillLive || (current.state === "unexplained"
+            && Date.now() - current.since < UNEXPLAINED_GRACE_MS)) {
+            // We took a lock that had been renewed or replaced since the check,
+            // or whose holder is demonstrably still running. Either way it is
+            // live and it is not ours; put it back and keep waiting.
+            await restore(lockPath, claimed.aside);
+          } else {
+            await fs.rm(claimed.aside, { recursive: true, force: true });
+          }
         }
       }
       // The deadline binds here too. A lock that keeps looking stale and keeps

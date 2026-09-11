@@ -1,0 +1,29 @@
+{
+  "name": "malaclaw-skills",
+  "version": "3.0.1",
+  "description": "Durable workflow authoring, validation, and recovery skills for MalaClaw.",
+  "author": {
+    "name": "Zhiyuan Liu",
+    "url": "https://github.com/gozhiyuan"
+  },
+  "homepage": "https://github.com/gozhiyuan/MalaClaw#readme",
+  "repository": "https://github.com/gozhiyuan/MalaClaw",
+  "license": "MIT",
+  "keywords": ["workflow", "agents", "orchestration", "validation"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "MalaClaw Skills",
+    "shortDescription": "Author and operate durable agent workflows.",
+    "longDescription": "Guidance for designing, validating, and recovering MalaClaw IR v2 workflows with explicit artifact and approval contracts.",
+    "developerName": "Zhiyuan Liu",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive"],
+    "websiteURL": "https://github.com/gozhiyuan/MalaClaw",
+    "defaultPrompt": [
+      "Design a durable MalaClaw workflow for this process.",
+      "Help me recover this blocked MalaClaw flow.",
+      "Make this workflow validator deterministic and fail closed."
+    ],
+    "brandColor": "#E85D34"
+  }
+}

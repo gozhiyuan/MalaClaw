@@ -1,6 +1,6 @@
 {
   "name": "malaclaw",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Workflow and runtime control plane for long-running multi-agent projects",
   "type": "module",
   "license": "MIT",
@@ -33,6 +33,8 @@
     "templates/scaffold/",
     "examples/",
     "skills/",
+    ".claude-plugin/",
+    ".codex-plugin/",
     "LICENSE",
     "README.md",
     "fixtures/wire-contract/"

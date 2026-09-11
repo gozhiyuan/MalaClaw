@@ -301,16 +301,22 @@ called out.
 ## 🧩 Let an Agent Write It
 
 You do not have to hand-write any of the above. Install the skills and your coding agent authors the workflow
-for you — with the artifact contracts, bounded limits, and approval gates already in place:
+for you — with the artifact contracts, bounded limits, and approval gates already in place. Use the installation
+path for your client:
 
 ```bash
 # Claude Code
 /plugin marketplace add gozhiyuan/MalaClaw
 /plugin install malaclaw-skills
 
-# Cursor, Codex, and compatible skill clients
-npx skills add gozhiyuan/MalaClaw
+# Codex
+# In a Codex prompt, invoke the built-in installer:
+$skill-installer install the skills from gozhiyuan/MalaClaw
 ```
+
+For repository-local Codex use, place or link the desired skill directories under `.agents/skills/`.
+Codex discovers those skills automatically. Cursor and other clients have separate plugin/skill formats;
+follow their documented repository-installation flow rather than assuming the Codex or Claude command applies.
 
 | Skill | Ask it for |
 | --- | --- |
