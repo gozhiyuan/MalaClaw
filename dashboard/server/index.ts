@@ -8,6 +8,7 @@ import { startWatcher, stopWatcher } from "./watcher.js";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import flowRoutes from "./routes/flow.js";
+import healthRoutes from "./routes/health.js";
 import overviewRoutes from "./routes/overview.js";
 import runRoutes from "./routes/runs.js";
 import reviewRoutes from "./routes/reviews.js";
@@ -135,6 +136,7 @@ export async function createServer(opts: { host?: string; port?: number; authTok
   app.get("/api/ping", async () => ({ status: "ok" }));
 
   // API routes
+  await app.register(healthRoutes);
   await app.register(flowRoutes);
   await app.register(overviewRoutes);
   await app.register(runRoutes);

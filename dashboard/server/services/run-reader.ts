@@ -15,6 +15,9 @@ export type RunView = {
   currentPhase?: string;
   pendingApprovals: Array<{ id: string; stageId: string; stepId?: string; itemId?: string; artifacts: string[] }>;
   units: RunUnitView[]; events: Array<Record<string, unknown>>;
+  /** Set when this run's state could not be read. The run is still listed so
+   *  one corrupt workspace cannot hide every healthy one. */
+  unreadable?: { code: string; message: string; action: string };
 };
 
 async function registeredRun(runId: string): Promise<RegisteredProject> {
@@ -61,10 +64,42 @@ export async function readRun(runId: string): Promise<RunView | null> {
   };
 }
 
+/**
+ * A placeholder row for a run whose state cannot be deserialized.
+ *
+ * The alternative — and what this replaces — was `Promise.all`, where one
+ * workspace with a malformed or incompatible `state.json` rejected the whole
+ * request and the UI rendered "Could not load runs" for every project the
+ * person had. A run nobody can read is information, not a reason to hide the
+ * nine that are fine.
+ */
+function unreadableRun(project: RegisteredProject, error: unknown): RunView {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    id: project.id, projectId: project.id, projectName: project.name,
+    status: "unreadable", updatedAt: new Date(0).toISOString(),
+    phases: {}, phaseCatalog: [], phaseSummaries: [], pendingApprovals: [], units: [], events: [],
+    unreadable: {
+      code: "state_unreadable",
+      // The message is the loader's own diagnosis (a schema path, a parse
+      // position); it names artifacts, not credentials.
+      message: `${project.name}: ${message}`,
+      action: `Inspect ${project.projectDir}/.malaclaw/flow/state.json, or run \`malaclaw flow diagnose\` in that workspace. Other runs are unaffected.`,
+    },
+  };
+}
+
 export async function listRuns(): Promise<RunView[]> {
   const projects = await listRegisteredProjects();
-  const runs = await Promise.all(projects.map((project) => readRun(project.id)));
-  return runs.filter((item): item is RunView => item !== null).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  const runs = await Promise.all(projects.map(async (project) => {
+    try {
+      return await readRun(project.id);
+    } catch (error) {
+      return unreadableRun(project, error);
+    }
+  }));
+  return runs.filter((item): item is RunView => item !== null)
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 }
 
 export async function resolveRunWorkspace(runId: string): Promise<string> { return (await registeredRun(runId)).projectDir; }

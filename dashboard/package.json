@@ -8,8 +8,8 @@
   },
   "scripts": {
     "dev": "node scripts/generate-client-extensions.mjs && concurrently \"tsx watch server/index.ts\" \"vite\"",
-    "build": "node scripts/clean-build-output.mjs && node scripts/generate-client-extensions.mjs && tsc -p tsconfig.server.json && node scripts/copy-server-build.mjs && vite build",
-    "build:server": "tsc -p tsconfig.server.json && node scripts/copy-server-build.mjs",
+    "build": "node scripts/clean-build-output.mjs && node scripts/generate-client-extensions.mjs && tsc -p tsconfig.server.json && node scripts/copy-server-build.mjs && node ../scripts/write-build-info.mjs dashboard/dist && vite build",
+    "build:server": "tsc -p tsconfig.server.json && node scripts/copy-server-build.mjs && node ../scripts/write-build-info.mjs dashboard/dist",
     "build:client": "node scripts/generate-client-extensions.mjs && vite build",
     "preview": "node dist/server/index.js",
     "test": "node scripts/generate-client-extensions.mjs && vitest run",

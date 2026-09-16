@@ -40,7 +40,7 @@
     "fixtures/wire-contract/"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js && node scripts/write-build-info.mjs",
     "schema:export": "npm run build && node scripts/export-manifest-schema.mjs",
     "schema:check": "node scripts/export-manifest-schema.mjs --check",
     "dev": "tsc -p tsconfig.json --watch",

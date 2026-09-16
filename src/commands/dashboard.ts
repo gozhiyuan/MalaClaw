@@ -8,8 +8,33 @@ export async function runDashboard(opts: { port?: number; host?: string; authTok
   // The dashboard has its own TypeScript build, so the CLI must load its
   // compiled server entry rather than the source-only dashboard/server tree.
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const serverPath = path.resolve(__dirname, "../../dashboard/dist/server/index.js");
-  const mod = await import(serverPath) as { createServer: (opts: { port: number; host: string; authToken?: string; projectDir?: string }) => Promise<unknown> };
+  const dashboardDist = path.resolve(__dirname, "../../dashboard/dist");
+  const serverPath = path.join(dashboardDist, "server", "index.js");
+
+  // That compiled server imports its OWN copy of the engine modules. Say so
+  // before binding a port, rather than letting a stale copy quietly answer
+  // questions about runs this CLI wrote. Deliberately a warning, not a
+  // refusal: the page has to load for anyone to read the explanation, and
+  // /api/health carries the same finding in machine-readable form.
+  const { compareBuilds, currentBuildIdentity, readBuildIdentity } = await import("../lib/build-identity.js");
+  const problems = compareBuilds(await currentBuildIdentity(), await readBuildIdentity(dashboardDist));
+  for (const problem of problems) {
+    console.warn(`! dashboard ${problem.code}: ${problem.message}`);
+    console.warn(`  ${problem.action}`);
+  }
+
+  let mod: { createServer: (opts: { port: number; host: string; authToken?: string; projectDir?: string }) => Promise<unknown> };
+  try {
+    mod = await import(serverPath) as typeof mod;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.split("\n")[0] : String(error);
+    throw new Error(
+      `The dashboard server build could not be loaded from ${serverPath}: ${detail}\n`
+      + "Build it with `npm run build --prefix dashboard`. The dashboard is optional — "
+      + "`malaclaw flow run`, `flow status`, `flow diagnose`, `flow retry` and `flow resume` all work without it.",
+    );
+  }
+  console.log(`Dashboard listening on http://${host}:${port} (loopback only unless --host was given)`);
   await mod.createServer({ port, host, authToken: opts.authToken, projectDir: opts.projectDir ?? process.cwd() });
 }
 
