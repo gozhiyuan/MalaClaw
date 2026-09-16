@@ -45,6 +45,9 @@ export function prune(object: Record<string, unknown>): StageObject {
  *  hand-written YAML in docs and fixtures. */
 function workUnit(input: StageInput | StepInput | ActionInput, ownerFallback?: string): StageObject {
   const { id, command, retry, owner, ...rest } = input as StageInput & Record<string, unknown>;
+  // `outputs` deliberately stays inside `rest` so it keeps the key position the
+  // author wrote it in. Lifting it out would reorder every emitted manifest and
+  // bury a real contract change in thousands of lines of key churn.
   return prune({
     id,
     owner: owner ?? ownerFallback,

@@ -20,9 +20,23 @@ export type CommandInput = readonly string[] | { cmd: string; args?: readonly st
 /** `3` or `{ max_attempts: 3 }`. */
 export type RetryInput = number | { max_attempts: number };
 
+/**
+ * An output path, optionally with the contract it must satisfy.
+ *
+ * The inferred `StandardStage` type has already been through
+ * `normalizeOutputs`, so its `outputs` is `string[]` and the authored object
+ * form is invisible to builders. Without this override a generated workflow
+ * could declare an output but never a schema for it, which is the difference
+ * between "the file exists" and "the file is the artifact we promised".
+ */
+export type OutputInput =
+  | string
+  | { path: string; schema_ref?: string; allow_unchanged?: boolean };
+
 type WorkUnitOverrides = {
   command?: CommandInput;
   retry?: RetryInput;
+  outputs?: readonly OutputInput[];
 };
 
 /** Fields shared by standard stages, foreach steps, and catalog actions. */
