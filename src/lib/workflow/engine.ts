@@ -62,6 +62,7 @@ import {
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import { acquireFlowLock, releaseFlowLock, FlowLockHeldError } from "./lock.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
+import { deterministicFailureFingerprint, sameDeterministicFailure } from "./deterministic-repeat.js";
 import {
   appendFlowFailure,
   runtimeFailureClass,
@@ -3240,17 +3241,36 @@ async function runUnit(
         }
         retryFeedback = report.findings;
         unit.lastError = report.findings.join("; ");
+        const failureClass = validationFailureClassFromItems(unitRuntime.id, report.items);
+        // A deterministic failure is a property of the inputs, not of the
+        // attempt. Re-running the same script over the same bytes reproduces
+        // it exactly, so the remaining attempts buy nothing but delay — and
+        // they bury the real diagnosis under three identical errors.
+        const fingerprint = deterministicFailureFingerprint(failureClass, unit.readDigest, report.items);
+        const repeated = fingerprint !== undefined
+          && sameDeterministicFailure(unit.lastDeterministicFailure, fingerprint);
+        if (fingerprint !== undefined) unit.lastDeterministicFailure = fingerprint;
         await appendFlowFailure(workspaceDir, {
           stage: unitKey, attempt: unit.attempts,
-          failure_class: validationFailureClassFromItems(unitRuntime.id, report.items),
-          code: report.items.some((item) => item.code === "stale_attempt_output") ? "stale_attempt_output" : "validation_failed",
+          failure_class: failureClass,
+          code: repeated
+            ? "repeated_deterministic_failure"
+            : report.items.some((item) => item.code === "stale_attempt_output") ? "stale_attempt_output" : "validation_failed",
           message: unit.lastError,
-          remediation: "Use the validator findings in the retry prompt and produce fresh, schema-valid outputs for this attempt.",
-          recoverable: unit.attempts < maxAttempts,
+          remediation: repeated
+            ? "This deterministic failure already occurred against these exact declared inputs. Change an input, the producing stage, or the contract; another identical attempt cannot succeed. Run `malaclaw flow diagnose` for the supported next actions."
+            : "Use the validator findings in the retry prompt and produce fresh, schema-valid outputs for this attempt.",
+          recoverable: !repeated && unit.attempts < maxAttempts,
         });
         await appendEvent(workspaceDir, {
           type: "unit_validation_failed", key: unitKey, findings: report.findings, usage: result.usage,
         });
+        if (repeated) {
+          // Stop spending the budget. The unit stays failed with a reason that
+          // names what must change, rather than exhausting attempts silently.
+          unit.attempts = maxAttempts;
+          await appendEvent(workspaceDir, { type: "unit_deterministic_repeat_blocked", key: unitKey });
+        }
         // Nothing was committed: the artifacts that failed validation stay in
         // the task workspace and go no further.
         terminal = "failed";

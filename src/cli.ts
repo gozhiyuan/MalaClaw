@@ -256,6 +256,14 @@ flow
   });
 
 flow
+  .command("diagnose")
+  .description("Explain the current failure in terms of supported next actions; read-only, never approves or retries")
+  .action(async () => {
+    const { runFlowDiagnose } = await import("./commands/flow.js");
+    await runFlowDiagnose();
+  });
+
+flow
   .command("supervise")
   .description("Keep retrying a resumable flow: backoff on blockers, poll on approvals (never auto-approves). Foreground; use nohup/tmux to detach.")
   .option("--runtime <id>", "Worker runtime to use (default: workflow runtime_policy or dry-run)")

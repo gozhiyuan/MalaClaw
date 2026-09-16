@@ -222,6 +222,31 @@ export async function runFlowOperatorBrief(): Promise<void> {
   process.stdout.write(await renderOperatorBrief(process.cwd()));
 }
 
+/**
+ * Explain why the run is where it is, in terms of supported next actions.
+ *
+ * Deliberately separate from `operator-brief`: the brief describes the whole
+ * run, while this answers the one question an operator has when something
+ * stopped. It is read-only and never approves, retries or mutates anything.
+ */
+export async function runFlowDiagnose(): Promise<void> {
+  const [{ readFlowFailures }, { diagnoseRun, renderDiagnosis }] = await Promise.all([
+    import("../lib/workflow/failures.js"),
+    import("../lib/workflow/diagnosis.js"),
+  ]);
+  const failures = await readFlowFailures(process.cwd());
+  if (failures.length === 0) {
+    console.log("No recorded failures. If the run is stopped, check `malaclaw flow status` for a pending approval or a run limit.");
+    return;
+  }
+  const diagnoses = diagnoseRun(failures);
+  const body = diagnoses.map(renderDiagnosis).join("\n");
+  process.stdout.write(`# Flow diagnosis\n\n${body}`);
+  // A blocking diagnosis is a real stop, and a script wrapping this should be
+  // able to tell that apart from an advisory one without parsing prose.
+  if (diagnoses.some((diagnosis) => diagnosis.blocksContinuation)) process.exitCode = 1;
+}
+
 export async function runFlowReport(): Promise<void> {
   const state = await getFlowStatus(process.cwd());
   if (!state || state.pendingApprovals.length === 0) {

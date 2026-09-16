@@ -1,14 +1,17 @@
 import { readEvents, loadFlowState } from "./state.js";
 import { readSupervisorRecord } from "./supervisor.js";
+import { readFlowFailures } from "./failures.js";
+import { diagnoseRun, renderDiagnosis } from "./diagnosis.js";
 
 /** A compact, provider-neutral handoff for an operator agent or a person.
  * It deliberately contains no approval or mutation command: monitoring loops
  * may observe and report, but human gates remain explicit MalaClaw actions. */
 export async function renderOperatorBrief(workspaceDir: string): Promise<string> {
-  const [state, events, supervisor] = await Promise.all([
+  const [state, events, supervisor, failures] = await Promise.all([
     loadFlowState(workspaceDir),
     readEvents(workspaceDir),
     readSupervisorRecord(workspaceDir),
+    readFlowFailures(workspaceDir),
   ]);
   if (!state) return "# MalaClaw Operator Brief\n\nNo flow state exists. Start with `malaclaw flow run`.\n";
 
@@ -32,6 +35,14 @@ export async function renderOperatorBrief(workspaceDir: string): Promise<string>
   if (supervisor) {
     lines.push(`Supervisor: retries ${supervisor.retries}; ${supervisor.blockerReason ?? "no current blocker"}`);
     if (supervisor.nextRetryAt) lines.push(`Next supervisor retry: ${supervisor.nextRetryAt}`);
+  }
+  // A situation-specific diagnosis before the generic advice. "Inspect the
+  // stage logs" is the same sentence for a rate limit, a malformed model
+  // output and a missing dependency, and those need different responses.
+  const diagnoses = diagnoseRun(failures);
+  if (diagnoses.length > 0) {
+    lines.push("", "## Diagnosis");
+    for (const diagnosis of diagnoses.slice(0, 5)) lines.push("", renderDiagnosis(diagnosis).trimEnd());
   }
   lines.push("", "## Recommended Action");
   if (state.pendingApprovals.length > 0) {

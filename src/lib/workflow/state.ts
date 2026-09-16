@@ -99,6 +99,17 @@ export const UnitState = z.object({
    * identity for idempotency, this is a reusable producer-time dependency
    * snapshot for downstream domain measurements. */
   readDigest: z.string().optional(),
+  /** Fingerprint of the last DETERMINISTIC contract failure: the declared
+   * inputs it ran against, and the finding codes it produced.
+   *
+   * A script stage that failed deterministically will fail identically on the
+   * next attempt unless something it reads has changed. Spending the rest of
+   * the retry budget re-running it produces the same error three times and
+   * delays the diagnosis by however long the stage takes. */
+  lastDeterministicFailure: z.object({
+    readDigest: z.string().min(1),
+    codes: z.array(z.string().min(1)),
+  }).strict().optional(),
   /** Digest of the exact prompt issued for this producer attempt.  Kept as a
    * digest so provenance can bind the invocation without duplicating prompt
    * content into control-plane state or downstream task workspaces. */
