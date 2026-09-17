@@ -8,7 +8,8 @@ import { startWatcher, stopWatcher } from "./watcher.js";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import flowRoutes from "./routes/flow.js";
-import healthRoutes from "./routes/health.js";
+import healthRoutes, { setCliBuildIdentity } from "./routes/health.js";
+import type { BuildIdentity } from "../../dist/lib/build-identity.js";
 import overviewRoutes from "./routes/overview.js";
 import runRoutes from "./routes/runs.js";
 import reviewRoutes from "./routes/reviews.js";
@@ -76,13 +77,24 @@ function asHttpError(error: unknown): HttpError {
   return error instanceof Error ? (error as HttpError) : (new Error(String(error)) as HttpError);
 }
 
-export async function createServer(opts: { host?: string; port?: number; authToken?: string; projectDir?: string } = {}) {
+export async function createServer(opts: {
+  host?: string; port?: number; authToken?: string; projectDir?: string;
+  /**
+   * The identity of the runtime the LAUNCHING process is executing.
+   *
+   * Passed in because the dashboard cannot determine it: inside the compiled
+   * dashboard every module resolves to the bundled copy of the engine, so
+   * anything computed here describes the dashboard build twice over.
+   */
+  cliBuildIdentity?: BuildIdentity;
+} = {}) {
   const host = opts.host ?? "127.0.0.1";
   const port = opts.port ?? 3456;
   const isDev = process.env.NODE_ENV !== "production";
   const serveBuiltClient = !isDev || hasBuiltClient();
 
   configureDashboardProject(opts.projectDir ?? process.cwd());
+  if (opts.cliBuildIdentity !== undefined) setCliBuildIdentity(opts.cliBuildIdentity);
 
   const app = Fastify({ logger: false });
 

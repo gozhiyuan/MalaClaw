@@ -35,9 +35,22 @@ export type BuildIdentity = {
 
 export const BUILD_INFO_FILE = "build-info.json";
 
-function distRoot(): string {
-  // This module compiles to dist/lib/build-identity.js.
+/**
+ * Where THIS copy of the runtime lives.
+ *
+ * Exported because the dashboard cannot work it out from its own file path:
+ * `../../../dist` resolves to a different place from `dashboard/server/` than
+ * from `dashboard/dist/server/`, which is precisely the ambiguity that made
+ * the health endpoint compare the dashboard build against itself. Asking the
+ * imported module where IT is has one answer in both layouts.
+ */
+export function runtimeDistDir(): string {
+  // This module compiles to <dist>/lib/build-identity.js.
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+}
+
+function distRoot(): string {
+  return runtimeDistDir();
 }
 
 /** Hash every compiled runtime module, in a stable order. */

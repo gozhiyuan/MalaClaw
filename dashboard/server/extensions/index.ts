@@ -47,7 +47,16 @@ export async function loadDashboardServerExtensions(
       loaded.push(await instantiateExtension(spec, host));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.warn(`Failed to load dashboard extension ${spec}: ${message}`);
+      // Extensions are optional and live in other repositories, so the usual
+      // cause is simply that the owning package has not been built in this
+      // checkout. Say that, rather than leaving a bare module-not-found for
+      // someone to interpret as a dashboard fault.
+      const unbuilt = /Cannot find module|ERR_MODULE_NOT_FOUND/.test(message);
+      console.warn(
+        `Dashboard extension not loaded: ${spec}\n  ${message}`
+        + (unbuilt ? "\n  The extension is optional. Build its owning package, or remove it with `malaclaw dashboard-extensions list`." : "")
+        + "\n  The dashboard continues without it.",
+      );
     }
   }
   return loaded;

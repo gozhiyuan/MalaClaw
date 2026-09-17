@@ -7,6 +7,7 @@ import { createServer } from "../index.js";
 import { configureDashboardProject } from "../services/project-registry.js";
 import { listRuns } from "../services/run-reader.js";
 import { compareBuilds, type BuildIdentity } from "../../../dist/lib/build-identity.js";
+import { resetCliBuildIdentity, setCliBuildIdentity } from "../routes/health.js";
 
 /**
  * The dashboard must degrade honestly.
@@ -45,6 +46,55 @@ beforeAll(async () => {
 afterAll(async () => {
   await app?.close();
   await fs.rm(ws, { recursive: true, force: true });
+});
+
+describe("GET /api/health identity resolution", () => {
+  it("compares against the HOST's identity, not its own bundled copy", async () => {
+    // The defect: `currentBuildIdentity()` resolves relative to the calling
+    // module, and inside the compiled dashboard that is the COPIED runtime —
+    // so both sides of the comparison read the dashboard's own stamp and
+    // every mismatch was reported as agreement.
+    const foreign: BuildIdentity = {
+      version: "0.0.1-not-this-build", irVersion: 2, supportedIrVersions: [2],
+      runtimeDigest: "f".repeat(64), builtAt: "2020-01-01T00:00:00.000Z",
+    };
+    setCliBuildIdentity(foreign);
+    try {
+      const body = (await app.inject({ method: "GET", url: "/api/health" })).json() as {
+        ok: boolean; cli: BuildIdentity | null; cliIdentitySource: string;
+        problems: Array<{ code: string }>;
+      };
+
+      expect(body.cliIdentitySource).toBe("host");
+      expect(body.cli?.version).toBe("0.0.1-not-this-build");
+      // A deliberately different CLI build MUST be reported as a mismatch.
+      expect(body.ok).toBe(false);
+      expect(body.problems.map((problem) => problem.code)).toContain("runtime_mismatch");
+    } finally {
+      resetCliBuildIdentity();
+    }
+  });
+
+  it("agrees only when the host identity genuinely matches", async () => {
+    const bundled = (await app.inject({ method: "GET", url: "/api/health" })).json() as { dashboard: BuildIdentity | null };
+    if (!bundled.dashboard) return; // dashboard not built in this checkout
+    setCliBuildIdentity(bundled.dashboard);
+    try {
+      const body = (await app.inject({ method: "GET", url: "/api/health" })).json() as { ok: boolean };
+      expect(body.ok).toBe(true);
+    } finally {
+      resetCliBuildIdentity();
+    }
+  });
+
+  it("says where the CLI identity came from when no host injected one", async () => {
+    resetCliBuildIdentity();
+    const body = (await app.inject({ method: "GET", url: "/api/health" })).json() as { cliIdentitySource: string };
+
+    // Falling back to the sibling CLI build is legitimate; silently comparing
+    // the dashboard against itself is not, so the source is always reported.
+    expect(body.cliIdentitySource).toBe("sibling_dist");
+  });
 });
 
 describe("GET /api/health", () => {

@@ -17,13 +17,18 @@ export async function runDashboard(opts: { port?: number; host?: string; authTok
   // refusal: the page has to load for anyone to read the explanation, and
   // /api/health carries the same finding in machine-readable form.
   const { compareBuilds, currentBuildIdentity, readBuildIdentity } = await import("../lib/build-identity.js");
-  const problems = compareBuilds(await currentBuildIdentity(), await readBuildIdentity(dashboardDist));
+  // Resolved HERE, in the CLI's own runtime. The dashboard cannot compute
+  // this for itself: inside its compiled output every module resolves to the
+  // bundled copy of the engine, so a comparison made there is the dashboard
+  // build against itself and reports agreement no matter how stale it is.
+  const cliBuildIdentity = await currentBuildIdentity();
+  const problems = compareBuilds(cliBuildIdentity, await readBuildIdentity(dashboardDist));
   for (const problem of problems) {
     console.warn(`! dashboard ${problem.code}: ${problem.message}`);
     console.warn(`  ${problem.action}`);
   }
 
-  let mod: { createServer: (opts: { port: number; host: string; authToken?: string; projectDir?: string }) => Promise<unknown> };
+  let mod: { createServer: (opts: { port: number; host: string; authToken?: string; projectDir?: string; cliBuildIdentity?: unknown }) => Promise<unknown> };
   try {
     mod = await import(serverPath) as typeof mod;
   } catch (error) {
@@ -35,7 +40,11 @@ export async function runDashboard(opts: { port?: number; host?: string; authTok
     );
   }
   console.log(`Dashboard listening on http://${host}:${port} (loopback only unless --host was given)`);
-  await mod.createServer({ port, host, authToken: opts.authToken, projectDir: opts.projectDir ?? process.cwd() });
+  await mod.createServer({
+    port, host, authToken: opts.authToken,
+    projectDir: opts.projectDir ?? process.cwd(),
+    cliBuildIdentity,
+  });
 }
 
 export async function runDashboardExtensionsList(): Promise<void> {
