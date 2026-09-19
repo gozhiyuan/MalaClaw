@@ -132,9 +132,28 @@ export async function appendObservation(
   return rel;
 }
 
+/**
+ * Namespaces under the observation store that hold something else.
+ *
+ * `appendVerification` writes to `<observation_store>/verifications/...`, so
+ * the two typed stores share a root. This reader walked everything below that
+ * root and parsed each file as an `Observation`, which made a schema-valid
+ * verification result indistinguishable from a corrupt observation: recording
+ * a passed verification was enough to make the whole store unreadable.
+ *
+ * Skipped by name at the ROOT only. A metric directory nested deeper is a
+ * metric, and narrowing it this way keeps the alternative — relaxing the
+ * parse so anything unrecognized is ignored — off the table, because that
+ * would silently drop genuinely malformed observations too.
+ */
+const RESERVED_ROOT_NAMESPACES = new Set(["verifications"]);
+
 export async function readAllObservations(workspaceDir: string, storePath: string): Promise<Observation[]> {
   const records: Observation[] = [];
-  for (const file of await filesUnder(path.join(workspaceDir, storePath))) {
+  const root = path.join(workspaceDir, storePath);
+  const reserved = [...RESERVED_ROOT_NAMESPACES].map((name) => path.join(root, name));
+  const inReserved = (file: string) => reserved.some((dir) => file === dir || file.startsWith(`${dir}${path.sep}`));
+  for (const file of (await filesUnder(root)).filter((file) => !inReserved(file))) {
     if (!file.endsWith(".json")) continue;
     let raw: unknown;
     try { raw = JSON.parse(await fs.readFile(file, "utf-8")); }

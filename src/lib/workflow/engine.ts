@@ -89,7 +89,7 @@ import { assertPinMatches, computePin, pinDigest, RunPin, type PinEnvironment } 
 // Aliased: the engine has its own workspace walk for skill globs. This is the
 // one the task workspace materializes from, and the digest has to be taken
 // over exactly that set.
-import { injectProducerReceipts, listWorkspaceFiles as materializedFiles } from "./task-workspace.js";
+import { injectEngineStateSnapshot, injectProducerReceipts, listWorkspaceFiles as materializedFiles } from "./task-workspace.js";
 import { matchesEnvelope } from "../schema.js";
 import {
   beginTransaction, commitTransaction, declaresEffects, endTransaction, journalTransition,
@@ -2679,6 +2679,16 @@ async function runUnit(
         // declared them.
         await injectProducerReceipts(workspaceDir, transaction.workspace, spec.reads ?? []);
       }
+      // Engine facts a unit legitimately needs and cannot be given the store
+      // for: the measured history behind an objective, and what completed
+      // units produced. Derived here and published read-only, because
+      // materialization skips `.malaclaw` before matching declared reads, so
+      // a unit that names the raw store receives nothing at all. Only a unit
+      // whose own declaration names a snapshot gets one.
+      await injectEngineStateSnapshot(transaction.workspace, spec.reads ?? [], {
+        observations: () => readAllObservations(workspaceDir, opts.workflow.observation_store),
+        checkpoints: () => buildCheckpointIndex(opts.workflow, state).entries,
+      });
       // Re-baselined inside the isolated copy, because the freshness check
       // compares an after-state to a before-state and the two have to be read
       // from the same tree: a fresh copy's timestamps are the copy's, not the

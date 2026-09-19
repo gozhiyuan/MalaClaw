@@ -318,8 +318,21 @@ export const MustImprove = z
   .strict();
 export type MustImprove = z.infer<typeof MustImprove>;
 
+/**
+ * A single `*` inside the FINAL path segment: `dir/*.md`,
+ * `evidence/section-*.json`, `dir/*`.
+ *
+ * Strictly narrower than the `dir/*` form already supported, because the
+ * literal text around the wildcard must also match, and the wildcard can
+ * never cross a `/`. Anything else containing a `*` matches nothing, which
+ * is why `findUnsupportedEnvelopePatterns` refuses it rather than letting it
+ * look like a declaration.
+ */
+const SEGMENT_GLOB = /^(?<dir>.*\/)(?<before>[^/*]*)\*(?<after>[^/*]*)$/;
+
 /** Matches a declared effect envelope. Deliberately not a general glob: only an
- * exact path or a trailing `/**` prefix, so an envelope cannot be widened by a
+ * exact path, a trailing `/**` prefix, a directory, or a single-segment `*`
+ * (optionally with an extension), so an envelope cannot be widened by a
  * pattern nobody reads carefully. */
 export function matchesEnvelope(pattern: string, filePath: string): boolean {
   if (pattern.endsWith("/**")) return filePath.startsWith(pattern.slice(0, -2));
@@ -333,7 +346,51 @@ export function matchesEnvelope(pattern: string, filePath: string): boolean {
     const prefix = pattern.slice(0, -1);
     return filePath.startsWith(prefix) && !filePath.slice(prefix.length).includes("/");
   }
+  // `fulltext/*.md`, `evidence/section-*.json` — the same single-segment
+  // match as `dir/*`, further narrowed by the literal text around the
+  // wildcard. These had no case here, so they fell through to the exact
+  // comparison below and matched nothing: the declaring stage got an empty
+  // directory in its task workspace and its validator reported the artifact
+  // missing. Strictly narrower than a form already supported, so recognizing
+  // them cannot widen any envelope.
+  const segmentGlob = SEGMENT_GLOB.exec(pattern);
+  if (segmentGlob?.groups) {
+    const { dir, before, after } = segmentGlob.groups;
+    if (!filePath.startsWith(dir!)) return false;
+    const name = filePath.slice(dir!.length);
+    return !name.includes("/")
+      && name.startsWith(before!)
+      && name.endsWith(after!)
+      // The wildcard must stand for at least one character, so `fulltext/.md`
+      // is not a match for `fulltext/*.md`.
+      && name.length > before!.length + after!.length;
+  }
   return pattern === filePath;
+}
+
+/**
+ * Envelope patterns that contain a wildcard this matcher does not understand.
+ *
+ * Such a pattern matches nothing and says so to nobody: it reads like a
+ * declaration, passes every shape check, and leaves the stage with an empty
+ * task workspace. `fulltext/*.md` did exactly that on seven stages and
+ * `chapters/*.md` on sixteen. A declaration that cannot match is an authoring
+ * error, so it is refused rather than silently honoured as an exact path.
+ *
+ * Foreach templates (`{{item.id}}`) are resolved before matching and are not
+ * inspected here.
+ */
+export function findUnsupportedEnvelopePatterns(patterns: readonly string[]): string[] {
+  return patterns.filter((pattern) => {
+    if (!pattern.includes("*") || pattern.includes("{{")) return false;
+    // A supported form still has to have its wildcard at the END. A second
+    // one earlier in the path (`build/submission/*/manifest.json`) is the
+    // mid-path case the matcher cannot express.
+    if (pattern.endsWith("/**")) return pattern.slice(0, -3).includes("*");
+    const segmentGlob = SEGMENT_GLOB.exec(pattern);
+    if (segmentGlob?.groups) return segmentGlob.groups.dir!.includes("*");
+    return true;
+  });
 }
 
 const workUnitFields = {
@@ -453,12 +510,27 @@ const workUnitFields = {
  * prevents: a repair that grades itself will report success whatever it did. */
 function checkEffects(unit: {
   id: string; kind: string; writes: string[]; owns: string[];
+  reads?: string[];
   writes_observations: string[];
   must_preserve: unknown[];
   corrective_capability?: string;
   /** Accepts either output form: this runs before normalizeOutputs. */
   outputs: ReadonlyArray<string | { path: string }>;
 }, ctx: z.RefinementCtx): void {
+  // An envelope pattern the matcher cannot express matches NOTHING, and says
+  // so to nobody: the stage gets an empty task workspace and its validator
+  // reports the artifact missing. Refused here so an unmatchable declaration
+  // is an authoring error rather than a run-time mystery.
+  for (const [field, patterns] of [
+    ["reads", unit.reads ?? []], ["writes", unit.writes], ["owns", unit.owns],
+  ] as const) {
+    const unsupported = findUnsupportedEnvelopePatterns(patterns);
+    if (unsupported.length > 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field],
+        message: `${unit.id} declares ${field} pattern(s) that can never match: ${unsupported.join(", ")}. `
+          + "Supported forms are an exact path, `dir/`, `dir/*`, `dir/*.ext`, or `dir/**`." });
+    }
+  }
   if (unit.kind === "mutation" && unit.writes_observations.length > 0) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["writes_observations"],
       message: `a mutation unit may not write observations; ${unit.id} would grade its own change` });

@@ -191,6 +191,91 @@ export async function injectProducerReceipts(
   workspace.baseline.set(indexRel, crypto.createHash("sha256").update(indexBytes).digest("hex"));
 }
 
+/** Where the engine publishes derived, read-only facts about itself. */
+const ENGINE_SNAPSHOT_DIR = `${ENGINE_STATE}/flow/engine-snapshot`;
+/** The measured history behind an objective, for diagnosis. */
+export const OBSERVATION_SNAPSHOT = `${ENGINE_SNAPSHOT_DIR}/observations.json`;
+/** Completed-unit provenance, for recovering durable records. */
+export const CHECKPOINT_SNAPSHOT = `${ENGINE_SNAPSHOT_DIR}/checkpoints.json`;
+
+/**
+ * Publish narrow, immutable engine facts into a task that declared them.
+ *
+ * Some units genuinely need to know something only the engine knows: what a
+ * metric has measured across earlier rounds, which units have completed and
+ * what they produced. They cannot have the store those facts live in.
+ * `.malaclaw` is skipped while walking the canonical workspace, before any
+ * declared read is matched, so declaring `.malaclaw/observations/**` selects
+ * nothing — and it should, because handing a worker the observation log or
+ * `state.json` hands it the mutable control plane. A diagnosis unit that could
+ * edit its own measured history would be grading itself.
+ *
+ * So the engine DERIVES the fact and writes it here, exactly as it does for
+ * producer receipts:
+ *
+ *   - only when the unit's own declaration names the snapshot, so this cannot
+ *     widen what a worker sees;
+ *   - as a value the engine computed, never a copy of the live store;
+ *   - registered in the diff baseline, so any attempt to alter it is an
+ *     ordinary `undeclared_write` and the attempt is refused.
+ *
+ * Returns the snapshot paths actually written.
+ */
+export async function injectEngineStateSnapshot(
+  workspace: TaskWorkspace,
+  /** What the consuming unit DECLARED it reads. */
+  declaredReads: readonly string[],
+  /**
+   * How to derive each fact, NOT the facts themselves.
+   *
+   * Lazy on purpose: this runs on every dispatch, and almost no unit declares
+   * a snapshot. Reading the whole observation store to build something nobody
+   * asked for wastes the work and, worse, propagates that store's failures
+   * into units that never wanted it.
+   */
+  derive: {
+    observations?: () => Promise<readonly unknown[]> | readonly unknown[];
+    checkpoints?: () => Promise<readonly unknown[]> | readonly unknown[];
+  },
+): Promise<string[]> {
+  const candidates: Array<{ rel: string; key: string; derive?: () => Promise<readonly unknown[]> | readonly unknown[] }> = [
+    { rel: OBSERVATION_SNAPSHOT, key: "observations", derive: derive.observations },
+    { rel: CHECKPOINT_SNAPSHOT, key: "checkpoints", derive: derive.checkpoints },
+  ];
+
+  const written: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate.derive === undefined) continue;
+    // The unit asked for this specific fact, or it does not get it. A unit
+    // that declared none is handed nothing, exactly like any other path.
+    if (!declaredReads.some((pattern) => matchesEnvelope(pattern, candidate.rel))) continue;
+
+    // A store this snapshot cannot be built from must not take the unit down
+    // with it. The snapshot is still written, carrying the reason it is
+    // empty, so the consumer can fail closed and say what it could not read —
+    // the same contract producer receipts use for undeclared producer reads.
+    let body: Record<string, unknown>;
+    try {
+      body = { version: 1, [candidate.key]: await candidate.derive() };
+    } catch (error) {
+      body = {
+        version: 1, [candidate.key]: [],
+        unavailable: error instanceof Error ? error.message.split("\n")[0] : String(error),
+      };
+    }
+
+    const bytes = Buffer.from(`${JSON.stringify(body, null, 2)}\n`, "utf-8");
+    const target = path.join(workspace.root, candidate.rel);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, bytes);
+    // Baselined, therefore immutable: the commit diff reports any edit as a
+    // write the unit never declared.
+    workspace.baseline.set(candidate.rel, crypto.createHash("sha256").update(bytes).digest("hex"));
+    written.push(candidate.rel);
+  }
+  return written;
+}
+
 export async function destroyTaskWorkspace(workspace: TaskWorkspace): Promise<void> {
   await fs.rm(workspace.root, { recursive: true, force: true });
 }

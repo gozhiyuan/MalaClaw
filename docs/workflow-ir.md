@@ -67,6 +67,31 @@ Three consequences worth stating plainly:
   domain layer emits envelopes and criteria; it does not implement a second
   copy of the comparison.
 
+### Engine state a unit may read
+
+`.malaclaw/` is never materialized. It is skipped while walking the canonical
+workspace, *before* declared reads are matched, so a unit that declares
+`.malaclaw/observations/**` or `.malaclaw/flow/checkpoints/**` receives
+nothing — the declaration parses, matches zero files, and the worker proceeds
+as though the state were empty. That is intended: handing a worker `state.json`
+or the observation log would hand it the mutable control plane, and a unit that
+could edit its own measured history would be grading itself.
+
+Some units legitimately need a fact only the engine has. The kernel derives it
+and publishes it read-only, the same way it issues producer receipts:
+
+| Path | Contents |
+| --- | --- |
+| `.malaclaw/flow/engine-snapshot/observations.json` | Every recorded observation, for a unit reasoning about an objective's history. |
+| `.malaclaw/flow/engine-snapshot/checkpoints.json` | The completed-unit index. |
+
+A snapshot is written **only** when the unit's own `reads` name it, so this
+never widens what a worker can see, and its digest is registered in the commit
+baseline, so altering one is an ordinary `undeclared_write`. If the engine
+cannot build a snapshot it still writes one, carrying an `unavailable` reason
+rather than an empty result, so the consumer fails closed and can say what it
+could not read.
+
 ### Why it is excluded from `workflowHash()`
 
 `workflowHash()` detects "the manifest changed since this flow started". Two
