@@ -21,6 +21,11 @@ export type TaskWorkspace = {
    * against itself. A Map, not an array, because every consumer looks a path
    * up rather than iterating. */
   baseline: Map<string, string>;
+  /** Exact entries already present in the shared measurement envelope when
+   * this task was materialized. A later measurement may preserve these bytes
+   * while adding its own observation; ingestion uses this to distinguish a
+   * carried entry from an undeclared new observation. */
+  baselineMeasurementEntries: Map<string, string>;
 };
 
 const ENGINE_STATE = ".malaclaw";
@@ -88,16 +93,36 @@ export async function createTaskWorkspace(
   const root = await fs.mkdtemp(path.join(os.tmpdir(), `malaclaw-task-${unit.unitKey}-`));
   const available = await walk(canonicalDir, canonicalDir);
   const baseline = new Map<string, string>();
+  const baselineMeasurementEntries = new Map<string, string>();
   for (const rel of available.sort()) {
     if (!unit.reads.some((pattern) => matchesEnvelope(pattern, rel))) continue;
     const source = path.join(canonicalDir, rel);
     const target = path.join(root, rel);
     await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.copyFile(source, target);
+    const bytes = await fs.readFile(source);
+    await fs.writeFile(target, bytes);
     // Digest the CANONICAL bytes at copy time; this is the diff baseline.
-    baseline.set(rel, crypto.createHash("sha256").update(await fs.readFile(source)).digest("hex"));
+    baseline.set(rel, crypto.createHash("sha256").update(bytes).digest("hex"));
+    if (rel === "reports/measurements.json") {
+      try {
+        const parsed = JSON.parse(bytes.toString("utf-8")) as { measurements?: unknown };
+        if (Array.isArray(parsed.measurements)) {
+          for (const entry of parsed.measurements) {
+            if (entry === null || typeof entry !== "object") continue;
+            const metric = (entry as { metric?: unknown }).metric;
+            const scope = (entry as { scope_key?: unknown }).scope_key;
+            if (typeof metric !== "string" || (scope !== undefined && typeof scope !== "string")) continue;
+            baselineMeasurementEntries.set(`${metric} ${scope ?? ""}`,
+              crypto.createHash("sha256").update(JSON.stringify(entry)).digest("hex"));
+          }
+        }
+      } catch { /* malformed input remains the measurement command's problem */ }
+    }
   }
-  return { root, unitKey: unit.unitKey, invocationId: opts.invocationId, snapshotId: opts.snapshotId, baseline };
+  return {
+    root, unitKey: unit.unitKey, invocationId: opts.invocationId, snapshotId: opts.snapshotId,
+    baseline, baselineMeasurementEntries,
+  };
 }
 
 /** Inject only the kernel-issued producer receipts into an isolated task.

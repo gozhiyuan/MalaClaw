@@ -95,6 +95,15 @@ describe("DryRunRuntime", () => {
     expect(await fs.readFile(path.join(ws, "plan.md"), "utf-8")).toBe("constructor");
   });
 
+  it("binds a fixture digest to a file in the isolated task workspace", async () => {
+    const ws = await makeWorkspace();
+    await fs.writeFile(path.join(ws, "manifest.json"), "{\"version\":1}\n", "utf-8");
+    const rt = new DryRunRuntime({ fixtures: { "plan.md": "manifest={{sha256:manifest.json}}" } });
+    await rt.runStage(request(ws));
+    expect(await fs.readFile(path.join(ws, "plan.md"), "utf-8"))
+      .toBe("manifest=50208d78350a7a160dec59a82df1499b6ca7da33e54c5eb11c97e342118e68bb");
+  });
+
   it("plays scripted outcomes per unit before succeeding", async () => {
     const ws = await makeWorkspace();
     const rt = new DryRunRuntime({ outcomes: { plan: ["rate_limited", "success"] } });
@@ -110,6 +119,26 @@ describe("DryRunRuntime", () => {
     const result = await rt.runStage(request(ws, { outputs: ["chapters/*.md", "plan.md"] }));
     expect(result.outcome).toBe("success");
     expect(result.producedFiles).toEqual(["plan.md"]);
+  });
+
+  it("materializes only fixture files that match a declared output glob", async () => {
+    const ws = await makeWorkspace();
+    const fixtures = path.join(ws, ".malaclaw", "fixtures", "chapters");
+    await fs.mkdir(fixtures, { recursive: true });
+    await fs.writeFile(path.join(fixtures, "one.md"), "shared one", "utf-8");
+    await fs.writeFile(path.join(fixtures, "two.md"), "shared two", "utf-8");
+    await fs.writeFile(path.join(fixtures, "ignored.txt"), "must not copy", "utf-8");
+    const scoped = path.join(ws, ".malaclaw", "fixtures", "units", "revise", "chapters");
+    await fs.mkdir(scoped, { recursive: true });
+    await fs.writeFile(path.join(scoped, "two.md"), "unit two", "utf-8");
+
+    const rt = new DryRunRuntime();
+    const result = await rt.runStage(request(ws, { unitKey: "revise", outputs: ["chapters/*.md"] }));
+
+    expect(result.producedFiles).toEqual(["chapters/one.md", "chapters/two.md"]);
+    expect(await fs.readFile(path.join(ws, "chapters", "one.md"), "utf-8")).toBe("shared one");
+    expect(await fs.readFile(path.join(ws, "chapters", "two.md"), "utf-8")).toBe("unit two");
+    await expect(fs.access(path.join(ws, "chapters", "ignored.txt"))).rejects.toThrow();
   });
 
   it("writes a deterministic items fixture for .json outputs", async () => {

@@ -81,6 +81,14 @@ describe("findCapabilityMismatches", () => {
     ]));
   });
 
+  it("allows visual fixtures only when an explicit simulation replaces the model runtime", () => {
+    const wf = WorkflowDef.parse({
+      ir_version: 2,
+      stages: [{ id: "visual", owner: "reviewer", runtime: "codex", image_inputs: ["reports/page.png"], outputs: ["review.md"] }],
+    });
+    expect(findCapabilityMismatches(wf, "codex", { simulate: true })).toEqual([]);
+  });
+
   it("passes clean workflows including loops and foreach", () => {
     const wf = WorkflowDef.parse({
       ir_version: 2,

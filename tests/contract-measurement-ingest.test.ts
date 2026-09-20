@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { ingestEnvelope } from "../src/lib/workflow/measurements.js";
@@ -76,6 +77,20 @@ describe("measurement ingestion", () => {
   it("rejects a metric the unit did not declare", async () => {
     const dir = await withEnvelope([{ ...measured(), metric: "smuggled" }]);
     await expect(ingestEnvelope(dir, STORE, "reports/measurements.json", unit))
+      .rejects.toThrow(/did not declare/i);
+  });
+
+  it("permits only byte-identical undeclared entries carried from the task baseline", async () => {
+    const carried = { ...measured({ metric: "prior_metric", value: 0.4 }) };
+    const current = measured();
+    const dir = await withEnvelope([carried, current]);
+    const baseline = new Map([["prior_metric ", crypto.createHash("sha256").update(JSON.stringify(carried)).digest("hex")]]);
+    const result = await ingestEnvelope(dir, STORE, "reports/measurements.json", unit, baseline);
+    expect(result.appended.map((entry) => entry.metric)).toEqual(["test_coverage"]);
+
+    const altered = { ...carried, value: 0.9 };
+    const alteredDir = await withEnvelope([altered, current]);
+    await expect(ingestEnvelope(alteredDir, STORE, "reports/measurements.json", unit, baseline))
       .rejects.toThrow(/did not declare/i);
   });
 

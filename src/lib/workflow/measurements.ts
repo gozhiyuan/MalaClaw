@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { Observation, ModelJudgment, appendObservation, reserveSequence } from "./observations.js";
@@ -69,6 +70,9 @@ export type IngestResult = {
 export async function ingestEnvelope(
   canonicalDir: string, storePath: string, envelopePath: string,
   unit: { unitKey: string; writes_observations: string[] },
+  /** Entries copied unchanged from the task's input envelope. They are
+   * transport only, never observations this unit is allowed to publish. */
+  carriedEntries: ReadonlyMap<string, string> = new Map(),
 ): Promise<IngestResult> {
   const absolute = path.isAbsolute(envelopePath) ? envelopePath : path.join(canonicalDir, envelopePath);
   const raw = JSON.parse(await fs.readFile(absolute, "utf-8"));
@@ -80,20 +84,27 @@ export async function ingestEnvelope(
   // permanently stored, so a rejected envelope had still changed the store.
   const seen = new Set<string>();
   for (const entry of envelope.measurements) {
-    // A unit that records a metric it never declared is writing an observation
-    // nobody scheduled, which no contract accounted for.
-    if (!declared.has(entry.metric)) {
-      throw new Error(`${unit.unitKey} did not declare observation ${entry.metric} in writes_observations`);
-    }
     const identity = `${entry.metric} ${entry.scope_key}`;
     if (seen.has(identity)) {
       throw new Error(`${unit.unitKey} reports ${identity} twice in one envelope; one measurement has one value`);
     }
     seen.add(identity);
+    // A unit that records a metric it never declared is writing an observation
+    // nobody scheduled, which no contract accounted for. A shared envelope may
+    // preserve another unit's byte-identical prior entry; that is transport,
+    // not a new claim. A changed or newly inserted undeclared entry still
+    // fails closed.
+    if (!declared.has(entry.metric)) {
+      const digest = crypto.createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+      if (carriedEntries.get(identity) !== digest) {
+        throw new Error(`${unit.unitKey} did not declare observation ${entry.metric} in writes_observations`);
+      }
+    }
   }
 
   const result: IngestResult = { appended: [], unavailable: [], deferred: [], outcome: null };
   for (const entry of envelope.measurements) {
+    if (!declared.has(entry.metric)) continue;
     if (entry.status === "unavailable") {
       result.unavailable.push({ metric: entry.metric, scope_key: entry.scope_key, reason: entry.reason });
       continue;

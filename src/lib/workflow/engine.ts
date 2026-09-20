@@ -491,7 +491,13 @@ function unitCapabilityFindings(
       `${spec.key}: allowed_tools requires a CLI harness runtime (claude-code, codex); "${runtimeId}" has no harness tools`,
     );
   }
-  if (spec.image_inputs.length > 0 && !capabilities.image_input) {
+  // Simulation substitutes the deterministic fixture runtime for a model
+  // runtime.  Its artifacts are pre-authored fixtures, so it does not need to
+  // interpret the pixels; rejecting it here made an otherwise zero-spend
+  // fixture rehearsal fall back to a real multimodal worker.  A normal
+  // explicit dry-run remains fail-closed for visual stages.
+  if (spec.image_inputs.length > 0 && !capabilities.image_input
+    && !(selection.simulate && runtimeId === SIMULATION_RUNTIME_ID)) {
     findings.push(
       `${spec.key}: image_inputs requires a runtime with image-input support; "${runtimeId}" cannot attach visual evidence`,
     );
@@ -1681,14 +1687,16 @@ function describeObjective(spec: WorkUnitSpec): string {
  * metric outside that declaration: an observation nobody scheduled is one no
  * contract accounted for. */
 async function ingestUnitEnvelope(
-  spec: WorkUnitSpec, opts: RunFlowOptions, unit: UnitState, taskRoot?: string,
+  spec: WorkUnitSpec, opts: RunFlowOptions, unit: UnitState,
+  task?: { root: string; baselineMeasurementEntries: ReadonlyMap<string, string> },
 ): Promise<void> {
   const envelope = spec.outputs[0];
   if (!envelope) return;
-  const root = taskRoot ?? opts.workspaceDir;
+  const root = task?.root ?? opts.workspaceDir;
   const result = await ingestEnvelope(opts.workspaceDir, opts.workflow.observation_store,
     resolveInside(root, envelope, "measurement envelope"),
-    { unitKey: spec.key, writes_observations: spec.writes_observations ?? [] });
+    { unitKey: spec.key, writes_observations: spec.writes_observations ?? [] },
+    task?.baselineMeasurementEntries);
   unit.observedValues = Object.fromEntries(result.appended.map((record) =>
     [snapshotKey(record.metric, record.scope_key), record.value]));
   // The objective travels WITH the observation. Only the evaluator that took
@@ -2960,7 +2968,7 @@ async function runUnit(
             // closed here instead — the unit fails, and the unit that declared
             // it sees no measurement for this attempt.
             try {
-              await ingestUnitEnvelope(spec, opts, unit, transaction?.workspace.root);
+              await ingestUnitEnvelope(spec, opts, unit, transaction?.workspace);
               if (transaction) await journalTransition(workspaceDir, transaction, "measured");
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error);

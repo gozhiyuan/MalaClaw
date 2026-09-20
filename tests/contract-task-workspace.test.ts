@@ -74,6 +74,15 @@ describe("task workspace", () => {
     expect(ws.baseline.get("src/a.ts")).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it("records shared measurement entries at materialization for strict carry-through", async () => {
+    const entry = { metric: "prior_metric", scope_key: "", status: "measured", value: 1 };
+    const dir = await canonical({ "reports/measurements.json": JSON.stringify({ version: 1, measurements: [entry] }) });
+    const ws = await createTaskWorkspace(dir, { ...unit, reads: ["reports/measurements.json"] },
+      { invocationId: "i1", snapshotId: "s1" });
+    dirs.push(ws.root);
+    expect(ws.baselineMeasurementEntries.get("prior_metric ")).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it("materializes a declared read that does not yet exist as absent", async () => {
     const dir = await canonical({ "src/a.ts": "one" });
     const ws = await createTaskWorkspace(dir, { ...unit, reads: ["src/**", "src/new.ts"] },
