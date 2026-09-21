@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeCodeRuntime } from "../src/lib/workflow/runtimes/claude-code.js";
-import { buildCodexArgs, CodexRuntime, parseCodexTokensUsed } from "../src/lib/workflow/runtimes/codex.js";
+import { buildCodexArgs, CodexRuntime, parseCodexJsonUsage, parseCodexTokensUsed } from "../src/lib/workflow/runtimes/codex.js";
 import { classifyCliFailure, collectProducedFiles, quotaRetryAfterMs } from "../src/lib/workflow/runtimes/classify.js";
 import { runSubprocess } from "../src/lib/workflow/runtimes/subprocess.js";
 import { getWorkerRuntime, listWorkerRuntimes } from "../src/lib/workflow/runtimes/registry.js";
@@ -176,6 +176,21 @@ describe("parseCodexTokensUsed", () => {
   });
 });
 
+describe("parseCodexJsonUsage", () => {
+  it("uses terminal JSONL usage and does not double-count cached input", () => {
+    const output = [
+      '{"type":"thread.started","thread_id":"fixture"}',
+      'wrapper diagnostic that is not JSON',
+      '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":180,"output_tokens":20,"reasoning_output_tokens":5}}',
+    ].join("\n");
+    expect(parseCodexJsonUsage(output)).toEqual({ input_tokens: 200, output_tokens: 25, total_tokens: 225 });
+  });
+
+  it("returns undefined without a usable completed-turn usage envelope", () => {
+    expect(parseCodexJsonUsage('{"type":"turn.started"}\n{"type":"turn.completed"}')).toBeUndefined();
+  });
+});
+
 describe("CodexRuntime (stubbed)", () => {
   it("passes an explicit reasoning effort as a per-worker Codex config override", async () => {
     const ws = await makeWorkspace();
@@ -183,6 +198,7 @@ describe("CodexRuntime (stubbed)", () => {
       model: "gpt-5.6-terra",
       modelReasoningEffort: "high",
     }))).toEqual(expect.arrayContaining([
+      "--json",
       "-m", "gpt-5.6-terra",
       "-c", 'model_reasoning_effort="high"',
     ]));
@@ -230,6 +246,17 @@ describe("CodexRuntime (stubbed)", () => {
     const result = await rt.runStage(request(ws));
     expect(result.outcome).toBe("success");
     expect(result.usage).toEqual({ total_tokens: 17_936 });
+  });
+
+  it("prefers structured terminal JSONL usage on success", async () => {
+    const ws = await makeWorkspace();
+    const rt = new CodexRuntime(stub(
+      `require('fs').writeFileSync('plan.md','# plan');` +
+      `console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:100,output_tokens:8,reasoning_output_tokens:2}}))`,
+    ));
+    const result = await rt.runStage(request(ws));
+    expect(result.outcome).toBe("success");
+    expect(result.usage).toEqual({ input_tokens: 100, output_tokens: 10, total_tokens: 110 });
   });
 
   it("classifies failures from output text", async () => {

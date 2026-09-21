@@ -40,9 +40,49 @@ export function parseCodexTokensUsed(output: string): number | undefined {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+/** Extract the terminal usage envelope from `codex exec --json`.
+ *
+ * The CLI's JSONL stream has useful progress items, but the authoritative
+ * usage is only published on `turn.completed`. Cached input is a subset of
+ * input tokens, so it is deliberately not added a second time. Reasoning
+ * tokens are a separate output category and are included in the recorded
+ * total. Malformed/interleaved lines are ignored to retain the text-trailer
+ * fallback for older CLI versions and wrapper scripts. */
+export function parseCodexJsonUsage(output: string): StageRunResult["usage"] | undefined {
+  let latest: { input?: number; output?: number; reasoning?: number } | undefined;
+  const finite = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  for (const line of output.split(/\r?\n/)) {
+    try {
+      const event = JSON.parse(line) as {
+        type?: unknown;
+        usage?: { input_tokens?: unknown; output_tokens?: unknown; reasoning_output_tokens?: unknown };
+      };
+      if (event.type !== "turn.completed" || !event.usage) continue;
+      const input = finite(event.usage.input_tokens);
+      const outputTokens = finite(event.usage.output_tokens);
+      const reasoning = finite(event.usage.reasoning_output_tokens);
+      if (input !== undefined || outputTokens !== undefined || reasoning !== undefined) {
+        latest = { input, output: outputTokens, reasoning };
+      }
+    } catch {
+      // JSONL may be interleaved with a wrapper's diagnostic output.
+    }
+  }
+  if (!latest) return undefined;
+  const input = latest.input ?? 0;
+  const outputTokens = (latest.output ?? 0) + (latest.reasoning ?? 0);
+  return {
+    ...(latest.input !== undefined ? { input_tokens: input } : {}),
+    ...(latest.output !== undefined || latest.reasoning !== undefined ? { output_tokens: outputTokens } : {}),
+    total_tokens: input + outputTokens,
+  };
+}
+
 export function buildCodexArgs(req: StageRunRequest, options: CodexOptions = {}): string[] {
   return options.argsOverride ?? [
     "exec",
+    "--json",
     "--sandbox", "workspace-write",
     "--skip-git-repo-check",
     "--ephemeral",
@@ -128,12 +168,13 @@ export class CodexRuntime implements WorkerRuntime {
       return { outcome: "worker_error", producedFiles: [], message: result.spawnError, logRef: logPath };
     }
     if (result.code === 0) {
-      const totalTokens = parseCodexTokensUsed(result.output);
+      const usage = parseCodexJsonUsage(result.output);
+      const totalTokens = usage?.total_tokens ?? parseCodexTokensUsed(result.output);
       return {
         outcome: "success",
         producedFiles: await collectProducedFiles(effectRoot(req), req.outputs),
         logRef: logPath,
-        usage: totalTokens !== undefined ? { total_tokens: totalTokens } : undefined,
+        usage: usage ?? (totalTokens !== undefined ? { total_tokens: totalTokens } : undefined),
       };
     }
     const outcome = classifyCliFailure(result.output);
