@@ -68,6 +68,33 @@ export function agentStage(input: StageInput & { runtime?: string }): StageObjec
   return workUnit(input);
 }
 
+export type ArtifactStageInput = Omit<StageInput, "kind" | "reads" | "owns" | "writes"> & {
+  kind?: "mutation" | "measurement";
+  /** Transitive helper/tool dependencies not already named by artifact inputs. */
+  additionalReads?: readonly string[];
+  /** Side effects, intermediates and optional outputs beyond promised outputs. */
+  additionalWrites?: readonly string[];
+};
+
+/** Declare each promised artifact once. This is an opt-in authoring helper,
+ * not inferred permissions: additional effects must still be stated and tested
+ * at task isolation/commit. Existing builders keep their exact semantics. */
+export function artifactStage(input: ArtifactStageInput): StageObject {
+  const { additionalReads = [], additionalWrites = [], ...fields } = input;
+  if (fields.kind !== undefined && fields.kind !== "mutation" && fields.kind !== "measurement") {
+    throw new Error("artifactStage requires a transactional mutation or measurement kind");
+  }
+  const outputs = fields.outputs ?? [];
+  const outputPaths = outputs.map((output) => typeof output === "string" ? output : output.path);
+  const schemas = outputs.flatMap((output) => typeof output !== "string" && output.schema_ref ? [output.schema_ref] : []);
+  const reads = [...new Set([
+    ...(fields.inputs ?? []), ...(fields.optional_inputs ?? []),
+    ...(fields.skills ?? []), ...(fields.image_inputs ?? []), ...schemas, ...additionalReads,
+  ])];
+  const effects = [...new Set([...outputPaths, ...additionalWrites])];
+  return workUnit({ kind: "mutation", ...fields, reads, owns: effects, writes: effects });
+}
+
 /** A deterministic stage: the declared command owns the artifact. */
 export function scriptStage(input: StageInput & { command: CommandInput }): StageObject {
   return workUnit({ runtime: "script", ...input }, DEFAULT_SCRIPT_OWNER);

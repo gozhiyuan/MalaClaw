@@ -2,6 +2,12 @@ import type { z } from "zod";
 import type { StageObject } from "./types.js";
 import type { ModuleContext } from "./module-context.js";
 
+export type ArtifactPort = { path: string; schema_ref?: string };
+export type ModuleArtifacts = {
+  inputs: readonly ArtifactPort[];
+  outputs: readonly ArtifactPort[];
+};
+
 /**
  * A reusable, compile-time expandable group of stages.
  *
@@ -27,6 +33,9 @@ export type WorkflowModule<TConfig> = {
   inputs?: readonly string[];
   /** Artifacts the module promises to produce. Documentation for callers. */
   outputs?: readonly string[];
+  /** Opt-in checked interface. Concrete artifacts only: wildcard/dynamic
+   * dependencies still belong to the expanded IR and engine validation. */
+  artifacts?: ModuleArtifacts;
   /** Runtime capabilities the module's stages need, for human review. The
    *  engine still derives real requirements from the expanded stages. */
   requiredCapabilities?: readonly string[];

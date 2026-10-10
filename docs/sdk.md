@@ -13,6 +13,23 @@ Domain compiler ───┘      (the IR)
 
 ## Authoring a workflow
 
+For a small tested extension, start with
+[`checked-report`](../examples/workflows/checked-report/workflow.ts).
+`artifactStage` derives `reads` from input/skill/image/schema paths and derives
+`owns`/`writes` from outputs; it defaults to transactional `mutation` work.
+Explicit `additionalReads` and `additionalWrites` cover transitive scripts,
+caches, normalization backups and other effects. It does not discover them.
+
+Modules can opt into concrete `artifacts: { inputs, outputs }` ports.
+`composeModules({ externalInputs, modules: [moduleInstance(module, options)] })`
+checks ordered producers, promised outputs and schema identities before emitting
+ordinary IR. Untyped external inputs cannot satisfy typed ports. Wildcard,
+conditional, disabled/skippable or dynamic modules require ordinary composition
+and engine validation; the checker never promises their outputs unconditionally.
+Schema identity is not structural JSON-schema compatibility. Existing SDK
+builders, module composition and generated manifests are unchanged unless the
+new helpers are selected.
+
 ```typescript
 // workflow.ts
 import {

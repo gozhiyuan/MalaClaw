@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -33,6 +33,7 @@ const run = promisify(execFile);
 
 const dirs: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (dirs.length > 0) await fs.rm(dirs.pop()!, { recursive: true, force: true });
 });
 
@@ -113,6 +114,22 @@ describe("lease fencing", () => {
 });
 
 describe("the lock primitive itself", () => {
+  it("recognizes its own claim after temporarily unreadable confirmation", async () => {
+    const dir = await workspace();
+    const lockPath = path.join(dir, "confirmation.lock");
+    const readdir = fs.readdir.bind(fs);
+    let hiddenReads = 0;
+    // A reclaimer can temporarily hide a newly written owner during the first
+    // confirmation and inspection, then restore it before the next poll.
+    vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (args[0] === lockPath && hiddenReads++ < 2) return [];
+      return readdir(...args);
+    }) as typeof fs.readdir);
+    const held = await acquireFileLock(lockPath, { holder: "restored", ttlMs: 30_000, waitMs: 200 });
+    expect((await readLockRecord(lockPath))?.token).toBe(held.token);
+    await releaseFileLock(held);
+  });
+
   it("does not expire underneath the work it guards", async () => {
     // A commit that copies a large workspace can outlast any TTL chosen in
     // advance, and a fence that opens mid-commit is worse than no fence.

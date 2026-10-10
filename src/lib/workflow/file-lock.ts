@@ -224,8 +224,10 @@ export async function acquireFileLock(
 ): Promise<HeldLock> {
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
   const deadline = (opts.now ?? Date.now()) + (opts.waitMs ?? 10_000);
+  // Identity belongs to this acquisition, not one polling iteration. A stale
+  // reclaimer can briefly move and restore our claim during confirmation.
+  const token = crypto.randomUUID();
   for (;;) {
-    const token = crypto.randomUUID();
     try {
       // The claim. Atomic, with no window in which the lock exists but is
       // unowned by anyone.

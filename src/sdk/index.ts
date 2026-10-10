@@ -33,6 +33,7 @@ export type { DefinedWorkflow, ManifestOptions } from "./define-workflow.js";
 
 export {
   action,
+  artifactStage,
   agentStage,
   humanReview,
   remoteJobStage,
@@ -42,12 +43,16 @@ export {
   DEFAULT_REVIEW_OWNER,
   DEFAULT_SCRIPT_OWNER,
 } from "./builders/stage.js";
+export type { ArtifactStageInput } from "./builders/stage.js";
 export { foreachStage } from "./builders/foreach.js";
 export { loopStage } from "./builders/loop.js";
 export { actionDispatchStage } from "./builders/action-dispatch.js";
 
 export { defineModule } from "./define-module.js";
 export type { WorkflowModule } from "./define-module.js";
+export type { ArtifactPort, ModuleArtifacts } from "./define-module.js";
+export { moduleInstance, composeModules } from "./compose-modules.js";
+export type { ModuleInstance } from "./compose-modules.js";
 export { useModule } from "./expand-modules.js";
 export type { UseModuleOptions } from "./expand-modules.js";
 export { createModuleContext, NAMESPACE_SEPARATOR } from "./module-context.js";

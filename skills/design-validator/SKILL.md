@@ -13,6 +13,14 @@ If a check fails without an observed, routable defect, set
 `requires_diagnosis` rather than guessing an owner. Never treat an LLM
 assertion as verification.
 
-Keep validators side-effect free except for declared repair reports. Exercise
+Prefer side-effect-free validators. Any normalization, backup or repair is a
+real write and belongs in the operation's effect contract. Distinguish a
+deterministic integrity defect from a configured acceptance failure and an
+advisory heuristic. Record model judgment and uncertainty separately from
+deterministic provenance; a located excerpt does not prove entailment.
+
+Exercise
 valid, malformed, missing-artifact, stale-observation, and unmeasurable cases
-before attaching a validator to a paid workflow.
+inside task isolation and through commit before attaching a validator to a
+paid workflow. A validator that succeeds in a populated canonical workspace
+may still depend on undeclared inputs or write an undeclared backup.
