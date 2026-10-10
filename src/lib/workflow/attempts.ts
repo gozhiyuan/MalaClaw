@@ -153,6 +153,14 @@ export async function currentState(
 export async function reconcile(
   workspaceDir: string, unitKey: string,
 ): Promise<{ resumable: AttemptTransition[]; uncertain: AttemptTransition[] }> {
+  return summarizeAttemptJournal(await readJournal(workspaceDir, unitKey));
+}
+
+/** Pure projection of one captured journal. Recovery must not classify one
+ * read and choose an invocation from another, potentially newer read. */
+export function summarizeAttemptJournal(
+  entries: readonly AttemptTransition[],
+): { resumable: AttemptTransition[]; uncertain: AttemptTransition[] } {
   const byInvocation = new Map<string, AttemptTransition>();
   // Whether an invocation EVER applied effects, not merely whether its last
   // entry says so. Effects are recorded on the `applied` transition; reading
@@ -160,7 +168,7 @@ export async function reconcile(
   // looked like one that had done nothing, and recovery offered to replay it
   // from scratch on top of bytes already on disk.
   const everApplied = new Set<string>();
-  for (const entry of await readJournal(workspaceDir, unitKey)) {
+  for (const entry of entries) {
     byInvocation.set(entry.invocation_id, entry);
     if (entry.to === "applied" || entry.applied_effects.length > 0) everApplied.add(entry.invocation_id);
   }

@@ -72,6 +72,11 @@ export async function runFlowStatus(): Promise<void> {
     console.log("  No new work is running. Inspect logs, then use `malaclaw flow recover-orphan --yes` to preserve completed checkpoints and make the interrupted unit pending.");
   }
   await printUsageSummary(process.cwd());
+  const unmetered = state.telemetry.unmeteredAttempts;
+  if (unmetered.length > 0) {
+    const units = [...new Set(unmetered.map((entry) => entry.unit_key))].join(", ");
+    console.log(`  ⚠ ${unmetered.length} attempt(s) with unknown usage (${units}); usage totals and run limits exclude them.`);
+  }
 }
 
 export async function runFlowApprove(approvalId: string): Promise<void> {
@@ -420,7 +425,7 @@ async function printUsageSummary(workspaceDir: string): Promise<void> {
 
 function printState(state: {
   status: string;
-  units: Record<string, { status: string; attempts: number }>;
+  units: Record<string, { status: string; attempts: number; remoteSubmissionIntent?: { id: string } }>;
   pendingApprovals: Array<{
     id: string;
     stageId: string;
@@ -433,6 +438,10 @@ function printState(state: {
   for (const [key, unit] of Object.entries(state.units)) {
     const mark = unit.status === "succeeded" ? "✓" : unit.status === "skipped" ? "⊘" : unit.status === "failed" ? "✗" : "·";
     console.log(`  ${mark} ${key} (${unit.status}, attempts: ${unit.attempts})`);
+    if (unit.remoteSubmissionIntent) {
+      console.log(`     remote submission unresolved: ${unit.remoteSubmissionIntent.id}`);
+      console.log("     Inspect the provider, then use malaclaw flow reconcile-remote with this unit and intent ID.");
+    }
   }
   for (const approval of state.pendingApprovals) {
     const target = [approval.stageId, approval.stepId, approval.itemId].filter(Boolean).join(" / ");
@@ -632,6 +641,12 @@ export async function runFlowResolveBlockCommand(
     const state = await loadFlowState(workspaceDir);
     const block = state ? activeBlocks(state).find((candidate) => candidate.id === blockId) : undefined;
     if (!block) throw new Error(`no standing block ${blockId}; run \`malaclaw flow blocks\` to list them`);
+    // Clearing this block without settling its attempt leaves the attempt
+    // uncertain, and the next run raises the block again.
+    if (block.outcome === "requires_reconciliation") {
+      throw new Error(`block ${blockId} stands for an uncertain attempt; inspect it and use ` +
+        "`malaclaw flow reconcile-attempt` rather than resolving the block");
+    }
     // A block that a repair CAN clear must go through the repair, so an
     // operator does not assert what a measurement would have decided. A block a
     // repair cannot clear is an operator's either way — and refusing both is

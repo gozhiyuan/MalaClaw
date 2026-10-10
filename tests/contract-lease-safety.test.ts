@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -61,7 +61,7 @@ describe("lease safety", () => {
     const held = await acquireLease(dir, "u", "worker-1", 200, Date.now());
     const stop = startHeartbeat(dir, "u", held.lease!.token, 50);
     await new Promise((resolve) => setTimeout(resolve, 320));
-    stop();
+    await stop();
     // A runtime with no event stream must not lose its lease for being quiet.
     expect(Date.parse((await readLease(dir, "u"))!.lease_expires_at)).toBeGreaterThan(Date.now());
   });
@@ -71,7 +71,39 @@ describe("lease safety", () => {
     const held = await acquireLease(dir, "u", "worker-1", 200, Date.now());
     const stop = startHeartbeat(dir, "u", held.lease!.token, 50);
     await releaseLease(dir, "u", held.lease!.token);
-    stop();
+    await stop();
     expect(await acquireLease(dir, "u", "worker-2", 60_000, Date.now())).toMatchObject({ status: "acquired" });
+  });
+
+  it("drains a pending heartbeat read and does not renew after stop", async () => {
+    const dir = await workspace();
+    const held = await acquireLease(dir, "u", "worker-1", 60_000, Date.now());
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const original = fs.readFile.bind(fs);
+    const file = path.join(dir, ".malaclaw", "leases", "u.json");
+    const spy = vi.spyOn(fs, "readFile").mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+      if (args[0] === file) { entered(); await blocked; }
+      return original(...args);
+    });
+    const stop = startHeartbeat(dir, "u", held.lease!.token, 10);
+    let stopped: void | Promise<void>;
+    try {
+      await started;
+      stopped = stop();
+      let drained = false;
+      void Promise.resolve(stopped).then(() => { drained = true; });
+      await Promise.resolve();
+      expect(drained).toBe(false);
+      release();
+      await stopped;
+    } finally {
+      release();
+      await stop();
+      spy.mockRestore();
+    }
+    expect((await readLease(dir, "u"))!.renewals_without_progress).toBe(0);
   });
 });

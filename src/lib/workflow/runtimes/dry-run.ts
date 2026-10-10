@@ -112,7 +112,8 @@ export class DryRunRuntime implements WorkerRuntime {
   readonly id = "dry-run";
   // A simulator accepts every contract: workflows written for harness
   // runtimes must stay dry-runnable in CI.
-  readonly capabilities = CLI_HARNESS_CAPABILITIES;
+  // ...but it calls no model, so it spends nothing it could fail to report.
+  readonly capabilities = { ...CLI_HARNESS_CAPABILITIES, meters_usage: false };
   private readonly fixtures: Record<string, string>;
   private readonly outcomes: Record<string, StageRunOutcome[]>;
   private readonly faults: Record<string, DryRunFault[]>;

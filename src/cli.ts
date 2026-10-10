@@ -205,6 +205,37 @@ flow
   });
 
 flow
+  .command("reconcile-remote <unitKey>")
+  .description("Record an explicit provider inspection of an uncertain remote submission; does not run work")
+  .requiredOption("--intent <id>", "Exact saved submission intent ID")
+  .requiredOption("--reason <text>", "Provider inspection rationale (only its digest is retained)")
+  .requiredOption("--yes", "Confirm you independently checked the provider's submission outcome")
+  .option("--job-id <id>", "Existing job found at the provider")
+  .option("--adapter <id>", "Provider identity for the existing job")
+  .option("--not-submitted", "Provider inspection established that no job was submitted")
+  .action(async (unitKey, opts) => {
+    if (opts.notSubmitted ? (opts.jobId || opts.adapter) : (!opts.jobId || !opts.adapter))
+      throw new Error("Choose --not-submitted OR both --job-id and --adapter");
+    const { reconcileRemoteSubmission } = await import("./lib/workflow/remote-reconciliation.js");
+    await reconcileRemoteSubmission(process.cwd(), unitKey, opts.intent,
+      opts.notSubmitted ? { outcome: "not_submitted" } : { outcome: "job_found", jobId: opts.jobId, adapter: opts.adapter }, opts.reason);
+    console.log("Remote submission reconciled. Use the normal retry/resume path; artifact validators and approvals remain in force.");
+  });
+
+flow
+  .command("reconcile-attempt <unitKey>")
+  .description("Record an explicit inspection of an uncertain local attempt that applied nothing; does not run work")
+  .requiredOption("--invocation <id>", "Exact interrupted invocation ID named by the block")
+  .requiredOption("--not-applied", "Inspection established that the attempt applied no effects")
+  .requiredOption("--reason <text>", "What you checked (only its digest is retained)")
+  .requiredOption("--yes", "Confirm you inspected the attempt and no worker for it remains")
+  .action(async (unitKey, opts) => {
+    const { reconcileAttempt } = await import("./lib/workflow/attempt-reconciliation.js");
+    await reconcileAttempt(process.cwd(), unitKey, opts.invocation, opts.reason);
+    console.log("Attempt reconciled as not applied. The unit reruns as a new, counted attempt under its validators.");
+  });
+
+flow
   .command("recover-orphan")
   .description("Recover a crashed scheduler after confirming no worker process remains")
   .requiredOption("--yes", "Confirm that the scheduler and its worker are no longer running")

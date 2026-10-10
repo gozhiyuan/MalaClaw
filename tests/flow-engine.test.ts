@@ -6,6 +6,8 @@ import { WorkflowDef } from "../src/lib/schema.js";
 import { runFlow, approveFlow, cancelFlow, recoverOrphanedFlow, getFlowStatus, pauseFlow, resumeFlow, retryFailedFlow, migrateFlow, reopenFlowFrom } from "../src/lib/workflow/engine.js";
 import { DryRunRuntime } from "../src/lib/workflow/runtimes/dry-run.js";
 import { readEvents, readFlowControl } from "../src/lib/workflow/state.js";
+import { acquireLease, readLease } from "../src/lib/workflow/leases.js";
+import { acquireFlowLock, releaseFlowLock } from "../src/lib/workflow/lock.js";
 import { readFlowFailures } from "../src/lib/workflow/failures.js";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "../src/lib/workflow/runtimes/base.js";
 import { CLI_HARNESS_CAPABILITIES } from "../src/lib/workflow/runtimes/base.js";
@@ -108,6 +110,33 @@ describe("runFlow", () => {
     const events = await readEvents(ws);
     expect(events.filter((event) => event.type === "unit_started" && event.key === "plan")).toHaveLength(1);
     expect(events.filter((event) => event.type === "unit_started" && event.key === "build")).toHaveLength(2);
+  });
+
+  it.each(["matching", "different"])("fences the %s interrupted lease during explicit orphan recovery", async identity => {
+    const ws = await makeWorkspace();
+    await runFlow({ workflow: simpleWf, workspaceDir: ws, runtime: new DryRunRuntime() });
+    const statePath = path.join(ws, ".malaclaw/flow/state.json");
+    const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+    state.status = "running";
+    state.units.build.status = "running";
+    state.units.build.invocationId = "interrupted";
+    await fs.writeFile(statePath, JSON.stringify(state));
+    await acquireLease(ws, "build", "fixture", 60_000, Date.now(), identity === "matching" ? "interrupted" : "new-owner");
+    if (identity === "matching") {
+      expect((await recoverOrphanedFlow(ws)).units.build.status).toBe("pending");
+      expect(await readLease(ws, "build")).toBeNull();
+    } else {
+      await expect(recoverOrphanedFlow(ws)).rejects.toThrow(/recorded interrupted invocation/);
+      expect((await readLease(ws, "build"))?.invocation_id).toBe("new-owner");
+      expect(JSON.parse(await fs.readFile(statePath, "utf8")).units.build.status).toBe("running");
+    }
+  });
+
+  it("refuses orphan recovery while a live coordinator holds the workspace lock", async () => {
+    const ws = await makeWorkspace();
+    const lock = await acquireFlowLock(ws, "live-coordinator");
+    try { await expect(recoverOrphanedFlow(ws)).rejects.toThrow(/locked by live-coordinator/); }
+    finally { await releaseFlowLock(ws, lock); }
   });
 
   it("runs sequential stages to completion and writes artifacts + events", async () => {

@@ -3,11 +3,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { WorkflowDef, StandardStage } from "../src/lib/schema.js";
-import { approveFlow, respondToApproval, runFlow } from "../src/lib/workflow/engine.js";
+import { approveFlow, approveAllFlow, respondToApproval, runFlow } from "../src/lib/workflow/engine.js";
 import { DryRunRuntime } from "../src/lib/workflow/runtimes/dry-run.js";
-import { loadFlowState, readEvents, promptsDir } from "../src/lib/workflow/state.js";
+import { loadFlowState, saveFlowState, readEvents, promptsDir } from "../src/lib/workflow/state.js";
 import { readReviewResponse } from "../src/lib/workflow/human-review.js";
 import { clearSchemaCache } from "../src/lib/workflow/json-schema-validator.js";
+import { captureReviewSnapshot, assertReviewSnapshotCurrent } from "../src/lib/workflow/review-snapshot.js";
 
 const tempDirs: string[] = [];
 async function makeWorkspace(files: Record<string, string> = {}): Promise<string> {
@@ -67,6 +68,106 @@ describe("HumanReviewRequest schema", () => {
 });
 
 describe("review requests on pending approvals", () => {
+  it.each(["plain", "typed", "batch"])("rejects %s approval after the queued artifact changed without releasing the gate", async mode => {
+    const ws = await makeWorkspace();
+    const approval = await pauseAtReview(ws);
+    await fs.appendFile(path.join(ws, "reports/design.md"), "Changed after review request");
+    const operation = mode === "plain" ? approveFlow(ws, approval.id)
+      : mode === "batch" ? approveAllFlow(ws) : respondToApproval(ws, approval.id, { outcome: "approve" });
+    await expect(operation).rejects.toThrow("changed since the question");
+    const state = (await loadFlowState(ws))!;
+    expect(state.pendingApprovals).toHaveLength(1);
+    expect(state.units.design.approvalGranted).toBe(false);
+    expect(await readReviewResponse(ws, approval.id)).toBeNull();
+  });
+
+  it("rejects forged response hashes rather than trusting caller metadata", async () => {
+    const ws = await makeWorkspace();
+    const approval = await pauseAtReview(ws);
+    await expect(respondToApproval(ws, approval.id, { outcome: "approve",
+      reviewed_artifact_hashes: { "reports/design.md": `sha256:${"0".repeat(64)}` } }))
+      .rejects.toThrow("do not match the queued revision");
+    expect((await loadFlowState(ws))!.pendingApprovals).toHaveLength(1);
+  });
+
+  it("does not carry a granted review forward when its bytes change before resume", async () => {
+    const ws = await makeWorkspace();
+    const approval = await pauseAtReview(ws);
+    await approveFlow(ws, approval.id);
+    await fs.appendFile(path.join(ws, "reports/design.md"), "Changed after approval");
+    await expect(runFlow({ workflow: reviewWorkflow(), workspaceDir: ws, runtime: new DryRunRuntime() }))
+      .rejects.toThrow("changed since the question");
+    expect((await loadFlowState(ws))!.units.build.status).toBe("pending");
+  });
+
+  it("requires explicit review after binding a legacy pending question", async () => {
+    const ws = await makeWorkspace();
+    const approval = await pauseAtReview(ws);
+    const state = (await loadFlowState(ws))!;
+    delete state.pendingApprovals[0].reviewSnapshot;
+    await saveFlowState(ws, state);
+    await expect(approveFlow(ws, approval.id)).rejects.toThrow("Legacy approval had no revision binding");
+    const bound = (await loadFlowState(ws))!;
+    expect(bound.pendingApprovals[0].reviewSnapshot).toBeDefined();
+    expect(bound.units.design.approvalGranted).toBe(false);
+    expect((await approveFlow(ws, approval.id)).units.design.approvalGranted).toBe(true);
+  });
+
+  it("requeues a lost post-work approval without repeating successful work", async () => {
+    const ws = await makeWorkspace();
+    await pauseAtReview(ws);
+    const state = (await loadFlowState(ws))!;
+    const attempts = state.units.design.attempts;
+    state.pendingApprovals = [];
+    state.status = "idle";
+    await saveFlowState(ws, state);
+    const restored = await runFlow({ workflow: reviewWorkflow(), workspaceDir: ws, runtime: new DryRunRuntime() });
+    expect(restored.status).toBe("paused_for_approval");
+    expect(restored.pendingApprovals[0].reviewSnapshot).toBeDefined();
+    expect(restored.units.design.attempts).toBe(attempts);
+    expect(restored.units.build.attempts).toBe(0);
+  });
+
+  it("binds previously absent related artifacts and newly matching review glob entries", async () => {
+    const ws = await makeWorkspace();
+    const approval = await pauseAtReview(ws, { question: "Review all details", related_artifacts: ["extra/*.md", "missing.md"] });
+    expect(approval.reviewSnapshot!.hashes["missing.md"]).toBeNull();
+    await fs.mkdir(path.join(ws, "extra"));
+    await fs.writeFile(path.join(ws, "extra/new.md"), "new dependency");
+    await expect(approveFlow(ws, approval.id)).rejects.toThrow("changed since the question");
+  });
+
+  it("fences another dispatch when an intermediate stage changes approved work in the same run", async () => {
+    const ws = await makeWorkspace();
+    const workflow = WorkflowDef.parse({ ir_version: 2, stages: [
+      { id: "design", owner: "architect", outputs: ["reports/design.md"], requires_human_approval: true },
+      { id: "change", owner: "architect", outputs: ["reports/design.md"] },
+      { id: "build", owner: "pm", inputs: ["reports/design.md"], outputs: ["build/out.md"] },
+    ] });
+    const paused = await runFlow({ workflow, workspaceDir: ws, runtime: new DryRunRuntime() });
+    await approveFlow(ws, paused.pendingApprovals[0].id);
+    await expect(runFlow({ workflow, workspaceDir: ws, runtime: new DryRunRuntime() }))
+      .rejects.toThrow("changed since the question");
+    expect((await loadFlowState(ws))!.units.build.attempts).toBe(0);
+  });
+
+  it("does not read review artifacts through a directory symlink outside the workspace", async () => {
+    const ws = await makeWorkspace();
+    const outside = await makeWorkspace({ "private.md": "must not be reviewed" });
+    await fs.symlink(outside, path.join(ws, "linked"), "dir");
+    await expect(captureReviewSnapshot(ws, ["linked/private.md"])).rejects.toThrow("escapes workspace");
+  });
+
+  it("records absence but rejects new concrete artifacts and deleted reviewed bytes", async () => {
+    const ws = await makeWorkspace({ "present.md": "reviewed" });
+    const snapshot = await captureReviewSnapshot(ws, ["present.md", "absent.md"]);
+    await fs.writeFile(path.join(ws, "absent.md"), "new");
+    await expect(assertReviewSnapshotCurrent(ws, snapshot)).rejects.toThrow("changed since the question");
+    await fs.unlink(path.join(ws, "absent.md"));
+    await fs.unlink(path.join(ws, "present.md"));
+    await expect(assertReviewSnapshotCurrent(ws, snapshot)).rejects.toThrow("changed since the question");
+  });
+
   it("attaches the question and related artifacts to the approval", async () => {
     const ws = await makeWorkspace();
     const approval = await pauseAtReview(ws, {

@@ -10,6 +10,22 @@ projects. It turns a project-local `malaclaw.yaml` into a resumable flow with
 file-backed state, approval gates, validators, bounded retries, loops, fanout,
 and worker-runtime dispatch.
 
+The transactional execution-store adapter and attempt protocol are currently
+under qualification, not selected by the public engine. The existing task
+contract cycle has an internal accepted-backend qualification hook, not a public
+backend switch or complete-run integration. Treat them as a replacement
+boundary in progress, never a second scheduler or independently authoritative
+dual-write store. Activation requires versioned backend selection, artifact
+acceptance/recovery, budget and approval integration, and migration tests.
+Run/control entry points delegate to `FlowPersistence`'s file repository.
+`TransactionalFlowPersistence` is a qualified component sharing ExecutionStore,
+not independent permission to select SQL for a public run or legacy workspace.
+Run/control helpers now support an asynchronous persistence qualification scope.
+The public engine binds its file repository through that scope. Foreign roots,
+late callbacks and mixed-authority legacy execution fail closed; this is not
+public SQL backend selection. Do not bypass its guards to activate only part
+of transactional execution.
+
 Keep `malaclaw.yaml` as the canonical workflow IR. Do not add a competing
 scheduler, state store, or detached execution path. A harness worker makes an
 intellectual judgment; scripts enforce schemas, provenance, limits, artifacts,
@@ -34,6 +50,10 @@ MalaClaw. MrMaLiang is an application layer that consumes this runtime.
 - Preserve the normal remote-job lifecycle: `submit`, `status`, `collect`, and
   `cancel`. The engine persists the provider handle and must be able to resume
   a job after restart.
+- Remote submission intent is saved before invoking an adapter. An unresolved
+  intent must survive recovery/retry and cannot be cleared by reset, reopen or
+  simulation. Use the shared remote-reconciliation service after explicit
+  provider inspection; never infer non-submission from a missing local receipt.
 - Use structured script commands (`cmd` and `args`); do not introduce shell
   interpolation for workflow commands.
 - Stage IDs and emitted IR are compatibility contracts. Protect SDK/compiler

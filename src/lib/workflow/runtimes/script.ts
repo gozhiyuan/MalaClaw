@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { RuntimeHealth, StageRunRequest, StageRunResult, WorkerRuntime } from "./base.js";
 import { DETERMINISTIC_CAPABILITIES, effectRoot } from "./base.js";
 import { runSubprocess } from "./subprocess.js";
+import { decodeWorkerFailure } from "../failure-protocol.js";
 
 /** Deterministic-script worker: runs the stage's structured command
  *  (no shell interpolation) with the stage contract exposed via env vars.
@@ -66,11 +67,14 @@ export class ScriptRuntime implements WorkerRuntime {
       emit({ type: "completed" });
       return { outcome: "success", producedFiles: req.outputs, logRef: logPath };
     }
-    emit({ type: "failed", error: { code: `exit_${result.code}`, message: `script exited with code ${result.code}` } });
+    const failure = decodeWorkerFailure(result.output);
+    emit({ type: "failed", error: { code: failure?.code ?? `exit_${result.code}`,
+      message: failure?.message ?? `script exited with code ${result.code}` } });
     return {
       outcome: "worker_error",
       producedFiles: [],
-      message: `script exited with code ${result.code}`,
+      message: failure?.message ?? `script exited with code ${result.code}`,
+      ...(failure ? { failure } : {}),
       logRef: logPath,
     };
   }

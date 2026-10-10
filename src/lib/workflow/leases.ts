@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { withFileLock } from "./file-lock.js";
 import { canonicalJson } from "./canonical.js";
+import { startRenewalLoop } from "./lease-heartbeat.js";
 import type { AttemptTransition } from "./attempts.js";
 
 /** True only for "this path does not exist". A permission or I/O failure means
@@ -218,18 +219,13 @@ async function renewUnderLock(
  * honest signal, and it is better than treating silence as death. */
 export function startHeartbeat(
   workspaceDir: string, unitKey: string, token: string, intervalMs: number, ttlMs = intervalMs * 4,
-): () => void {
-  const timer = setInterval(() => {
-    void (async () => {
-      const held = await readLease(workspaceDir, unitKey).catch(() => null);
-      if (!held || held.token !== token) { clearInterval(timer); return; }
-      await renewLease(workspaceDir, unitKey, token, held.progress_sequence, ttlMs, Date.now()).catch(() => {
-        clearInterval(timer);
-      });
-    })();
+): () => Promise<void> {
+  return startRenewalLoop(async stopped => {
+    const held = await readLease(workspaceDir, unitKey).catch(() => null);
+    if (stopped() || !held || held.token !== token) return false;
+    await renewLease(workspaceDir, unitKey, token, held.progress_sequence, ttlMs, Date.now());
+    return true;
   }, intervalMs);
-  if (typeof timer.unref === "function") timer.unref();
-  return () => clearInterval(timer);
 }
 
 export async function releaseLease(workspaceDir: string, unitKey: string, token: string): Promise<void> {

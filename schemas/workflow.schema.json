@@ -732,6 +732,9 @@
                               "type": "string",
                               "minLength": 1
                             },
+                            "when": {
+                              "type": "string"
+                            },
                             "item_name": {
                               "type": "string",
                               "default": "item"

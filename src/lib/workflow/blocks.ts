@@ -92,12 +92,39 @@ export type Block = z.infer<typeof Block>;
 
 export type BlockedState = { blocks: Block[] };
 
+/** One definition of the block an uncertain attempt raises, shared by the
+ * engine that raises it, the message that names its command, and the
+ * reconciliation that clears it. */
+export function reconcileBlockId(unitKey: string, invocationId: string): string {
+  return `block-${unitKey}-${invocationId}-reconcile`;
+}
+
+/** The interrupted invocation a reconciliation block stands for, if known. */
+export function reconcileBlockInvocation(block: Block): string | undefined {
+  const prefix = `block-${block.unit_key}-`;
+  if (block.outcome !== "requires_reconciliation" || !block.id.startsWith(prefix) || !block.id.endsWith("-reconcile")) return undefined;
+  const invocation = block.id.slice(prefix.length, -"-reconcile".length);
+  return invocation && invocation !== "unknown" ? invocation : undefined;
+}
+
+/** The command that can actually clear this block. A reconciliation block is
+ * not cleared by a repair or an override: either leaves the attempt uncertain
+ * and the next run raises it again. */
+function clearingAction(block: Block): string {
+  const invocation = reconcileBlockInvocation(block);
+  if (invocation) {
+    return `inspect ${block.unit_key}'s interrupted attempt, then \`malaclaw flow reconcile-attempt ${block.unit_key} ` +
+      `--invocation ${invocation} --not-applied --reason <what you checked> --yes\``;
+  }
+  return `\`malaclaw flow repair-block ${block.id}\``;
+}
+
 export class BlockedWorkspaceError extends Error {
   constructor(readonly blocks: Block[]) {
     super(
       `this workspace is blocked by ${blocks.length} unresolved block(s): ` +
       `${blocks.map((block) => `${block.id} (${block.outcome} on ${block.unit_key})`).join(", ")}. ` +
-      `Run \`malaclaw flow repair-block\` to inspect and clear them; ordinary execution is refused ` +
+      `To clear: ${blocks.map(clearingAction).join("; ")}. Ordinary execution is refused ` +
       `because a downstream unit would build on a state nobody decided to keep.`);
     this.name = "BlockedWorkspaceError";
   }

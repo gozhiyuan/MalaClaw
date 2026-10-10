@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { matchesEnvelope } from "../schema.js";
+import { ArtifactSnapshot, snapshotGrantMatches, type TaskInputSource } from "./artifact-snapshot.js";
 
 export type EffectUnit = {
   unitKey: string;
@@ -26,6 +27,8 @@ export type TaskWorkspace = {
    * while adding its own observation; ingestion uses this to distinguish a
    * carried entry from an undeclared new observation. */
   baselineMeasurementEntries: Map<string, string>;
+  /** Accepted revision bindings, not mutable canonical projection bytes. */
+  artifactSnapshot?: ArtifactSnapshot;
 };
 
 const ENGINE_STATE = ".malaclaw";
@@ -88,41 +91,63 @@ export async function listWorkspaceFiles(canonicalDir: string): Promise<string[]
  * impossible rather than merely detectable: post-hoc hashing of the live
  * workspace can observe writes, but nothing observes a read. */
 export async function createTaskWorkspace(
-  canonicalDir: string, unit: EffectUnit, opts: { invocationId: string; snapshotId: string },
+  canonicalDir: string, unit: EffectUnit,
+  opts: { invocationId: string; snapshotId: string; inputSource?: TaskInputSource },
 ): Promise<TaskWorkspace> {
+  const artifactSnapshot = opts.inputSource ? ArtifactSnapshot.parse(opts.inputSource.snapshot) : undefined;
+  if (artifactSnapshot && !snapshotGrantMatches(artifactSnapshot, unit))
+    throw new Error("Accepted input snapshot does not match the task's declared grant");
+  const available = artifactSnapshot
+    ? artifactSnapshot.entries.filter(entry => entry.blob !== null).map(entry => entry.path)
+    : await walk(canonicalDir, canonicalDir);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), `malaclaw-task-${unit.unitKey}-`));
-  const available = await walk(canonicalDir, canonicalDir);
   const baseline = new Map<string, string>();
   const baselineMeasurementEntries = new Map<string, string>();
-  for (const rel of available.sort()) {
-    if (!unit.reads.some((pattern) => matchesEnvelope(pattern, rel))) continue;
-    const source = path.join(canonicalDir, rel);
-    const target = path.join(root, rel);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    const bytes = await fs.readFile(source);
-    await fs.writeFile(target, bytes);
-    // Digest the CANONICAL bytes at copy time; this is the diff baseline.
-    baseline.set(rel, crypto.createHash("sha256").update(bytes).digest("hex"));
-    if (rel === "reports/measurements.json") {
-      try {
-        const parsed = JSON.parse(bytes.toString("utf-8")) as { measurements?: unknown };
-        if (Array.isArray(parsed.measurements)) {
-          for (const entry of parsed.measurements) {
-            if (entry === null || typeof entry !== "object") continue;
-            const metric = (entry as { metric?: unknown }).metric;
-            const scope = (entry as { scope_key?: unknown }).scope_key;
-            if (typeof metric !== "string" || (scope !== undefined && typeof scope !== "string")) continue;
-            baselineMeasurementEntries.set(`${metric} ${scope ?? ""}`,
-              crypto.createHash("sha256").update(JSON.stringify(entry)).digest("hex"));
+  try {
+    for (const rel of available.sort()) {
+      if (!unit.reads.some((pattern) => matchesEnvelope(pattern, rel))) continue;
+      const target = path.join(root, rel);
+      const bytes = opts.inputSource ? await opts.inputSource.read(rel) : await fs.readFile(path.join(canonicalDir, rel));
+      const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+      if (artifactSnapshot) {
+        const expected = artifactSnapshot.entries.find(entry => entry.path === rel)?.blob;
+        if (!expected || expected.digest !== digest || expected.bytes !== bytes.length)
+          throw new Error("Materialized bytes do not match the accepted artifact revision");
+      }
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      // Distinct catalog keys must not overwrite one physical input on a
+      // case-insensitive filesystem. The task root starts empty.
+      const file = await fs.open(target, "wx").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "EEXIST") throw new Error("Accepted input paths collide on this filesystem");
+        throw error;
+      });
+      try { await file.writeFile(bytes); } finally { await file.close(); }
+      baseline.set(rel, digest);
+      if (rel === "reports/measurements.json") {
+        try {
+          const parsed = JSON.parse(bytes.toString("utf-8")) as { measurements?: unknown };
+          if (Array.isArray(parsed.measurements)) {
+            for (const entry of parsed.measurements) {
+              if (entry === null || typeof entry !== "object") continue;
+              const metric = (entry as { metric?: unknown }).metric;
+              const scope = (entry as { scope_key?: unknown }).scope_key;
+              if (typeof metric !== "string" || (scope !== undefined && typeof scope !== "string")) continue;
+              baselineMeasurementEntries.set(`${metric} ${scope ?? ""}`,
+                crypto.createHash("sha256").update(JSON.stringify(entry)).digest("hex"));
+            }
           }
-        }
-      } catch { /* malformed input remains the measurement command's problem */ }
+        } catch { /* malformed input remains the measurement command's problem */ }
+      }
     }
+    return {
+      root, unitKey: unit.unitKey, invocationId: opts.invocationId, snapshotId: opts.snapshotId,
+      baseline, baselineMeasurementEntries,
+      ...(artifactSnapshot ? { artifactSnapshot } : {}),
+    };
+  } catch (error) {
+    await fs.rm(root, { recursive: true, force: true });
+    throw error;
   }
-  return {
-    root, unitKey: unit.unitKey, invocationId: opts.invocationId, snapshotId: opts.snapshotId,
-    baseline, baselineMeasurementEntries,
-  };
 }
 
 /** Inject only the kernel-issued producer receipts into an isolated task.

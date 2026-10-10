@@ -600,6 +600,8 @@ export const ForeachStage = z
     title: z.string().optional(),
     phase: z.string().regex(/^[a-z][a-z0-9_-]*$/).optional(),
     foreach: z.string().min(1), // path into an artifact, e.g. "outline.sections"
+    /** Evaluated before expansion, so a skipped fanout needs no item artifact. */
+    when: z.string().optional(),
     item_name: z.string().default("item"),
     max_parallel: z.number().int().min(1).default(1),
     skippable: z.boolean().default(false),

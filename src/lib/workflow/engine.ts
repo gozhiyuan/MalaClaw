@@ -2,6 +2,7 @@ import nodeCrypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { withCancellationWatch } from "./cancellation-watch.js";
 import type {
   ActionDispatchStage,
   ForeachStage,
@@ -19,7 +20,7 @@ import {
   appendEvent,
   clearFlowControl,
   checkpointsDir,
-  initFlowState,
+  createInitialFlowState,
   loadFlowState,
   promptsDir,
   logsDir,
@@ -53,12 +54,12 @@ import {
 } from "./validator-types.js";
 import {
   assertSafeApprovalId,
-  hashReviewedArtifacts,
   ReviewResponse,
   reviewResponseFeedback,
   validateReviewResponse,
   writeReviewResponse,
 } from "./human-review.js";
+import { captureReviewSnapshot, assertReviewSnapshotCurrent } from "./review-snapshot.js";
 import { getWorkerRuntime } from "./runtimes/registry.js";
 import { acquireFlowLock, releaseFlowLock, FlowLockHeldError } from "./lock.js";
 import type { StageRunResult, WorkerRuntime } from "./runtimes/base.js";
@@ -70,7 +71,7 @@ import {
 } from "./failures.js";
 import { pendingCommits, reconcileCommit } from "./effects.js";
 import { assertRunnable } from "./blocks.js";
-import { activeBlocks, raiseBlock, OPERATOR_CAPABILITY, type Block } from "./blocks.js";
+import { activeBlocks, raiseBlock, reconcileBlockId, OPERATOR_CAPABILITY, type Block } from "./blocks.js";
 import { blocksWorkspace } from "./outcomes.js";
 import { contractAction, type ContractOutcome } from "./outcomes.js";
 import { evaluateContract } from "./acceptance.js";
@@ -95,8 +96,9 @@ import {
   beginTransaction, commitTransaction, declaresEffects, endTransaction, journalTransition,
   transactionKey, type EffectDeclaration, type Transaction, type TransactionTerminal,
 } from "./contract-cycle.js";
-import { readJournal, reconcile, RUNNER_ID } from "./attempts.js";
-import { readLease } from "./leases.js";
+import { readJournal, RUNNER_ID } from "./attempts.js";
+import { decideAttemptRecovery, type AttemptRecoveryPlan } from "./recovery-plan.js";
+import { readLease, releaseLease } from "./leases.js";
 import {
   affordable, readVerdict, runMaterializer, runVerifier, runOutcomeSink, readDiagnosis,
   outsideEnvelope, CostEstimate,
@@ -104,6 +106,9 @@ import {
 } from "./dispatch-protocol.js";
 import { runSubprocess } from "./runtimes/subprocess.js";
 import { readCheckpointIndex, writeCheckpointIndex } from "./checkpoint-index.js";
+import { remoteSubmissionHooks } from "./remote-reconciliation.js";
+import { assertFileFlowExecution, scopedFlowPersistence, withFlowPersistence } from "./flow-context.js";
+import { createFileFlowPersistence } from "./state.js";
 import { isMetricCriterion } from "../schema.js";
 import type { Criterion, MetricCriterion, MustImprove } from "../schema.js";
 
@@ -754,6 +759,11 @@ function usageTokens(usage?: StageRunResult["usage"]): number {
   return usage.total_tokens ?? (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0);
 }
 
+function reportsTokens(usage?: StageRunResult["usage"]): boolean {
+  return usage !== undefined && [usage.total_tokens, usage.input_tokens, usage.output_tokens]
+    .some((value) => typeof value === "number" && Number.isFinite(value));
+}
+
 /** Attempt-level telemetry: EVERY attempt's tokens and active time are
  *  recorded in state (failed and retried attempts included), so run limits
  *  never undercount consumption. */
@@ -764,9 +774,17 @@ async function recordAttemptTelemetry(
   result: StageRunResult,
   startedAtMs: number,
   runtime: string,
-  model?: string,
+  model: string | undefined,
+  metersUsage: boolean | undefined,
+  invocationId: string | undefined,
 ): Promise<void> {
   state.telemetry.recordedTokens += usageTokens(result.usage);
+  if (metersUsage && !reportsTokens(result.usage)) {
+    state.telemetry.unmeteredAttempts.push({
+      unit_key: unitKey, ...(invocationId ? { invocation_id: invocationId } : {}),
+      reason: "usage_not_reported", outcome: result.outcome, at: new Date().toISOString(),
+    });
+  }
   const elapsedMs = Math.max(0, Date.now() - startedAtMs);
   state.telemetry.activeMs += elapsedMs;
   await appendEvent(workspaceDir, {
@@ -788,16 +806,18 @@ export type RunLimitCheck = { exceeded: boolean; reason?: string };
 export function checkRunLimits(workflow: WorkflowDef, state: FlowState): RunLimitCheck {
   const limits = workflow.run_limits;
   if (!limits) return { exceeded: false };
+  const unknown = state.telemetry.unmeteredAttempts.length;
+  const unmetered = unknown > 0 ? `; ${unknown} attempt(s) with unknown usage are not included` : "";
   if (limits.max_recorded_tokens !== undefined && state.telemetry.recordedTokens >= limits.max_recorded_tokens) {
     return {
       exceeded: true,
-      reason: `recorded tokens ${state.telemetry.recordedTokens.toLocaleString("en-US")} reached max_recorded_tokens ${limits.max_recorded_tokens.toLocaleString("en-US")}`,
+      reason: `recorded tokens ${state.telemetry.recordedTokens.toLocaleString("en-US")} reached max_recorded_tokens ${limits.max_recorded_tokens.toLocaleString("en-US")}${unmetered}`,
     };
   }
   if (limits.max_active_run_minutes !== undefined && state.telemetry.activeMs >= limits.max_active_run_minutes * 60_000) {
     return {
       exceeded: true,
-      reason: `active worker time ${(state.telemetry.activeMs / 60_000).toFixed(1)} min reached max_active_run_minutes ${limits.max_active_run_minutes}`,
+      reason: `active worker time ${(state.telemetry.activeMs / 60_000).toFixed(1)} min reached max_active_run_minutes ${limits.max_active_run_minutes}${unmetered}`,
     };
   }
   return { exceeded: false };
@@ -819,7 +839,11 @@ async function pauseForRunLimit(
     "workflow's run_limits (or remove it) and re-run — completed units are\n" +
     "not repeated. Recorded totals: " +
     `${state.telemetry.recordedTokens.toLocaleString("en-US")} tokens, ` +
-    `${(state.telemetry.activeMs / 60_000).toFixed(1)} active minutes.\n`,
+    `${(state.telemetry.activeMs / 60_000).toFixed(1)} active minutes.\n` +
+    (state.telemetry.unmeteredAttempts.length > 0
+      ? `\n${state.telemetry.unmeteredAttempts.length} attempt(s) have unknown usage (lost or unreported); ` +
+        "these totals do not include them and are not a bound on provider billing.\n"
+      : ""),
     "utf-8",
   );
   await appendEvent(workspaceDir, {
@@ -1166,32 +1190,6 @@ async function reportAttemptOutcome(
     });
   }
   return error === null;
-}
-
-/** Watches for an operator cancellation for exactly as long as a worker runs.
- *
- * Two failures live here, and they pull in opposite directions. A watch that
- * outlives its worker leaves a live timer on every early return, and the
- * process sits with an idle event loop libuv still considers alive. A watch
- * scoped too narrowly — cleared after the first invocation of an attempt —
- * stops observing during exactly the runs an operator is most likely to be
- * waiting on: a rate-limit backoff and a quota fallback are each minutes long.
- * Scoping it to one invocation and unref'ing it satisfies both. */
-async function withCancellationWatch<T>(
-  workspaceDir: string, controller: AbortController, run: () => Promise<T>,
-): Promise<T> {
-  const poll = setInterval(() => {
-    void readFlowControl(workspaceDir).then((next) => {
-      if (next?.action === "cancel") controller.abort();
-    });
-  }, 250);
-  // Watching for a cancellation is not itself work.
-  if (typeof poll.unref === "function") poll.unref();
-  try {
-    return await run();
-  } finally {
-    clearInterval(poll);
-  }
 }
 
 /** Diagnosis decisions this dispatch item still has to act on.
@@ -1900,64 +1898,14 @@ function ownedInvocations(workspaceDir: string): Set<string> {
 
 async function planAttemptRecovery(
   workspaceDir: string, unitKey: string, key: string, inputDigest: string,
-): Promise<{ action: "restart" | "resume" | "reconcile"; invocationId?: string; detail?: string }> {
-  const { uncertain } = await reconcile(workspaceDir, unitKey);
-  // NOT filtered by key. An attempt that applied effects changed the very
-  // bytes the key is computed from, so the next run derives a different key
-  // and would never recognize the wreck it is about to run on top of. What
-  // matters is that some attempt left effects on disk and never said what
-  // became of them.
-  //
-  // An attempt is excluded only while something PROVES it is still running:
-  // a live, unexpired lease on this unit held by this process. "Same process"
-  // is not that proof — a dashboard, a supervisor or a library caller invokes
-  // runFlow more than once in one process, and a second invocation would then
-  // replay straight over effects its own earlier failed invocation had already
-  // applied. The lease is the durable statement that a worker is in flight;
-  // when it has expired or gone, the attempt is wreckage to reconcile whoever
-  // wrote it.
-  // Excluded only when THIS run created the attempt. "The same process" is not
-  // that claim — a dashboard, a supervisor or a library caller invokes runFlow
-  // more than once in one process, and a second invocation would otherwise
-  // replay straight over effects its own earlier failed invocation applied.
-  //
-  // The lease is the other proof, and it is compared on the INVOCATION it was
-  // taken for. Comparing it against `lease_owner` could never match: the owner
-  // is `unitKey@pid` and the thing being looked for is an invocation id, so the
-  // check silently answered "not ours" for every lease ever written.
-  const owned = ownedInvocations(workspaceDir);
-  const held = await readLease(workspaceDir, unitKey);
-  const liveElsewhere = held !== null
-    && Date.parse(held.lease_expires_at) > Date.now()
-    && (held.invocation_id === undefined || !owned.has(held.invocation_id));
-  const abandoned = uncertain.filter((entry) =>
-    !owned.has(entry.invocation_id) && !liveElsewhere);
-  if (abandoned.length > 0) {
-    return { action: "reconcile", invocationId: abandoned[abandoned.length - 1]!.invocation_id,
-      detail: `${unitKey} has an attempt that applied effects and did not complete ` +
-        `(invocation ${abandoned[abandoned.length - 1]!.invocation_id})` };
-  }
-
-  // The last invocation that took THIS key and stopped without completing.
-  const byInvocation = new Map<string, string>();
-  for (const entry of await readJournal(workspaceDir, unitKey)) {
-    if (entry.idempotency_key !== key) continue;
-    byInvocation.set(entry.invocation_id, entry.to);
-  }
-  const resumable = [...byInvocation.entries()]
-    .filter(([, to]) => to !== "committed" && to !== "reconciled")
-    .map(([invocation]) => invocation);
-  if (resumable.length === 0) return { action: "restart" };
-
-  // The checkpoint corroborates: an interrupted attempt recorded against
-  // different inputs is not this attempt, whatever the journal says.
-  const checkpoint = await readCheckpointIndex(workspaceDir);
-  const recorded = checkpoint?.interrupted.find((entry) => entry.unitKey === unitKey);
-  if (recorded && recorded.input_digest !== inputDigest) return { action: "restart" };
-  const invocationId = recorded && resumable.includes(recorded.invocation_id)
-    ? recorded.invocation_id
-    : resumable[resumable.length - 1]!;
-  return { action: "resume", invocationId };
+): Promise<AttemptRecoveryPlan> {
+  const [journal, lease, checkpoint] = await Promise.all([
+    readJournal(workspaceDir, unitKey), readLease(workspaceDir, unitKey), readCheckpointIndex(workspaceDir),
+  ]);
+  return decideAttemptRecovery({
+    unitKey, idempotencyKey: key, inputDigest, journal, lease, checkpoint,
+    ownedInvocations: ownedInvocations(workspaceDir), now: Date.now(),
+  });
 }
 
 /** Resolves a name in `evaluate_with` to the unit that will actually run.
@@ -2200,6 +2148,7 @@ export async function materializeCorrectiveDispatch(
   | { kind: "operator_required"; target: string; question: string }
   | { kind: "rejected"; message: string }
 > {
+  assertFileFlowExecution(opts.workspaceDir);
   const stage = opts.workflow.stages.find((candidate) =>
     candidate.id === dispatch.stageId && "type" in candidate && candidate.type === "action_dispatch",
   ) as ActionDispatchStage | undefined;
@@ -2304,6 +2253,8 @@ async function runUnit(
   initialFeedback?: string[],
 ): Promise<"succeeded" | "failed" | "paused" | "cancelled"> {
   const { workspaceDir, workflow, runtime } = opts;
+  assertFileFlowExecution(workspaceDir);
+  await assertGrantedReviewsCurrent(workspaceDir, state);
   const unitKey = spec.key;
   state.units[unitKey] ??= { status: "pending", attempts: 0, rounds: 0, approvalGranted: false, budgetApproved: false, objectiveProgress: {}, observedUnavailable: [], observedPending: [], committedEffects: [] };
   const unit = state.units[unitKey];
@@ -2327,6 +2278,17 @@ async function runUnit(
     await appendEvent(workspaceDir, { type: "flow_cancelled_operator", key: unitKey, requestedAt: control.requestedAt });
     await saveFlowState(workspaceDir, state);
     return "cancelled";
+  }
+  // Runtime overrides, simulation and changed conditions cannot erase an
+  // unresolved external effect. Resolve provider identity before ANY rerun.
+  if (unit.remoteSubmissionIntent && !unit.remoteJob) {
+    unit.status = "failed";
+    unit.lastError = `Remote submission ${unit.remoteSubmissionIntent.id} requires provider reconciliation`;
+    await appendFlowFailure(workspaceDir, { stage: unitKey, failure_class: "operator_state",
+      code: "remote_submit_uncertain", message: unit.lastError, recoverable: false,
+      remediation: "Inspect the provider, then use flow reconcile-remote with the saved intent ID before retrying." });
+    await saveFlowState(workspaceDir, state);
+    return "failed";
   }
   // Some kernel paths invoke a unit directly (measurement producers,
   // materialized actions, and recovery).  They do not pass through
@@ -2591,7 +2553,7 @@ async function runUnit(
       unit.contractOutcome = "requires_reconciliation";
       unit.lastError = recovery.detail ?? `${unitKey} requires reconciliation`;
       state.blocks = raiseBlock(state, {
-        id: `block-${unitKey}-${recovery.invocationId ?? "unknown"}-reconcile`,
+        id: reconcileBlockId(unitKey, recovery.invocationId ?? "unknown"),
         outcome: "requires_reconciliation",
         unit_key: unitKey, objective: describeObjective(spec),
         before: unit.priorObserved ?? {}, after: contractSnapshot(state),
@@ -2600,6 +2562,9 @@ async function runUnit(
         corrective_capability: correctiveCapabilityFor(spec),
         ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
       }).blocks;
+      // Stopping here dispatched nothing; the attempt it opened is given back.
+      // The interrupted attempt it stops on has already been counted.
+      unit.attempts -= 1;
       state.status = "paused_blocker";
       await saveFlowState(workspaceDir, state);
       await writeCheckpointIndex(workspaceDir, workflow, state);
@@ -2618,6 +2583,10 @@ async function runUnit(
     }
     unit.invocationId = invocationId;
     ownedInvocations(workspaceDir).add(invocationId);
+    // The lease written next names this invocation. Persist it first: a kill
+    // during the worker otherwise leaves a lease no recorded attempt owns, and
+    // orphan recovery must then refuse it as foreign.
+    await saveFlowState(workspaceDir, state);
 
     // A mutation runs inside a transaction: isolated workspace, lease,
     // idempotency claim and journal. A unit that declares no effects has
@@ -2740,6 +2709,7 @@ async function runUnit(
             modelReasoningEffort: requestedModelReasoningEffort,
             abortSignal: abortController.signal,
             remoteJob: unit.remoteJob,
+            ...remoteSubmissionHooks(workspaceDir, state, unit, spec.command),
           }));
         } catch (error) {
           runtimeThrew = true;
@@ -2754,7 +2724,7 @@ async function runUnit(
           });
         }
       }
-      await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel);
+      await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel, unitRuntime.capabilities?.meters_usage, unit.invocationId);
       if (result.remoteJob) unit.remoteJob = result.remoteJob;
 
       // Rate limits back off and re-run without consuming an attempt.
@@ -2781,7 +2751,7 @@ async function runUnit(
           modelReasoningEffort: requestedModelReasoningEffort,
           abortSignal: abortController.signal,
         }));
-        await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel);
+        await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel, unitRuntime.capabilities?.meters_usage, unit.invocationId);
       }
 
       unit.lastOutcome = result.outcome;
@@ -2833,9 +2803,11 @@ async function runUnit(
             imagePaths,
             model: fallbackModel, promptPath, logPath,
             modelReasoningEffort: fallbackModelReasoningEffort,
+            remoteJob: unit.remoteJob,
+            ...remoteSubmissionHooks(workspaceDir, state, unit, spec.command),
             abortSignal: abortController.signal,
           }));
-          await recordAttemptTelemetry(workspaceDir, state, unitKey, result, fallbackStartedAt, fallback.runtime, fallbackModel);
+          await recordAttemptTelemetry(workspaceDir, state, unitKey, result, fallbackStartedAt, fallback.runtime, fallbackModel, fallbackRuntime!.capabilities?.meters_usage, unit.invocationId);
           unit.lastOutcome = result.outcome;
         }
       }
@@ -2855,7 +2827,8 @@ async function runUnit(
         await writeBlocker(workspaceDir, unitKey, result);
         await appendFlowFailure(workspaceDir, {
           stage: unitKey, attempt: blockedAttempt,
-          failure_class: runtimeFailureClass(result.outcome), code: result.outcome,
+          failure_class: result.failure?.failure_class ?? runtimeFailureClass(result.outcome),
+          code: result.failure?.code ?? result.outcome,
           message: result.message ?? result.outcome,
           remediation: "Resolve the reported provider, permission, tool, budget, or remote-job blocker, then resume the flow.",
           recoverable: true,
@@ -3301,14 +3274,22 @@ async function runUnit(
       if (!runtimeThrew) {
         await appendFlowFailure(workspaceDir, {
           stage: unitKey, attempt: unit.attempts,
-          failure_class: runtimeFailureClass(result.outcome), code: result.outcome,
+          failure_class: result.failure?.failure_class ?? runtimeFailureClass(result.outcome),
+          code: result.failure?.code ?? result.outcome,
           message: unit.lastError,
-          remediation: "Inspect the attempt log, repair the runtime/environment condition, and retry or resume according to the recorded outcome.",
-          recoverable: unit.attempts < maxAttempts,
+          remediation: result.failure?.remediation
+            ?? "Inspect the attempt log, repair the runtime/environment condition, and retry or resume according to the recorded outcome.",
+          recoverable: result.failure?.retryable !== false && unit.attempts < maxAttempts,
         });
       }
       await appendEvent(workspaceDir, { type: "unit_attempt_failed", key: unitKey, outcome: result.outcome, usage: result.usage });
       terminal = "failed";
+      if (result.failure?.retryable === false) {
+        unit.status = "failed";
+        await appendEvent(workspaceDir, { type: "unit_nonretryable_failure", key: unitKey,
+          code: result.failure.code });
+        return "failed";
+      }
     } finally {
       if (transaction) {
         // Cleanup must never replace the failure that caused it. A throw from
@@ -3355,7 +3336,10 @@ async function runStandardStage(
 
   while (unit.rounds < maxRounds) {
     const roundNumber = unit.rounds + 1;
-    unit.attempts = 0; // fresh retry budget per round
+    // Only a NEW round gets a fresh retry budget. Resetting on every entry
+    // erased the attempts an interrupted round had already spent, and the
+    // rerun then reused a dead invocation's idempotency key.
+    if (unit.status === "succeeded") unit.attempts = 0;
     unit.status = "pending";
     const roundFeedback =
       roundNumber === 1
@@ -4011,7 +3995,7 @@ async function runActionDispatchStage(
     }
     if (unit.status === "succeeded" || unit.status === "skipped") {
       if (action.requires_operator_response && !unit.approvalGranted) {
-        queueApproval(state, spec);
+        await queueApproval(opts.workspaceDir, state, spec);
         dispatcher.status = "pending";
         await writeActionDispatchReport(opts.workspaceDir, stage, { version: 1, status: "awaiting_operator_response", plan_path: stage.plan_path, executions });
         await appendEvent(opts.workspaceDir, { type: "action_operator_response_queued", key: spec.key, action: planned.tool });
@@ -4033,7 +4017,7 @@ async function runActionDispatchStage(
       return "awaiting_review";
     }
     if (spec.requires_human_approval && !unit.approvalGranted) {
-      queueApproval(state, spec);
+      await queueApproval(opts.workspaceDir, state, spec);
       dispatcher.status = "pending";
       await writeActionDispatchReport(opts.workspaceDir, stage, { version: 1, status: "awaiting_approval", plan_path: stage.plan_path, executions });
       await appendEvent(opts.workspaceDir, { type: "action_approval_queued", key: spec.key, action: planned.tool });
@@ -4076,7 +4060,7 @@ async function runActionDispatchStage(
       return outcome;
     }
     if (action.requires_operator_response && !unit.approvalGranted) {
-      queueApproval(state, spec);
+      await queueApproval(opts.workspaceDir, state, spec);
       dispatcher.status = "pending";
       await writeActionDispatchReport(opts.workspaceDir, stage, { version: 1, status: "awaiting_operator_response", plan_path: stage.plan_path, executions });
       await appendEvent(opts.workspaceDir, { type: "action_operator_response_queued", key: spec.key, action: planned.tool });
@@ -4171,27 +4155,35 @@ function approvalId(spec: WorkUnitSpec, pendingCount: number): string {
   return `approve-${spec.stageId}-${suffix}`;
 }
 
-function queueApproval(state: FlowState, spec: WorkUnitSpec): void {
+async function queueApproval(workspaceDir: string, state: FlowState, spec: WorkUnitSpec): Promise<void> {
   if (state.pendingApprovals.some((a) =>
     a.stageId === spec.stageId && a.stepId === spec.stepId && a.itemId === spec.itemId
   )) {
     return;
   }
   state.units[spec.key].approvalGranted = false;
-  state.pendingApprovals.push({
+  delete state.units[spec.key].approvedArtifactSnapshot;
+  // A pre-execution authorization reviews its inputs, not nonexistent future
+  // outputs. Post-execution review binds the artifacts the unit produced.
+  const primary = ["succeeded", "skipped"].includes(state.units[spec.key].status) ? spec.outputs : spec.inputs;
+  const artifacts = [...primary,
+    ...(spec.review?.related_artifacts ?? []).filter((a: string) => !primary.includes(a))];
+  const approval: FlowState["pendingApprovals"][number] = {
     id: approvalId(spec, state.pendingApprovals.length),
     kind: "human",
     stageId: spec.stageId,
     stepId: spec.stepId,
     itemId: spec.itemId,
-    // Related artifacts join the stage outputs so the reviewer sees everything
+    // Related artifacts join the primary artifacts so the reviewer sees everything
     // the question refers to, not just what this unit happened to write.
-    artifacts: [
-      ...concreteOutputs(spec.outputs),
-      ...(spec.review?.related_artifacts ?? []).filter((a: string) => !spec.outputs.includes(a)),
-    ],
+    artifacts,
     ...(spec.review ? { request: spec.review } : {}),
-  });
+  };
+  state.pendingApprovals.push(approval);
+  // Persist the blocked gate BEFORE inspecting bytes. An I/O failure/crash
+  // here must not leave a succeeded unit with no pending approval to block it.
+  await saveFlowState(workspaceDir, state);
+  approval.reviewSnapshot = await captureReviewSnapshot(workspaceDir, artifacts);
 }
 
 function approvalUnitKey(approval: { stageId: string; stepId?: string; itemId?: string }): string {
@@ -4281,6 +4273,15 @@ function nextReadySpec(stage: ForeachStage, state: FlowState, running: WorkUnitS
   return null;
 }
 
+async function restoreForeachApprovals(stage: ForeachStage, workspaceDir: string, state: FlowState): Promise<void> {
+  for (const item of state.foreachItems[stage.id] ?? []) for (const step of stage.steps) {
+    const spec = stepToSpec(stage, step, item);
+    const unit = state.units[spec.key];
+    if (spec.requires_human_approval && unit?.status === "succeeded" && !unit.approvalGranted)
+      await queueApproval(workspaceDir, state, spec);
+  }
+}
+
 async function runForeachStage(
   stage: ForeachStage,
   opts: RunFlowOptions,
@@ -4292,6 +4293,8 @@ async function runForeachStage(
     return "succeeded";
   }
   await ensureForeachExpansion(stage, opts, state);
+  await restoreForeachApprovals(stage, opts.workspaceDir, state);
+  if (hasPendingApprovalForStage(state, stage.id)) return "awaiting_review";
   const stageUnit = state.units[stage.id];
   stageUnit.status = "running";
   await saveFlowState(opts.workspaceDir, state);
@@ -4318,7 +4321,7 @@ async function runForeachStage(
     if (settled.outcome === "paused" || settled.outcome === "cancelled") {
       pausing = true;
     } else if (settled.outcome === "succeeded" && settled.spec.requires_human_approval) {
-      queueApproval(state, settled.spec);
+      await queueApproval(opts.workspaceDir, state, settled.spec);
       await appendEvent(opts.workspaceDir, { type: "flow_review_queued", key: settled.spec.key });
     }
     await saveFlowState(opts.workspaceDir, state);
@@ -4449,7 +4452,7 @@ async function runExecutableStage(
     : await runStandardStage(stage, opts, state);
 
   if (outcome === "succeeded" && !("steps" in stage) && stage.requires_human_approval) {
-    queueApproval(state, stageToSpec(stage));
+    await queueApproval(opts.workspaceDir, state, stageToSpec(stage));
     await appendEvent(opts.workspaceDir, { type: "flow_paused_approval", key: stage.id });
     return "awaiting_review";
   }
@@ -4649,6 +4652,9 @@ async function runLoopStage(
 
 /** One flow run per workspace: acquire the shared lock for the duration. */
 export async function runFlow(opts: RunFlowOptions): Promise<FlowState> {
+  assertFileFlowExecution(opts.workspaceDir);
+  if (!scopedFlowPersistence(opts.workspaceDir))
+    return withFlowPersistence(opts.workspaceDir, createFileFlowPersistence(opts.workspaceDir), () => runFlow(opts));
   let lock: Awaited<ReturnType<typeof acquireFlowLock>>;
   try {
     lock = await acquireFlowLock(opts.workspaceDir, opts.lockHolder ?? "cli");
@@ -4702,6 +4708,7 @@ export async function runFlow(opts: RunFlowOptions): Promise<FlowState> {
  * back to the bytes it started from. Guessing here would silently keep half an
  * attempt. */
 export async function reconcilePendingCommits(workspaceDir: string): Promise<string[]> {
+  assertFileFlowExecution(workspaceDir);
   const reconciled: string[] = [];
   for (const manifest of await pendingCommits(workspaceDir)) {
     const complete = manifest.done.length === manifest.planned.length;
@@ -4712,6 +4719,9 @@ export async function reconcilePendingCommits(workspaceDir: string): Promise<str
 }
 
 export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> {
+  assertFileFlowExecution(opts.workspaceDir);
+  if (!scopedFlowPersistence(opts.workspaceDir))
+    return withFlowPersistence(opts.workspaceDir, createFileFlowPersistence(opts.workspaceDir), () => runFlowUnlocked(opts));
   const { workflow, workspaceDir } = opts;
   // A new run owns nothing yet. Everything an earlier run left applied and
   // uncommitted is wreckage from this one's point of view, even when the
@@ -4761,6 +4771,8 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // --reset is an explicit user request to start the whole graph again. It
   // must not depend on a manifest-hash change; otherwise a stopped or
   // partially completed run cannot re-execute corrected deterministic stages.
+  if (opts.reset && Object.values((await loadFlowState(workspaceDir))?.units ?? {}).some(unit => unit.remoteSubmissionIntent))
+    throw new Error("Unresolved remote submission: reconcile provider state before resetting the flow");
   let state = opts.reset ? null : await loadFlowState(workspaceDir);
   // Reset means "start this graph again", including after an operator
   // cancellation. Controls intentionally live outside state.json so they can
@@ -4791,16 +4803,16 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
     }
     state = null;
   }
+  const currentPin = computePin(workflow, pinEnvironment(workflow, opts));
   if (!state) {
-    state = await initFlowState(workflow, workspaceDir);
-    await appendEvent(workspaceDir, { type: "flow_initialized" });
+    state = createInitialFlowState(workflow, currentPin);
+    await saveFlowState(workspaceDir, state, [{ type: "flow_initialized" }]);
   }
   // The run pin, enforced. Recording what a run was pinned to and never
   // comparing it made the pin decorative: a resume under a changed model
   // profile, evaluator configuration or registry generation continued the same
   // measurement series, and the acceptance arithmetic compared observations
   // taken under two different definitions as though they were one.
-  const currentPin = computePin(workflow, pinEnvironment(workflow, opts));
   if (state.runPin) {
     assertPinMatches(RunPin.parse(state.runPin), currentPin);
   } else {
@@ -4811,6 +4823,7 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   if (state.status === "paused_by_operator" || state.status === "cancelled") {
     throw new Error(`Flow is ${state.status}; run \`malaclaw flow resume\` before starting new work.`);
   }
+  await assertGrantedReviewsCurrent(workspaceDir, state);
   if (state.status === "completed") return state;
 
   state.status = "running";
@@ -4818,7 +4831,24 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
 
   for (const stage of workflow.stages) {
     const unit = state.units[stage.id];
-    if (unit.status === "succeeded" || unit.status === "skipped") continue;
+    if (unit.status === "succeeded" || unit.status === "skipped") {
+      if ("steps" in stage) {
+        await restoreForeachApprovals(stage, workspaceDir, state);
+        if (hasPendingApprovalForStage(state, stage.id)) {
+          state.status = "paused_for_approval";
+          await saveFlowState(workspaceDir, state);
+          return state;
+        }
+      }
+      // Recover a crash between successful work and queueing its human gate.
+      if (unit.status === "succeeded" && !("steps" in stage) && "requires_human_approval" in stage && stage.requires_human_approval && !unit.approvalGranted) {
+        await queueApproval(workspaceDir, state, stageToSpec(stage));
+        state.status = "paused_for_approval";
+        await saveFlowState(workspaceDir, state);
+        return state;
+      }
+      continue;
+    }
 
     if (stage.phase && state.phases[stage.phase] !== "running") {
       state.phases[stage.phase] = "running";
@@ -4893,7 +4923,25 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   return state;
 }
 
+async function assertGrantedReviewsCurrent(workspaceDir: string, state: FlowState): Promise<void> {
+  for (const unit of Object.values(state.units))
+    if (unit.approvalGranted && unit.approvedArtifactSnapshot)
+      await assertReviewSnapshotCurrent(workspaceDir, unit.approvedArtifactSnapshot);
+}
+
+async function assertPendingReviewCurrent(workspaceDir: string, state: FlowState,
+  approval: FlowState["pendingApprovals"][number]): Promise<void> {
+  if (approval.kind === "budget") return;
+  if (!approval.reviewSnapshot) {
+    approval.reviewSnapshot = await captureReviewSnapshot(workspaceDir, approval.artifacts);
+    await saveFlowState(workspaceDir, state);
+    throw new Error("Legacy approval had no revision binding. Current artifacts are now bound; inspect them and repeat the approval command");
+  }
+  await assertReviewSnapshotCurrent(workspaceDir, approval.reviewSnapshot);
+}
+
 export async function approveFlow(workspaceDir: string, approvalId: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   const index = state.pendingApprovals.findIndex((a) => a.id === approvalId);
@@ -4902,11 +4950,16 @@ export async function approveFlow(workspaceDir: string, approvalId: string): Pro
       `Approval "${approvalId}" not found. Pending: ${state.pendingApprovals.map((a) => a.id).join(", ") || "none"}`,
     );
   }
-  const [approval] = state.pendingApprovals.splice(index, 1);
+  const approval = state.pendingApprovals[index];
+  await assertPendingReviewCurrent(workspaceDir, state, approval);
+  state.pendingApprovals.splice(index, 1);
   const unit = state.units[approvalUnitKey(approval)];
   if (unit) {
     if (approval.kind === "budget") unit.budgetApproved = true;
-    else unit.approvalGranted = true;
+    else {
+      unit.approvalGranted = true;
+      unit.approvedArtifactSnapshot = approval.reviewSnapshot;
+    }
   }
   if (state.pendingApprovals.length === 0 && state.status === "paused_for_approval") {
     state.status = "idle";
@@ -4939,6 +4992,7 @@ export async function respondToApproval(
   approvalId: string,
   input: unknown,
 ): Promise<{ state: FlowState; response: ReviewResponse; artifact: string }> {
+  assertFileFlowExecution(workspaceDir);
   assertSafeApprovalId(approvalId);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
@@ -4970,10 +5024,14 @@ export async function respondToApproval(
   const response: ReviewResponse = {
     ...parsed.data,
     responded_at: parsed.data.responded_at ?? new Date().toISOString(),
-    reviewed_artifact_hashes: Object.keys(parsed.data.reviewed_artifact_hashes).length > 0
-      ? parsed.data.reviewed_artifact_hashes
-      : await hashReviewedArtifacts(workspaceDir, approval.artifacts),
+    reviewed_artifact_hashes: {},
   };
+
+  await assertPendingReviewCurrent(workspaceDir, state, approval);
+  const hashes = Object.fromEntries(Object.entries(approval.reviewSnapshot!.hashes).filter((entry): entry is [string, string] => entry[1] !== null));
+  for (const [name, supplied] of Object.entries(parsed.data.reviewed_artifact_hashes))
+    if (hashes[name] !== supplied) throw new Error("Supplied reviewed artifact hashes do not match the queued revision");
+  response.reviewed_artifact_hashes = hashes;
 
   const artifact = await writeReviewResponse(workspaceDir, approvalId, response);
 
@@ -4993,12 +5051,14 @@ export async function respondToApproval(
 
     if (response.outcome === "approve") {
       unit.approvalGranted = true;
+      unit.approvedArtifactSnapshot = approval.reviewSnapshot;
     } else if (response.outcome === "revise") {
       // Release for another attempt. Both budgets have to be extended: the
       // retry counter, and the ROUND counter — a completed stage has already
       // consumed its round, so without an extra round the re-run would be a
       // silent no-op (max_rounds defaults to 1).
       unit.approvalGranted = true;
+      delete unit.approvedArtifactSnapshot;
       unit.status = "pending";
       unit.attempts = 0;
       unit.extraRounds = (unit.extraRounds ?? 0) + 1;
@@ -5034,15 +5094,20 @@ export async function respondToApproval(
 }
 
 export async function approveAllFlow(workspaceDir: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   const approvals = [...state.pendingApprovals];
+  for (const approval of approvals) await assertPendingReviewCurrent(workspaceDir, state, approval);
   state.pendingApprovals = [];
   for (const approval of approvals) {
     const unit = state.units[approvalUnitKey(approval)];
     if (unit) {
       if (approval.kind === "budget") unit.budgetApproved = true;
-      else unit.approvalGranted = true;
+      else {
+        unit.approvalGranted = true;
+        unit.approvedArtifactSnapshot = approval.reviewSnapshot;
+      }
     }
   }
   if (state.status === "paused_for_approval") {
@@ -5059,6 +5124,7 @@ export async function approveAllFlow(workspaceDir: string): Promise<FlowState> {
 /** Request a safe-point pause. An active worker finishes, then the scheduler
  * checkpoints before it starts another unit. */
 export async function pauseFlow(workspaceDir: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   await requestFlowControl(workspaceDir, "pause");
@@ -5075,6 +5141,7 @@ export async function pauseFlow(workspaceDir: string): Promise<FlowState> {
  * paused. This is best-effort only for legacy handles that predate persisted
  * adapter commands; those are reported explicitly rather than silently lost. */
 export async function cancelFlow(workspaceDir: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   await requestFlowControl(workspaceDir, "cancel");
@@ -5107,6 +5174,9 @@ export async function cancelFlow(workspaceDir: string): Promise<FlowState> {
  * normal cancel path: it never attempts to signal a process and it changes
  * only units left in `running`, preserving all completed checkpoints. */
 export async function recoverOrphanedFlow(workspaceDir: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
+  const lock = await acquireFlowLock(workspaceDir, "orphan-recovery");
+  try {
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   const orphaned = Object.entries(state.units)
@@ -5117,17 +5187,39 @@ export async function recoverOrphanedFlow(workspaceDir: string): Promise<FlowSta
   }
   for (const key of orphaned) {
     const unit = state.units[key];
-    state.units[key] = UnitState.parse({ attempts: unit.attempts });
+    const lease = await readLease(workspaceDir, key);
+    if (lease) {
+      if (!unit.invocationId || lease.invocation_id !== unit.invocationId)
+        throw new Error(`Cannot recover ${key}: lease does not belong to its recorded interrupted invocation; explicit reconciliation required`);
+      // The operator has confirmed no worker remains. The coordinator lock
+      // prevents a new scheduler; the token check refuses a raced takeover.
+      await releaseLease(workspaceDir, key, lease.token);
+    }
+    // A lost worker reported nothing; what it spent is unknown, not zero.
+    state.telemetry.unmeteredAttempts.push({
+      unit_key: key, ...(unit.invocationId ? { invocation_id: unit.invocationId } : {}),
+      reason: "worker_lost", at: new Date().toISOString(),
+    });
+    // Reset unfinished execution, not an external provider's durable identity.
+    // Losing the handle here turns a recovered poll/collect into a new submit.
+    // The saved handle is not acceptance: outputs still require collection and
+    // the original validators before this unit can complete.
+    state.units[key] = UnitState.parse({ attempts: unit.attempts,
+      ...(unit.remoteJob ? { remoteJob: unit.remoteJob } : {}),
+      ...(unit.remoteSubmissionIntent ? { remoteSubmissionIntent: unit.remoteSubmissionIntent } : {}),
+      ...(unit.remoteReconciliations ? { remoteReconciliations: unit.remoteReconciliations } : {}) });
   }
   state.status = "cancelled";
   await requestFlowControl(workspaceDir, "cancel");
   await appendEvent(workspaceDir, { type: "flow_orphan_recovered", units: orphaned });
   await saveFlowState(workspaceDir, state);
   return state;
+  } finally { await releaseFlowLock(workspaceDir, lock); }
 }
 
 /** Clear the durable operator control record without running new work. */
 export async function resumeFlow(workspaceDir: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   if (state.status !== "paused_by_operator" && state.status !== "cancelled") {
@@ -5147,6 +5239,7 @@ export async function resumeFlow(workspaceDir: string): Promise<FlowState> {
  * restored credentials, or a sandbox/permission failure.
  */
 export async function retryFailedFlow(workspaceDir: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   if (state.status !== "failed") {
@@ -5180,6 +5273,7 @@ export async function retryFailedFlow(workspaceDir: string): Promise<FlowState> 
  * (for example, adding a final validation stage), never as a substitute for
  * --reset after changing the meaning of completed stages. */
 export async function migrateFlow(workspaceDir: string, workflow: WorkflowDef): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   if (state.status === "running") {
@@ -5234,6 +5328,7 @@ export async function migrateFlow(workspaceDir: string, workflow: WorkflowDef): 
  * validator contract changes; it is narrower than --reset and explicit about
  * which work may incur new runtime cost. */
 export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef, stageId: string): Promise<FlowState> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   if (state.status === "running") throw new Error("Cannot reopen a running flow. Wait for it to pause or finish first.");
@@ -5244,6 +5339,8 @@ export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef
   if (start === -1) throw new Error(`Unknown top-level stage "${stageId}".`);
   const reopened = workflow.stages.slice(start).map((stage) => stage.id);
   const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
+  if (Object.entries(state.units).some(([key, unit]) => unit.remoteSubmissionIntent && reopened.some(id => belongsTo(key, id))))
+    throw new Error("Unresolved remote submission: reconcile provider state before reopening these stages");
   for (const id of reopened) {
     const stage = workflow.stages.find((candidate) => candidate.id === id);
     state.units[id] = UnitState.parse({ phase: stage?.phase });
@@ -5306,6 +5403,7 @@ export async function forkFlow(
   workflow: WorkflowDef,
   options: ForkOptions,
 ): Promise<ForkResult> {
+  assertFileFlowExecution(workspaceDir);
   const state = await loadFlowState(workspaceDir);
   if (!state) throw new Error("No flow state found. Run `malaclaw flow run` first.");
   if (state.status === "running") {
@@ -5365,7 +5463,7 @@ export async function forkFlow(
     pendingApprovals: [],
     // Telemetry is per-workspace: inheriting the parent's spend would make the
     // fork's own run limits fire against work it never did.
-    telemetry: { recordedTokens: 0, activeMs: 0 },
+    telemetry: { recordedTokens: 0, activeMs: 0, unmeteredAttempts: [] },
     branch: {
       name: options.name,
       parent_workspace: path.resolve(workspaceDir),

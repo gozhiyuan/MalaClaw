@@ -4,12 +4,16 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { StageRunOutcome, type WorkflowDef } from "../schema.js";
 import { Block } from "./blocks.js";
-import { RunPin } from "./pinning.js";
+import { RunPin, pinDigest } from "./pinning.js";
 import { VerificationRequest } from "./verifications.js";
 import { ContractOutcome, ExecutionOutcome } from "./outcomes.js";
 import { ObjectiveProgress } from "./stagnation.js";
 import { workflowHash } from "./hash.js";
 import { withFileLock } from "./file-lock.js";
+import type { FlowPersistence } from "./flow-persistence.js";
+import { ReviewSnapshot } from "./review-snapshot.js";
+import { ArtifactSnapshot } from "./artifact-snapshot.js";
+import { registerFileFlowPersistence, scopedFlowPersistence } from "./flow-context.js";
 
 export { workflowHash };
 
@@ -158,6 +162,8 @@ export const UnitState = z.object({
   requestedModelReasoningEffort: z.string().optional(),
   actualModelReasoningEffort: z.string().optional(),
   approvalGranted: z.boolean().default(false),
+  approvedArtifactSnapshot: ReviewSnapshot.optional(),
+  acceptedApproval: z.object({ id: z.string().min(1), revision: z.number().int().positive(), snapshot: ArtifactSnapshot }).strict().optional(),
   budgetApproved: z.boolean().default(false),
   skipReason: z.string().optional(),
   /** Last operator response for this unit, mirrored from the immutable
@@ -184,6 +190,15 @@ export const UnitState = z.object({
      * paused remote job even when no scheduler process remains alive. */
     command: z.object({ cmd: z.string().min(1), args: z.array(z.string()).default([]) }).strict().optional(),
   }).optional(),
+  /** Saved before remote submission. Absence of a receipt is not proof that
+   * the provider did not process it; retry/recovery must retain this intent. */
+  remoteSubmissionIntent: z.object({ id: z.string().min(1), at: z.string().datetime(),
+    command: z.object({ cmd: z.string().min(1), args: z.array(z.string()) }).strict(),
+  }).strict().optional(),
+  remoteReconciliations: z.array(z.object({ intentId: z.string().min(1),
+    outcome: z.enum(["job_found", "not_submitted"]), reasonDigest: z.string().min(1),
+    adapter: z.string().optional(), jobId: z.string().optional(), at: z.string().datetime(),
+  }).strict()).optional(),
 });
 export type UnitState = z.infer<typeof UnitState>;
 
@@ -194,6 +209,9 @@ export const PendingApproval = z.object({
   stepId: z.string().optional(),
   itemId: z.string().optional(),
   artifacts: z.array(z.string()).default([]),
+  reviewSnapshot: ReviewSnapshot.optional(),
+  acceptedReviewSnapshot: ArtifactSnapshot.optional(),
+  acceptedApprovalRevision: z.number().int().positive().optional(),
   /** The structured question, when the unit declared one. Additive: approvals
    * written before this field existed still parse. */
   request: z.object({
@@ -329,8 +347,18 @@ export const FlowState = z.object({
     .object({
       recordedTokens: z.number().default(0),
       activeMs: z.number().default(0),
+      /** Attempts whose spend is unknown: a metered worker that returned no
+       * token count, or a worker lost before it could report. Recorded so
+       * that unknown usage is never read as zero. */
+      unmeteredAttempts: z.array(z.object({
+        unit_key: z.string().min(1),
+        invocation_id: z.string().min(1).optional(),
+        reason: z.enum(["usage_not_reported", "worker_lost"]),
+        outcome: z.string().optional(),
+        at: z.string().datetime(),
+      }).strict()).default([]),
     })
-    .default({ recordedTokens: 0, activeMs: 0 }),
+    .default({ recordedTokens: 0, activeMs: 0, unmeteredAttempts: [] }),
   foreachItems: z.record(z.array(z.string())).default({}),
   /** Present only in a forked workspace. Records where this run came from, so
    * a fork's provenance is explicit rather than inferred from a directory
@@ -346,11 +374,12 @@ export const FlowState = z.object({
 });
 export type FlowState = z.infer<typeof FlowState>;
 
-/** Kept in a separate file from state.json so a dashboard/CLI request cannot
- * race an engine save while a worker is running. */
+/** Independent operator record so a dashboard/CLI request cannot be overwritten
+ * by an engine state save. The legacy backend keeps it in a separate file. */
 export const FlowControl = z.object({
   action: z.enum(["pause", "cancel"]),
   requestedAt: z.string().datetime(),
+  requestId: z.string().uuid().optional(),
 });
 export type FlowControl = z.infer<typeof FlowControl>;
 
@@ -366,13 +395,13 @@ export function logsDir(workspaceDir: string): string {
 export function checkpointsDir(workspaceDir: string): string {
   return path.join(flowDir(workspaceDir), "checkpoints");
 }
-function statePath(workspaceDir: string): string {
+export function statePath(workspaceDir: string): string {
   return path.join(flowDir(workspaceDir), "state.json");
 }
-function eventsPath(workspaceDir: string): string {
+export function eventsPath(workspaceDir: string): string {
   return path.join(flowDir(workspaceDir), "events.jsonl");
 }
-function controlPath(workspaceDir: string): string {
+export function controlPath(workspaceDir: string): string {
   return path.join(flowDir(workspaceDir), "control.json");
 }
 
@@ -387,21 +416,33 @@ function controlPath(workspaceDir: string): string {
  *  engine gained a version marker. IR-version changes are enforced explicitly
  *  against FlowState.irVersion instead. See docs/workflow-ir.md. */
 
-export async function initFlowState(workflow: WorkflowDef, workspaceDir: string): Promise<FlowState> {
+/** Construct before persistence so a new transactional run has its complete
+ * immutable identity at the first commit, never an unbound intermediate run. */
+export function createInitialFlowState(workflow: WorkflowDef, pin?: RunPin, updatedAt = new Date().toISOString()): FlowState {
+  const binding = pin ? RunPin.parse(pin) : undefined;
+  const hash = workflowHash(workflow);
+  if (binding && (binding.ir_version !== workflow.ir_version || binding.manifest_digest !== hash))
+    throw new Error("Initial run pin does not match the workflow identity");
   const units: Record<string, UnitState> = {};
   const phases: Record<string, "pending"> = {};
   for (const stage of workflow.stages) {
-    units[stage.id] = UnitState.parse({ phase: stage.phase });
+    units[stage.id] = UnitState.parse(stage.phase === undefined ? {} : { phase: stage.phase });
     if (stage.phase) phases[stage.phase] = "pending";
   }
   const state: FlowState = FlowState.parse({
     irVersion: workflow.ir_version,
-    workflowHash: workflowHash(workflow),
+    workflowHash: hash,
     units,
     phases,
     phaseCatalog: workflow.phase_catalog ?? [],
-    updatedAt: new Date().toISOString(),
+    updatedAt,
+    ...(binding ? { runPin: binding, pinDigest: pinDigest(binding) } : {}),
   });
+  return state;
+}
+
+export async function initFlowState(workflow: WorkflowDef, workspaceDir: string, pin?: RunPin): Promise<FlowState> {
+  const state = createInitialFlowState(workflow, pin);
   await saveFlowState(workspaceDir, state);
   return state;
 }
@@ -419,7 +460,7 @@ export async function initFlowState(workflow: WorkflowDef, workspaceDir: string)
  * delete a newer entry while its save was still running. */
 const saveQueues = new Map<string, { last: Promise<unknown> }>();
 
-export async function saveFlowState(workspaceDir: string, state: FlowState): Promise<void> {
+async function saveFileFlowState(workspaceDir: string, state: FlowState): Promise<void> {
   const key = path.resolve(workspaceDir);
   const queue = saveQueues.get(key) ?? { last: Promise.resolve() };
   saveQueues.set(key, queue);
@@ -506,7 +547,7 @@ async function writeFlowState(workspaceDir: string, state: FlowState): Promise<v
 /** Missing state = fresh workspace (null). A PRESENT but unparseable state
  *  file is corruption and throws loudly — silently re-initializing wiped a
  *  live flagship run's unit records after a hand-edit introduced nulls. */
-export async function loadFlowState(workspaceDir: string): Promise<FlowState | null> {
+async function loadFileFlowState(workspaceDir: string): Promise<FlowState | null> {
   let raw: string;
   try {
     raw = await fs.readFile(statePath(workspaceDir), "utf-8");
@@ -541,7 +582,7 @@ export type FlowEvent = {
   [extra: string]: unknown;
 };
 
-export async function appendEvent(workspaceDir: string, event: FlowEvent): Promise<void> {
+async function appendFileEvent(workspaceDir: string, event: FlowEvent): Promise<void> {
   await fs.mkdir(flowDir(workspaceDir), { recursive: true });
   const recorded = { ts: new Date().toISOString(), ...event };
   const line = JSON.stringify(recorded);
@@ -557,7 +598,7 @@ export async function appendEvent(workspaceDir: string, event: FlowEvent): Promi
     .catch(() => { /* telemetry is best-effort by contract */ });
 }
 
-export async function readEvents(workspaceDir: string): Promise<FlowEvent[]> {
+async function readFileEvents(workspaceDir: string): Promise<FlowEvent[]> {
   try {
     const raw = await fs.readFile(eventsPath(workspaceDir), "utf-8");
     return raw
@@ -569,22 +610,83 @@ export async function readEvents(workspaceDir: string): Promise<FlowEvent[]> {
   }
 }
 
-export async function readFlowControl(workspaceDir: string): Promise<FlowControl | null> {
+async function readFileFlowControl(workspaceDir: string): Promise<FlowControl | null> {
   try {
     return FlowControl.parse(JSON.parse(await fs.readFile(controlPath(workspaceDir), "utf-8")));
-  } catch {
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new Error(`Operator control at ${controlPath(workspaceDir)} is unreadable or invalid; refusing to ignore it`, { cause: error });
   }
 }
 
-export async function requestFlowControl(workspaceDir: string, action: FlowControl["action"]): Promise<FlowControl> {
-  const control = FlowControl.parse({ action, requestedAt: new Date().toISOString() });
+async function requestFileFlowControl(workspaceDir: string, action: FlowControl["action"]): Promise<FlowControl> {
+  const control = FlowControl.parse({ action, requestedAt: new Date().toISOString(), requestId: crypto.randomUUID() });
   await fs.mkdir(flowDir(workspaceDir), { recursive: true });
-  await fs.writeFile(controlPath(workspaceDir), JSON.stringify(control, null, 2), "utf-8");
+  const target = controlPath(workspaceDir);
+  await withFileLock(`${target}.lock`, { holder: `control@${process.pid}`, ttlMs: 30_000, waitMs: 30_000 }, async () => {
+    const temporary = `${target}.tmp-${process.pid}-${crypto.randomUUID()}`;
+    try {
+      await fs.writeFile(temporary, JSON.stringify(control, null, 2), "utf-8");
+      await fs.rename(temporary, target);
+    } finally { await fs.rm(temporary, { force: true }); }
+  });
   await appendEvent(workspaceDir, { type: `operator_${action}_requested` });
   return control;
 }
 
-export async function clearFlowControl(workspaceDir: string): Promise<void> {
-  await fs.rm(controlPath(workspaceDir), { force: true });
+async function clearFileFlowControl(workspaceDir: string, expected?: FlowControl | null): Promise<void> {
+  await fs.mkdir(flowDir(workspaceDir), { recursive: true });
+  const target = controlPath(workspaceDir);
+  await withFileLock(`${target}.lock`, { holder: `control@${process.pid}`, ttlMs: 30_000, waitMs: 30_000 }, async () => {
+    if (expected !== undefined) {
+      const current = await readFileFlowControl(workspaceDir);
+      if (JSON.stringify(current) !== JSON.stringify(expected)) throw new Error("Operator control changed before acknowledgement");
+    }
+    await fs.rm(target, { force: true });
+  });
+}
+
+/** Existing public engine/CLI/dashboard entry points all delegate to this
+ * file backend. Transactional selection remains internal until whole-run
+ * state, ownership, approval and artifact integration is qualified. */
+export function createFileFlowPersistence(workspaceDir: string): FlowPersistence {
+  return registerFileFlowPersistence({
+    atomicStateEvents: false,
+    load: () => loadFileFlowState(workspaceDir),
+    save: async (state, events = []) => {
+      await saveFileFlowState(workspaceDir, state);
+      for (const event of events) await appendFileEvent(workspaceDir, event);
+    },
+    append: event => appendFileEvent(workspaceDir, event),
+    events: () => readFileEvents(workspaceDir),
+    control: () => readFileFlowControl(workspaceDir),
+    request: action => requestFileFlowControl(workspaceDir, action),
+    clear: expected => clearFileFlowControl(workspaceDir, expected),
+  });
+}
+
+function flowPersistence(workspaceDir: string): FlowPersistence {
+  return scopedFlowPersistence(workspaceDir) ?? createFileFlowPersistence(workspaceDir);
+}
+
+export async function saveFlowState(workspaceDir: string, state: FlowState, events: readonly FlowEvent[] = []): Promise<void> {
+  await flowPersistence(workspaceDir).save(state, events);
+}
+export async function loadFlowState(workspaceDir: string): Promise<FlowState | null> {
+  return flowPersistence(workspaceDir).load();
+}
+export async function appendEvent(workspaceDir: string, event: FlowEvent): Promise<void> {
+  await flowPersistence(workspaceDir).append(event);
+}
+export async function readEvents(workspaceDir: string): Promise<FlowEvent[]> {
+  return flowPersistence(workspaceDir).events();
+}
+export async function readFlowControl(workspaceDir: string): Promise<FlowControl | null> {
+  return flowPersistence(workspaceDir).control();
+}
+export async function requestFlowControl(workspaceDir: string, action: FlowControl["action"]): Promise<FlowControl> {
+  return flowPersistence(workspaceDir).request(action);
+}
+export async function clearFlowControl(workspaceDir: string, expected?: FlowControl | null): Promise<void> {
+  await flowPersistence(workspaceDir).clear(expected);
 }

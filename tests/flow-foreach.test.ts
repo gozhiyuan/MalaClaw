@@ -249,6 +249,30 @@ describe("foreach flow execution", () => {
     }
   });
 
+  it("skips a conditional foreach before reading its missing expansion artifact", async () => {
+    const ws = await makeWorkspace({ "reports/metrics.json": JSON.stringify({ repair_needed: 0 }) });
+    const wf = WorkflowDef.parse({ ir_version: 2, stages: [{ type: "foreach", id: "acquire",
+      foreach: "missing.items", when: "repair_needed >= 1", steps: [{ id: "fetch", owner: "worker", outputs: ["bodies/{{item.id}}.md"] }] }] });
+    const invoked: string[] = [];
+    const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime: new RecordingRuntime(invoked) });
+    expect(state.status).toBe("completed");
+    expect(state.units.acquire.status).toBe("skipped");
+    expect(state.foreachItems.acquire).toBeUndefined();
+    expect(invoked).toEqual([]);
+    expect((await readEvents(ws)).some(event => event.type === "foreach_expanded")).toBe(false);
+  });
+
+  it("expands a conditional foreach once its condition is met", async () => {
+    const ws = await makeWorkspace({ "sources.json": JSON.stringify({ items: [{ id: "one" }] }),
+      "reports/metrics.json": JSON.stringify({ repair_needed: 1 }) });
+    const wf = WorkflowDef.parse({ ir_version: 2, stages: [{ type: "foreach", id: "acquire",
+      foreach: "sources.items", when: "repair_needed >= 1", steps: [{ id: "fetch", owner: "worker", outputs: ["bodies/{{item.id}}.md"] }] }] });
+    const invoked: string[] = [];
+    const state = await runFlow({ workflow: wf, workspaceDir: ws, runtime: new RecordingRuntime(invoked) });
+    expect(state.status).toBe("completed");
+    expect(invoked).toEqual(["acquire.fetch[one]"]);
+  });
+
   it("runs a conditional step when its `when` condition is met", async () => {
     const ws = await makeWorkspace({
       "outline.json": JSON.stringify({ sections: [{ id: "s1" }] }),

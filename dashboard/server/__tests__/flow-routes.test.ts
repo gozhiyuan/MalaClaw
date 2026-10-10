@@ -255,7 +255,17 @@ describe("flow routes", () => {
     expect(evil.statusCode).toBe(400);
   });
 
-  it("POST /api/flow/approve grants the approval and updates state", async () => {
+  it("POST /api/flow/approve binds legacy review first, then grants an explicitly repeated decision", async () => {
+    const legacy = await app.inject({
+      method: "POST",
+      url: "/api/flow/approve",
+      payload: { dir: ws, approvalId: "approve-outline-001" },
+    });
+    expect(legacy.statusCode).toBe(400);
+    expect(legacy.body).toContain("Legacy approval had no revision binding");
+    const bound = JSON.parse(await fs.readFile(path.join(ws, ".malaclaw/flow/state.json"), "utf8"));
+    expect(bound.pendingApprovals[0].reviewSnapshot.hashes["outline.md"]).toMatch(/^sha256:/);
+    expect(bound.units.outline.approvalGranted).toBe(false);
     const res = await app.inject({
       method: "POST",
       url: "/api/flow/approve",

@@ -350,6 +350,15 @@ through `malaclaw flow approve <id>`. Granted budget approvals survive
 resume and are distinct from post-success review gates
 (`requires_human_approval`).
 
+Human review decisions bind to the artifact content shown by the queued
+question. Changed files, removed files or newly matching review glob entries
+block approval and subsequent dispatch; reopen the review stage to review the
+new version. Typed responses cannot substitute arbitrary artifact hashes.
+For an older pending human approval without a content binding, the first
+approval attempt records the current version but does not approve it. Inspect
+those artifacts and explicitly repeat the decision. Budget approval is not
+subject to this artifact-review upgrade.
+
 ## Stage Runtime Selection
 
 Resolution order, strongest first:
@@ -816,6 +825,56 @@ An idempotent pass-through output is an explicit exception:
   outputs: [sources/corpus.jsonl, reports/enrichment.md]
   allow_unchanged_outputs: [sources/corpus.jsonl]
 ```
+
+### Remote-job receipts and uncertain submissions
+
+Remote adapters emit exactly one version-1 response with a nonempty job ID,
+a supported status, and an optional nonnegative finite polling delay. Status,
+collection and cancellation responses must retain the submitted job/provider
+identity. Invalid or ambiguous receipts stop automatic retry with an actionable
+diagnostic rather than approving artifacts or choosing one response.
+
+The public engine awaits persistence of a validated handle before collection
+continues, including runtime fallback. A restarted pending job polls the saved
+handle instead of submitting again. Collection remains separate from provider
+completion and must pass the ordinary artifact validators.
+
+After independently confirming that no worker remains, orphan recovery retains
+any saved remote handle while resetting the unfinished unit. It does not mark
+remote completion or accept outputs; restart still polls/collects and validates.
+
+A submission that times out or is aborted without a valid receipt has an
+unknown external outcome. Before invoking a submit adapter, the engine saves a
+unique submission intent in the existing run state. Until a valid receipt is
+saved, that intent survives orphan recovery and explicit retry; reset, reopen,
+runtime overrides and simulation cannot bypass it. A valid receipt emitted
+before a timeout is retained and persisted.
+
+Inspect the provider before making one of these explicit decisions:
+
+```bash
+malaclaw flow reconcile-remote gpu --intent <saved-id> \
+  --job-id <existing-job> --adapter <provider-id> \
+  --reason "Checked provider history" --yes
+malaclaw flow reconcile-remote gpu --intent <saved-id> \
+  --not-submitted --reason "Provider established no submission" --yes
+```
+
+The saved intent ID is shown by `flow status`. `--not-submitted` is an operator
+attestation of a verified negative, NOT an inference from missing local state or
+an inconclusive provider search. A found job resumes with status/collect; a
+confirmed negative permits a subsequent new submission. The command never runs
+work or grants artifact/review acceptance. Use normal retry/resume afterward.
+Its shared service requires a stopped coordinator and exact intent identity;
+matching decisions replay, contradictory decisions fail. Only a digest of the
+inspection rationale is retained.
+
+These guards prevent blind replay of newly recorded uncertain submissions;
+they do not reconstruct legacy missing intents, automatically prove provider
+nonprocessing, or establish exactly-once submission/billing. Automatic provider
+and model reconciliation plus transactional public activation remain pending.
+
+### Accepted artifacts and failure diagnostics
 
 MalaClaw writes an attempt receipt under
 `.malaclaw/flow/artifacts/<unit>.json` after validation succeeds. Flow-state

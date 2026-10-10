@@ -1,5 +1,6 @@
 import type { StageRunOutcome } from "../../schema.js";
 import type { WorkflowCommand } from "../../schema.js";
+import type { WorkerFailure } from "../failure-protocol.js";
 
 /** What a runtime can actually do. The engine validates stage requirements
  *  against these BEFORE execution, so a mismatched stage fails fast with a
@@ -24,6 +25,9 @@ export type RuntimeCapabilities = {
   /** Emits WorkerEvents during a run. A runtime that does not is supervised by
    * process liveness alone, which cannot renew a lease mid-run. */
   emits_progress?: boolean;
+  /** Runs a metered model, so an attempt that returns without a token count
+   * spent an unknown amount rather than nothing. */
+  meters_usage?: boolean;
 };
 
 export type RuntimeHealth = {
@@ -84,10 +88,18 @@ export type StageRunRequest = {
   /** Explicit lifecycle operation used by the engine for durable remote-job
    * cancellation and by the runtime for result collection. */
   remoteOperation?: "submit" | "status" | "collect" | "cancel";
+  /** Persist a validated provider handle BEFORE polling/collection continues.
+   * The runtime awaits this; emitting a progress event is not durable storage. */
+  persistRemoteJob?: (handle: NonNullable<StageRunResult["remoteJob"]>) => Promise<void>;
+  /** Persist dispatch intent before the adapter can process a submission.
+   * Reject when an earlier submission remains unreconciled. */
+  beforeRemoteSubmit?: () => Promise<void>;
 };
 
 export type StageRunResult = {
   outcome: StageRunOutcome;
+  /** Optional structured failure; never substitutes for validation on success. */
+  failure?: WorkerFailure;
   /** Concrete files the runtime claims to have produced. */
   producedFiles: string[];
   message?: string;
@@ -131,6 +143,7 @@ export const SINGLE_OUTPUT_API_CAPABILITIES: RuntimeCapabilities = {
   // The engine writes the single output; the worker never chooses a path.
   honours_task_workspace: true,
   emits_progress: true,
+  meters_usage: true,
 };
 
 export const CLI_HARNESS_CAPABILITIES: RuntimeCapabilities = {
@@ -141,6 +154,7 @@ export const CLI_HARNESS_CAPABILITIES: RuntimeCapabilities = {
   cli_harness_tools: true,
   honours_task_workspace: true,
   emits_progress: true,
+  meters_usage: true,
 };
 
 export const DETERMINISTIC_CAPABILITIES: RuntimeCapabilities = {

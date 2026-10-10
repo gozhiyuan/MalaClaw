@@ -5,6 +5,7 @@ import path from "node:path";
 import { WorkflowDef } from "../src/lib/schema.js";
 import {
   initFlowState,
+  createInitialFlowState,
   loadFlowState,
   saveFlowState,
   appendEvent,
@@ -12,6 +13,7 @@ import {
   workflowHash,
   flowDir,
 } from "../src/lib/workflow/state.js";
+import { computePin, pinDigest } from "../src/lib/workflow/pinning.js";
 
 const tempDirs: string[] = [];
 async function makeWorkspace(): Promise<string> {
@@ -32,6 +34,23 @@ const wf = WorkflowDef.parse({
 });
 
 describe("flow state", () => {
+  it("constructs a complete pinned identity before persistence", () => {
+    const pin = computePin(wf, { model_profile: "fixture", evaluator_configuration: "fixture" });
+    const state = createInitialFlowState(wf, pin, "2026-10-10T00:00:00Z");
+    expect(state.generation).toBe(0);
+    expect(state.runPin).toEqual(pin);
+    expect(state.pinDigest).toBe(pinDigest(pin));
+    expect(state.workflowHash).toBe(pin.manifest_digest);
+    expect(state.updatedAt).toBe("2026-10-10T00:00:00Z");
+    expect(state.units.plan.status).toBe("pending");
+  });
+
+  it.each(["ir", "manifest"])("rejects an initial pin with a different %s identity", dimension => {
+    const pin = computePin(wf, { model_profile: "fixture", evaluator_configuration: "fixture" });
+    const wrong = dimension === "ir" ? { ...pin, ir_version: 1 } : { ...pin, manifest_digest: "other" };
+    expect(() => createInitialFlowState(wf, wrong)).toThrow(/does not match/);
+  });
+
   it("initializes one pending unit per sequential stage", async () => {
     const ws = await makeWorkspace();
     const state = await initFlowState(wf, ws);
