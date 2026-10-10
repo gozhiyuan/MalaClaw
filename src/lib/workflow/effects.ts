@@ -81,6 +81,10 @@ export function validateDiff(diff: EffectDiff, _unit: EffectUnit): ContractOutco
 
 export const CommitManifest = z.object({
   invocation_id: z.string().min(1),
+  /** The unit whose attempt this commit belongs to, so recovery that finishes
+   * the commit can also record it in that attempt's journal. Absent only in
+   * manifests written before it was recorded. */
+  unit_key: z.string().min(1).optional(),
   planned: z.array(z.string().min(1)),
   done: z.array(z.string().min(1)),
   deletions: z.array(z.string().min(1)).default([]),
@@ -197,7 +201,7 @@ export async function pendingCommits(canonicalDir: string): Promise<CommitManife
  * completed file from its backup — never guesses which half happened. */
 export async function commitEffects(
   canonicalDir: string, workspace: TaskWorkspace, diff: EffectDiff,
-  opts: { failAfter?: number; failBetween?: number } = {},
+  opts: { failAfter?: number; failBetween?: number; keepManifest?: boolean } = {},
 ): Promise<string[]> {
   if (diff.undeclared.length > 0) throw new Error("refusing to commit a diff with undeclared writes");
   const planned = [...diff.declared, ...diff.owned];
@@ -206,7 +210,7 @@ export async function commitEffects(
   // after the task workspace is gone.
   await stageBackups(canonicalDir, workspace.invocationId, planned);
   const staged_root = await stageNewBytes(canonicalDir, workspace, planned, diff.deleted);
-  const manifest = { planned, deletions: diff.deleted, staged_root };
+  const manifest = { unit_key: workspace.unitKey, planned, deletions: diff.deleted, staged_root };
   await writeCommitManifest(canonicalDir, workspace.invocationId, { ...manifest, done: [] });
   const committed: string[] = [];
   for (const rel of planned) {
@@ -241,7 +245,10 @@ export async function commitEffects(
       throw new Error(`commit interrupted after ${committed.length} file(s)`);
     }
   }
-  await clearCommitManifest(canonicalDir, workspace.invocationId);
+  // A caller that journals the commit clears the manifest only afterwards:
+  // cleared first, a crash in between left landed effects that neither the
+  // manifest nor the journal recorded.
+  if (!opts.keepManifest) await clearCommitManifest(canonicalDir, workspace.invocationId);
   return committed.sort();
 }
 

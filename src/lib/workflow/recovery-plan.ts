@@ -3,9 +3,12 @@ import type { CheckpointIndex } from "./checkpoint-index.js";
 import type { Lease } from "./leases.js";
 
 export type AttemptRecoveryPlan = {
-  action: "restart" | "resume" | "reconcile";
+  action: "restart" | "resume" | "reconcile" | "finalize";
   invocationId?: string;
   detail?: string;
+  /** For `finalize`: the interrupted attempt's own key and recorded effects. */
+  idempotencyKey?: string;
+  appliedEffects?: string[];
 };
 
 export type AttemptRecoverySnapshot = {
@@ -35,6 +38,18 @@ export function decideAttemptRecovery(snapshot: AttemptRecoverySnapshot): Attemp
   // live lease defer reconciliation. Lease acquisition still gates dispatch.
   const abandoned = uncertain.filter((entry) =>
     !ownedInvocations.has(entry.invocation_id) && !liveElsewhere);
+  // An attempt journaled `applied` was validated and committed: its effects
+  // are known, not uncertain. Interrupted before it was judged, it is finished
+  // rather than rerun. Only when it is the sole abandoned attempt: anything
+  // more tangled than that is an operator's to settle.
+  const settledLast = abandoned.length === 1 ? abandoned[0]! : undefined;
+  if (settledLast && (settledLast.to === "applied" || settledLast.to === "measured")) {
+    const appliedEffects = [...new Set(journal
+      .filter((entry) => entry.invocation_id === settledLast.invocation_id)
+      .flatMap((entry) => entry.applied_effects))].sort();
+    return { action: "finalize", invocationId: settledLast.invocation_id,
+      idempotencyKey: settledLast.idempotency_key, appliedEffects };
+  }
   if (abandoned.length > 0) {
     const invocationId = abandoned[abandoned.length - 1]!.invocation_id;
     return {

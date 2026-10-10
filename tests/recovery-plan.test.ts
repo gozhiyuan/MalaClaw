@@ -35,6 +35,19 @@ describe("pure attempt recovery decisions", () => {
       journal: [transition("applied", "old", "key", ["out.md"]), transition("failed")],
     }))).toMatchObject({ action: "reconcile", invocationId: "old" });
   });
+  it.each(["applied", "measured"] as const)("finishes an attempt interrupted at %s instead of rerunning or reconciling it", (to) => {
+    // Applied means validated and committed: its effects are known and
+    // accepted, so what remains is judgment, not a second worker run.
+    const journal = [transition("dispatched", "old", "old-key"), transition("applied", "old", "old-key", ["out.md"]),
+      ...(to === "measured" ? [transition("measured", "old", "old-key", ["out.md"])] : [])];
+    expect(decideAttemptRecovery(snapshot({ idempotencyKey: "new-key", journal }))).toEqual({
+      action: "finalize", invocationId: "old", idempotencyKey: "old-key", appliedEffects: ["out.md"],
+    });
+  });
+  it("reconciles rather than finishes when another abandoned attempt is also uncertain", () => {
+    const journal = [transition("dispatched", "older"), transition("applied", "old", "key", ["out.md"])];
+    expect(decideAttemptRecovery(snapshot({ journal })).action).toBe("reconcile");
+  });
   it("uses injected time to distinguish a live lease from an expired lease", () => {
     const lease = Lease.parse({ unit_key: "u", lease_owner: "foreign@1", generation: 1,
       token: "token", invocation_id: "old", lease_expires_at: new Date(now + 1).toISOString(),

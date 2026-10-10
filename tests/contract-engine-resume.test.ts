@@ -103,7 +103,7 @@ describe("recovery runs on the live path, not only in helpers", () => {
     expect(interrupted?.input_digest).toBe((await loadFlowState(dir))!.units.repair.inputDigest);
   });
 
-  it("refuses through runFlow to repeat an attempt whose effects already landed", async () => {
+  it("finishes through runFlow an attempt whose effects already landed, without repeating it", async () => {
     const dir = await workspace();
     const script = new ScriptRuntime();
     let calls = 0;
@@ -142,11 +142,15 @@ describe("recovery runs on the live path, not only in helpers", () => {
     // No second call: the effects of that invocation are on disk and replaying
     // would apply them twice.
     expect(calls).toBe(1);
-    expect(after?.units.repair.contractOutcome).toBe("requires_reconciliation");
-    expect(after?.status).toBe("paused_blocker");
-    // Durable: an ordinary resume must not walk past effects nobody decided
-    // to keep.
-    expect(after?.blocks.map((block) => block.outcome)).toContain("requires_reconciliation");
+    // `applied` means validated and committed, so those effects are known, not
+    // uncertain. The interrupted attempt is judged on them and completed
+    // rather than blocked: an operator had nothing left to decide.
+    expect(after?.units.repair.contractOutcome).toBe("accepted");
+    expect(after?.units.repair.status).toBe("succeeded");
+    expect(after?.blocks).toEqual([]);
+    const settled = (await fs.readFile(journalPath, "utf-8")).split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { to: string });
+    expect(settled.at(-1)?.to).toBe("committed");
   });
 
   it("starts a new attempt when the interrupted one ran against different inputs", async () => {

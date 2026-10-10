@@ -4,7 +4,7 @@ import { loadFlowState, saveFlowState, appendEvent, type FlowState } from "./sta
 import { acquireFlowLock, releaseFlowLock } from "./lock.js";
 import { appendTransition, readJournal, summarizeAttemptJournal, RUNNER_ID } from "./attempts.js";
 import { activeBlocks, clearBlock, reconcileBlockId, OPERATOR_CAPABILITY } from "./blocks.js";
-import { readLease } from "./leases.js";
+import { readLease, releaseLease } from "./leases.js";
 import { assertFileFlowExecution } from "./flow-context.js";
 
 export { reconcileBlockId } from "./blocks.js";
@@ -75,4 +75,47 @@ export async function reconcileAttempt(
     await appendEvent(workspaceDir, { type: "attempt_reconciled", key: unitKey, invocation: invocationId, outcome: "not_applied" });
     return next;
   } finally { await releaseFlowLock(workspaceDir, lock); }
+}
+
+/** Bring the journal up to flow state, which is the authority on completion.
+ *
+ * A unit's outcome is saved before its attempt is journaled `committed`. A
+ * process lost between the two leaves a finished unit whose attempt still
+ * reads as open, still holds its lease, and would block any later attempt on
+ * that unit as uncertain. Only the invocation flow state recorded is settled;
+ * nothing is inferred about any other attempt. */
+export async function settleRecordedCompletions(workspaceDir: string, state: FlowState): Promise<string[]> {
+  const settled: string[] = [];
+  for (const [unitKey, unit] of Object.entries(state.units)) {
+    if (unit.status !== "succeeded" || !unit.invocationId) continue;
+    const mine = (await readJournal(workspaceDir, unitKey)).filter((entry) => entry.invocation_id === unit.invocationId);
+    const last = mine[mine.length - 1];
+    if (last && last.to !== "committed" && last.to !== "reconciled") {
+      await appendTransition(workspaceDir, {
+        invocation_id: unit.invocationId, idempotency_key: last.idempotency_key, unit_key: unitKey,
+        to: "committed", at: new Date().toISOString(), intended_effects: last.intended_effects,
+        applied_effects: unit.committedEffects ?? [], detail: "completion recovered from flow state", runner_id: RUNNER_ID,
+      });
+      settled.push(unitKey);
+    }
+    const lease = await readLease(workspaceDir, unitKey);
+    if (lease && lease.invocation_id === unit.invocationId) await releaseLease(workspaceDir, unitKey, lease.token);
+  }
+  return settled;
+}
+
+/** Record a commit that startup recovery found complete as the attempt's own
+ * `applied` transition. Idempotent: an attempt already journaled at or past
+ * `applied` is left alone, and one the journal never saw cannot be keyed. */
+export async function journalRecoveredApplication(
+  workspaceDir: string, unitKey: string, invocationId: string, planned: string[],
+): Promise<void> {
+  const mine = (await readJournal(workspaceDir, unitKey)).filter((entry) => entry.invocation_id === invocationId);
+  const last = mine[mine.length - 1];
+  if (!last || mine.some((entry) => ["applied", "measured", "committed", "reconciled"].includes(entry.to))) return;
+  await appendTransition(workspaceDir, {
+    invocation_id: invocationId, idempotency_key: last.idempotency_key, unit_key: unitKey,
+    to: "applied", at: new Date().toISOString(), intended_effects: last.intended_effects,
+    applied_effects: [...planned].sort(), detail: "commit finished by startup recovery", runner_id: RUNNER_ID,
+  });
 }

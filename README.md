@@ -410,9 +410,16 @@ reports/
 | `flow migrate` | Apply an edited workflow to an existing run |
 | `flow fork` | Branch into a new workspace with recorded provenance |
 | `flow recover-orphan` | Reclaim a run whose process died holding the lock |
+| `flow reconcile-attempt <unit> --invocation <id> --not-applied` | Settle an interrupted attempt you inspected and found applied nothing; the unit reruns as a new, counted attempt |
 | `flow blocks` | List unresolved contract blocks, their criteria, changed files, and declared corrective capability |
 | `flow repair-block <id> --capability <name>` | Run only the block's declared corrective action, then remeasure its protected criteria |
 | `flow resolve-block <id> --resolution <text>` | Record an operator resolution for a block no declared capability can clear; `--force` records an explicit override |
+
+**After a crash.** Run `recover-orphan --yes` once no worker remains, then `resume` and `run`. An attempt
+interrupted *after* its effects were committed is finished (measured and judged) without running its worker again.
+One interrupted *before* commit stops on a `requires_reconciliation` block: its worker may have reached an external
+service, so the engine will not repeat it until you inspect it and run the `reconcile-attempt` command the block
+names. Attempts whose usage was never reported are listed by `flow status` and excluded from token totals.
 
 **Reopen is not fork.** Reopen mutates this run; fork creates an independent workspace with a recorded parent —
 which is how you try a different runtime without destroying the original.
@@ -515,6 +522,7 @@ malaclaw flow status | report | operator-brief
 malaclaw flow pause | resume | cancel | retry
 malaclaw flow reopen <stage> | migrate | fork
 malaclaw flow recover-orphan --yes
+malaclaw flow reconcile-attempt <unit> --invocation <id> --not-applied --reason "<what you checked>" --yes
 
 # review
 malaclaw flow review --batch

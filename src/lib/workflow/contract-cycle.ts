@@ -1,7 +1,8 @@
 import { matchesEnvelope } from "../schema.js";
+import { failpoint } from "./failpoints.js";
 import type { StageRunResult } from "./runtimes/base.js";
 import { appendTransition, claimIdempotencyKey, idempotencyKey, RUNNER_ID } from "./attempts.js";
-import { commitEffects, diffTaskWorkspace, validateDiff } from "./effects.js";
+import { clearCommitManifest, commitEffects, diffTaskWorkspace, validateDiff } from "./effects.js";
 import {
   acquireLease, releaseLease, startHeartbeat, withLeaseFence,
 } from "./leases.js";
@@ -174,9 +175,15 @@ export async function commitTransaction(
   // on top of it. Held under the lease lock, a takeover cannot land in between.
   const committed = await withLeaseFence(
     workspaceDir, transaction.unit.unitKey, transaction.token,
-    () => commitEffects(workspaceDir, transaction.workspace, diff));
+    () => commitEffects(workspaceDir, transaction.workspace, diff, { keepManifest: true }));
+  failpoint("files-committed", transaction.unit.unitKey);
+  // Journaled while the complete manifest still stands. Startup recovery that
+  // finds a complete manifest records `applied` itself, so landed effects are
+  // never left looking like an attempt that may have applied nothing.
   await journal(workspaceDir, transaction.unit, transaction.invocationId, transaction.idempotencyKey,
     "applied", { applied_effects: committed });
+  await clearCommitManifest(workspaceDir, transaction.invocationId);
+  failpoint("applied", transaction.unit.unitKey);
   return { committed };
 }
 

@@ -70,6 +70,8 @@ import {
   validationFailureClassFromItems,
 } from "./failures.js";
 import { pendingCommits, reconcileCommit } from "./effects.js";
+import { failpoint } from "./failpoints.js";
+import { journalRecoveredApplication, settleRecordedCompletions } from "./attempt-reconciliation.js";
 import { assertRunnable } from "./blocks.js";
 import { activeBlocks, raiseBlock, reconcileBlockId, OPERATOR_CAPABILITY, type Block } from "./blocks.js";
 import { blocksWorkspace } from "./outcomes.js";
@@ -90,13 +92,13 @@ import { assertPinMatches, computePin, pinDigest, RunPin, type PinEnvironment } 
 // Aliased: the engine has its own workspace walk for skill globs. This is the
 // one the task workspace materializes from, and the digest has to be taken
 // over exactly that set.
-import { injectEngineStateSnapshot, injectProducerReceipts, listWorkspaceFiles as materializedFiles } from "./task-workspace.js";
+import { injectEngineStateSnapshot, injectProducerReceipts, listWorkspaceFiles as materializedFiles, type TaskWorkspace } from "./task-workspace.js";
 import { matchesEnvelope } from "../schema.js";
 import {
   beginTransaction, commitTransaction, declaresEffects, endTransaction, journalTransition,
   transactionKey, type EffectDeclaration, type Transaction, type TransactionTerminal,
 } from "./contract-cycle.js";
-import { readJournal, RUNNER_ID } from "./attempts.js";
+import { appendTransition, readJournal, RUNNER_ID } from "./attempts.js";
 import { decideAttemptRecovery, type AttemptRecoveryPlan } from "./recovery-plan.js";
 import { readLease, releaseLease } from "./leases.js";
 import {
@@ -2573,7 +2575,19 @@ async function runUnit(
       });
       return "paused";
     }
-    const invocationId = recovery.action === "resume"
+    // A measurement is defined to have no effect beyond its envelope, and its
+    // envelope cannot be re-ingested without the task baseline it was taken
+    // against. An interrupted one is superseded and taken again, not finished.
+    if (recovery.action === "finalize" && spec.kind === "measurement") {
+      await appendTransition(workspaceDir, {
+        invocation_id: recovery.invocationId!, idempotency_key: recovery.idempotencyKey!, unit_key: unitKey,
+        to: "reconciled", at: new Date().toISOString(), intended_effects: recovery.appliedEffects ?? [],
+        applied_effects: recovery.appliedEffects ?? [], runner_id: RUNNER_ID,
+        detail: "interrupted measurement superseded by a new measurement of the same workspace",
+      });
+    }
+    const finalizing = recovery.action === "finalize" && spec.kind !== "measurement" ? recovery : undefined;
+    const invocationId = recovery.action === "resume" || finalizing
       ? recovery.invocationId!
       : nodeCrypto.randomUUID();
     if (recovery.action === "resume") {
@@ -2613,6 +2627,356 @@ async function runUnit(
     // distinguishes one materialized strategy from another.
     const strategy = `${spec.runtime ?? "default"}:${spec.kind ?? "plain"}:${
       nodeCrypto.createHash("sha256").update(prompt).digest("hex").slice(0, 16)}`;
+    // Everything after an attempt's effects are committed: measurement,
+    // verification, judgment, and what the judgment calls for. Shared by the
+    // attempt that just committed and by recovery of one that committed and
+    // was then interrupted, so finishing an accepted attempt never needs its
+    // worker to run again.
+    const finalizeCommitted = async (ctx: {
+      invocationId: string;
+      journal?: (to: string, extra?: Record<string, unknown>) => Promise<void>;
+      taskWorkspace?: TaskWorkspace;
+      usage?: StageRunResult["usage"];
+    }): Promise<{ outcome: "succeeded" | "failed" | "paused" | "retry"; terminal?: TransactionTerminal; feedback?: string[] }> => {
+      let terminalOut: TransactionTerminal | undefined;
+      let feedback: string[] | undefined;
+      // Two axes, recorded separately. The unit RAN — that is the execution
+      // outcome. Whether its objective was MET is a different question, and
+      // answering it from "the outputs validated" is exactly the inference
+      // this design removes: a stage can produce perfectly valid artifacts
+      // while the gate it exists to close stays shut.
+      unit.executionOutcome = "completed";
+      unit.invocationId = ctx.invocationId;
+      // A measurement unit's envelope enters the engine-owned store here, and
+      // what it appended is recorded on the unit. Everything downstream is
+      // judged on those records rather than on a fresh query.
+      if (spec.kind === "measurement") {
+        // Read from the task workspace when there is one, so the envelope is
+        // the one this attempt produced rather than an older canonical file.
+        //
+        // A malformed envelope is this unit's failure, not the run's. Letting
+        // the parse error propagate aborted runFlow entirely: no state was
+        // saved, every other unit's progress was lost, and the parent unit
+        // never got to report the measurement as unavailable. It fails
+        // closed here instead — the unit fails, and the unit that declared
+        // it sees no measurement for this attempt.
+        try {
+          await ingestUnitEnvelope(spec, opts, unit, ctx.taskWorkspace);
+          await ctx.journal?.("measured");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          unit.status = "failed";
+          unit.executionOutcome = "failed";
+          unit.lastError = `measurement envelope rejected: ${message}`;
+          await appendFlowFailure(workspaceDir, {
+            stage: unitKey, attempt: unit.attempts,
+            failure_class: "deterministic_contract", code: "invalid_measurement_envelope",
+            message: unit.lastError,
+            remediation: "Emit an envelope that satisfies the measurement schema; an unavailable entry must state why.",
+            recoverable: true,
+          });
+          terminalOut = "failed";
+          await saveFlowState(workspaceDir, state);
+          await appendEvent(workspaceDir, { type: "unit_failed", key: unitKey, reason: "invalid_measurement_envelope" });
+          return { outcome: "failed", terminal: terminalOut };
+        }
+      }
+      // Declared measurements run AFTER this unit's effects, so the values
+      // they report describe the workspace this attempt produced.
+      await runDeclaredMeasurements(spec, opts, state, ctx.invocationId, "post");
+      if (spec.kind !== "measurement") {
+        await ctx.journal?.("measured", { applied_effects: unit.committedEffects ?? [] });
+      }
+      // Verification requests are issued at the same point and for the same
+      // reason: a criterion compiled before the repair cannot name the bytes
+      // the repair produced.
+      //
+      // A criterion naming a verifier the workflow never declared cannot be
+      // answered, and saying so is this unit's failure — not the run's. An
+      // uncaught throw here aborted runFlow with the attempt journaled at
+      // `measured`, which the next run read as another process's wreckage
+      // and refused to reconcile: one manifest omission bricked the whole
+      // workspace.
+      try {
+        await issueUnitVerifications(spec, opts, unit, ctx.invocationId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        unit.status = "failed";
+        unit.executionOutcome = "failed";
+        unit.contractOutcome = "unreachable";
+        unit.lastError = `verification could not be issued: ${message}`;
+        await appendFlowFailure(workspaceDir, {
+          stage: unitKey, attempt: unit.attempts,
+          failure_class: "deterministic_contract", code: "unissuable_verification",
+          message: unit.lastError,
+          remediation: "Declare the verifier in workflow.verifiers, or give the criterion a metric the workflow measures.",
+          recoverable: false,
+        });
+        terminalOut = "failed";
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_failed", key: unitKey, reason: "unissuable_verification" });
+        return { outcome: "failed", terminal: terminalOut };
+      }
+      unit.contractOutcome = await judgeContract(spec, opts, state, unitKey);
+      // Tell the domain layer how this attempt was judged, BEFORE anything
+      // acts on the judgment — diagnosis included. The domain owns the
+      // attempt ledger and knows what strategy each attempt was; only the
+      // kernel knows the outcome, and a ledger in which every attempt reads
+      // `dispatched` asks the diagnosing unit to choose a different
+      // strategy from a history where nothing has failed.
+      const outcomeReported = await reportAttemptOutcome(spec, opts, unit, unitKey, ctx.invocationId);
+      // The replacement strategy has now been JUDGED, which is the terminal
+      // outcome the directive lifecycle was waiting for. If it did not work,
+      // diagnosis runs again and supersedes this decision with a different
+      // one — which is not the same directive applied twice.
+      for (const objective of resolveDirectivesFor(state, unitKey)) {
+        await appendEvent(workspaceDir, {
+          type: "diagnosis_directive_resolved", key: unitKey, objective,
+          outcome: unit.contractOutcome,
+        });
+      }
+      // Measured and judged: the attempt is complete, whatever the
+      // contract concluded — and only `committed` counts as complete to
+      // recovery. A measurement settles here too: it commits its envelope
+      // like any other unit, and ending it at `measured` left finished
+      // measurements looking resumable forever.
+      if (ctx.journal) terminalOut = "committed";
+
+      // Progress is recorded per scoped objective, so movement on one cannot
+      // reset another's stagnation counter.
+      const measured = contractSnapshot(state);
+      const prior = state.units[unitKey]?.priorObserved ?? {};
+      for (const [index, criterion] of (spec.acceptance ?? []).filter(isMetricCriterion).entries()) {
+        const objective = objectives[index]!;
+        const snapshotName = snapshotKey(criterion.metric, criterion.scope_key);
+        unit.objectiveProgress = recordAttempt(
+          unit.objectiveProgress, objective, strategyFingerprint(objective, unitKey, strategy),
+          unit.contractOutcome, prior[snapshotName], measured[snapshotName]).state;
+      }
+      // Kept for the next attempt's before-state, so must_improve compares
+      // against what the previous attempt actually achieved.
+      unit.priorObserved = observedByDeclaredMeasurements(spec, opts.workflow, state);
+
+      // BOTH policies are applied. Treating "not immediately blocking" as
+      // success is the same collapse in a new place: unmet, improved,
+      // pending_verification, measurement_failed, strategy_exhausted,
+      // unreachable and repeated_strategy are all outcomes where the
+      // objective was NOT met, and every one of them used to fall through to
+      // succeeded.
+      const action = contractAction(unit.contractOutcome);
+      if (action === "continue") {
+        unit.status = "succeeded";
+        markCompleted(state, unit);
+        await writeAttemptReceipt(workspaceDir, state, unitKey, unitRuntime.id, spec);
+        await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: ctx.usage });
+        return { outcome: "succeeded", terminal: terminalOut };
+      }
+
+      if (action === "block") {
+        state.blocks = raiseBlock(state, {
+          id: `block-${unitKey}-${ctx.invocationId}`, outcome: unit.contractOutcome,
+          unit_key: unitKey, objective: describeObjective(spec),
+          before: protectedBefore(spec, state, unit), after: contractSnapshot(state),
+          changed_files: spec.outputs,
+          created_at: new Date().toISOString(),
+          corrective_capability: correctiveCapabilityFor(spec),
+          ...await blockBinding(spec, opts, protectedBefore(spec, state, unit)),
+        }).blocks;
+        unit.status = "failed";
+        unit.lastError = `contract outcome ${unit.contractOutcome}`;
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_blocked", key: unitKey, outcome: unit.contractOutcome });
+        return { outcome: "failed", terminal: terminalOut };
+      }
+
+      // Each action does something DIFFERENT. Re-running the same mutation
+      // with near-identical feedback for all four recreates the original
+      // failure mode: the loop that repeats itself and calls it progress.
+      if (action === "retry_measurement_then_block") {
+        // The objective is unknown, not unmet. Re-run only the measurement;
+        // repeating the mutation would change the thing we failed to observe.
+        await runDeclaredMeasurements(spec, opts, state, ctx.invocationId, "remeasure");
+        unit.contractOutcome = await judgeContract(spec, opts, state, unitKey);
+        if (contractAction(unit.contractOutcome) === "continue") {
+          unit.status = "succeeded";
+          markCompleted(state, unit);
+          await saveFlowState(workspaceDir, state);
+          await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: ctx.usage });
+          return { outcome: "succeeded", terminal: terminalOut };
+        }
+        // "then block", and it has to be a real one. The objective cannot be
+        // observed twice running: the workspace now holds committed effects
+        // whose value nobody can measure, which is exactly a state nobody
+        // decided to keep. Leaving it as a plain failure let an ordinary
+        // resume carry on past it.
+        unit.status = "failed";
+        unit.lastError = `measurement could not be taken: ${unit.contractOutcome}`;
+        state.blocks = raiseBlock(state, {
+          id: `block-${unitKey}-${ctx.invocationId}-unmeasurable`, outcome: "operator_required",
+          unit_key: unitKey, objective: describeObjective(spec),
+          before: unit.priorObserved ?? {}, after: contractSnapshot(state),
+          changed_files: unit.committedEffects ?? [],
+          created_at: new Date().toISOString(),
+          corrective_capability: OPERATOR_CAPABILITY,
+          ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
+        }).blocks;
+        state.status = "paused_blocker";
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_measurement_failed", key: unitKey });
+        return { outcome: "failed", terminal: terminalOut };
+      }
+
+      if (action === "diagnose") {
+        // Diagnosis is a different unit's job, and it has to actually RUN.
+        // Recording the hook's name and pausing left the corrective path the
+        // kernel had just demanded sitting pending forever, while an
+        // ordinary resume was free to repeat the repair instead.
+        const hook = spec.on_diagnose;
+        unit.status = "failed";
+        // Diagnosis reads a history the outcome sink is responsible for
+        // making durable. Running it against a ledger that still records
+        // this attempt as unjudged asks the one unit that is supposed to
+        // see the whole history to choose a different strategy from a
+        // history in which nothing has failed — so an unreported outcome
+        // is an operator block, not a diagnosis run on stale evidence.
+        if (!outcomeReported) {
+          unit.lastError =
+            "the attempt outcome could not be recorded, so diagnosis has no judged history to read";
+          state.blocks = raiseBlock(state, {
+            id: `block-${unitKey}-${ctx.invocationId}-unreported`, outcome: "operator_required",
+            unit_key: unitKey, objective: describeObjective(spec),
+            before: unit.priorObserved ?? {}, after: contractSnapshot(state),
+            changed_files: unit.committedEffects ?? [],
+            created_at: new Date().toISOString(),
+            corrective_capability: OPERATOR_CAPABILITY,
+            ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
+          }).blocks;
+          state.status = "paused_blocker";
+          await saveFlowState(workspaceDir, state);
+          await appendEvent(workspaceDir, {
+            type: "diagnosis_blocked_on_history", key: unitKey, hook,
+          });
+          return { outcome: "paused", terminal: terminalOut };
+        }
+        unit.lastError = hook
+          ? `objective unmet; diagnosis stage ${hook} is required`
+          : "objective unmet and no on_diagnose stage is declared";
+        state.status = "paused_blocker";
+        if (hook) {
+          // The gate is durable and outlives this process: until the
+          // diagnosis stage has succeeded AFTER this point, the unit refuses
+          // to run again.
+          unit.correctiveGate = { requires: hook, outcome: unit.contractOutcome, since: state.completionCounter };
+        } else {
+          // Nothing to hand it to. That is not a pause an operator can
+          // resume past, so it is a block.
+          state.blocks = raiseBlock(state, {
+            id: `block-${unitKey}-${ctx.invocationId}-undiagnosable`, outcome: "operator_required",
+            unit_key: unitKey, objective: describeObjective(spec),
+            before: unit.priorObserved ?? {}, after: contractSnapshot(state),
+            changed_files: unit.committedEffects ?? [],
+            created_at: new Date().toISOString(),
+            corrective_capability: OPERATOR_CAPABILITY,
+            ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
+          }).blocks;
+        }
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_needs_diagnosis", key: unitKey, hook });
+        if (hook) {
+          await runDiagnosisStage(hook, opts, state);
+          // Read the decision here, where the objective and the unit that
+          // failed it are both in hand. Consuming it later — or not at all,
+          // which is what used to happen — leaves the corrective gate to be
+          // discharged by the diagnosis stage merely having SUCCEEDED,
+          // which is satisfied equally by a decision that says the target is
+          // impossible.
+          await consumeDiagnosis(hook, spec, opts, state, unitKey, unit.directiveLineage);
+        }
+        await saveFlowState(workspaceDir, state);
+        return { outcome: "paused", terminal: terminalOut };
+      }
+
+      if (action === "change_strategy") {
+        // Another attempt at the SAME strategy is what stalled. A different
+        // one has to be materialized, which this engine cannot invent — and
+        // the gate makes that durable, so a resume that re-renders the same
+        // packet is refused rather than quietly repeating the stall.
+        unit.status = "failed";
+        unit.lastError = "objective stalled; a different strategy must be materialized";
+        unit.correctiveGate = { requires: "different_strategy", outcome: unit.contractOutcome, since: state.completionCounter };
+        state.status = "paused_blocker";
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_stalled", key: unitKey });
+        return { outcome: "paused", terminal: terminalOut };
+      }
+
+      if (action === "retry") {
+        // Genuine progress short of the target: the same strategy is working
+        // and another attempt is the right move, bounded by the retry budget.
+        unit.lastError = `objective improved but not met: ${unit.contractOutcome}`;
+        feedback = [`the objective improved but is not yet met (${unit.contractOutcome})`];
+        await appendEvent(workspaceDir, {
+          type: "unit_contract_improved", key: unitKey, outcome: unit.contractOutcome,
+        });
+        if (unit.attempts >= maxAttempts) {
+          unit.status = "failed";
+          await saveFlowState(workspaceDir, state);
+          return { outcome: "failed", terminal: terminalOut };
+        }
+        return { outcome: "retry", terminal: terminalOut, feedback };
+      }
+
+      if (action === "defer_to_round") {
+        // A measurement is outstanding. The unit is not finished and not
+        // failed; it waits rather than claiming an objective it cannot see.
+        // Marked, so re-entry resolves the outstanding verification instead
+        // of repeating a mutation whose effects are already committed.
+        unit.awaitingVerification = true;
+        unit.status = "pending";
+        state.status = "paused_blocker";
+        await saveFlowState(workspaceDir, state);
+        await appendEvent(workspaceDir, { type: "unit_pending_verification", key: unitKey });
+        return { outcome: "paused", terminal: terminalOut };
+      }
+
+      // pause and reject stop the run. Returning "failed" let the outer
+      // scheduler overwrite the requested pause with a failure status, so the
+      // reason an operator needed to see was replaced by a generic one.
+      unit.status = "pending";
+      unit.lastError = `contract outcome ${unit.contractOutcome}`;
+      state.status = "paused_blocker";
+      await saveFlowState(workspaceDir, state);
+      await appendEvent(workspaceDir, { type: "unit_contract_paused", key: unitKey, outcome: unit.contractOutcome });
+      return { outcome: "paused", terminal: terminalOut };
+    };
+
+    if (finalizing) {
+      // Finishing, not attempting: the interrupted attempt was counted when it
+      // was dispatched, and its effects are already committed.
+      unit.attempts -= 1;
+      unit.committedEffects = finalizing.appliedEffects ?? [];
+      await appendEvent(workspaceDir, { type: "unit_attempt_finalizing", key: unitKey, invocation: invocationId });
+      const journal = async (to: string, extra: Record<string, unknown> = {}) => appendTransition(workspaceDir, {
+        invocation_id: invocationId, idempotency_key: finalizing.idempotencyKey!, unit_key: unitKey,
+        to, at: new Date().toISOString(), intended_effects: spec.writes ?? [],
+        applied_effects: [], runner_id: RUNNER_ID, ...extra,
+      } as Parameters<typeof appendTransition>[1]);
+      const finalized = await finalizeCommitted({ invocationId, journal });
+      const terminalTo = finalized.terminal ?? "interrupted";
+      if (terminalTo === "committed") {
+        // Flow state first, as for an attempt that was never interrupted.
+        await saveFlowState(workspaceDir, state);
+        await journal("committed", { applied_effects: unit.committedEffects ?? [] });
+      } else {
+        await journal(terminalTo);
+      }
+      if (finalized.outcome === "retry") {
+        retryFeedback = finalized.feedback;
+        continue;
+      }
+      return finalized.outcome;
+    }
+
     for (const objective of objectives) {
       if (isRepeatedStrategy(unit.objectiveProgress, objective, strategyFingerprint(objective, unitKey, strategy))) {
         unit.executionOutcome = "completed";
@@ -2693,6 +3057,7 @@ async function runUnit(
         unit.priorObserved = observedByDeclaredMeasurements(spec, opts.workflow, state);
       }
 
+      failpoint("dispatched", unitKey);
       let attemptStartedAt = Date.now();
       let result: StageRunResult;
       let runtimeThrew = false;
@@ -2865,6 +3230,7 @@ async function runUnit(
 
       if (result.outcome === "success") {
         delete unit.retryAt;
+        failpoint("worker-returned", unitKey);
         // Validators read the TASK workspace, before anything is committed.
         // Committing first meant a rejected attempt's artifacts were already
         // canonical: the retry started from the very bytes the engine had just
@@ -2891,6 +3257,7 @@ async function runUnit(
         report.pass = !report.items.some(isBlockingFinding);
         await appendValidationReport(workspaceDir, unitKey, report.findings, report.pass);
         if (report.pass) {
+          failpoint("validated", unitKey);
           if (transaction) {
             const commit = await commitTransaction(workspaceDir, transaction);
             if ("violation" in commit) {
@@ -2920,315 +3287,18 @@ async function runUnit(
             // Until the judge returns, the terminal stays `interrupted` —
             // which is what a crash here actually is.
           }
-          // Two axes, recorded separately. The unit RAN — that is the execution
-          // outcome. Whether its objective was MET is a different question, and
-          // answering it from "the outputs validated" is exactly the inference
-          // this design removes: a stage can produce perfectly valid artifacts
-          // while the gate it exists to close stays shut.
-          unit.executionOutcome = "completed";
-          unit.invocationId = invocationId;
-          // A measurement unit's envelope enters the engine-owned store here, and
-          // what it appended is recorded on the unit. Everything downstream is
-          // judged on those records rather than on a fresh query.
-          if (spec.kind === "measurement") {
-            // Read from the task workspace when there is one, so the envelope is
-            // the one this attempt produced rather than an older canonical file.
-            //
-            // A malformed envelope is this unit's failure, not the run's. Letting
-            // the parse error propagate aborted runFlow entirely: no state was
-            // saved, every other unit's progress was lost, and the parent unit
-            // never got to report the measurement as unavailable. It fails
-            // closed here instead — the unit fails, and the unit that declared
-            // it sees no measurement for this attempt.
-            try {
-              await ingestUnitEnvelope(spec, opts, unit, transaction?.workspace);
-              if (transaction) await journalTransition(workspaceDir, transaction, "measured");
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              unit.status = "failed";
-              unit.executionOutcome = "failed";
-              unit.lastError = `measurement envelope rejected: ${message}`;
-              await appendFlowFailure(workspaceDir, {
-                stage: unitKey, attempt: unit.attempts,
-                failure_class: "deterministic_contract", code: "invalid_measurement_envelope",
-                message: unit.lastError,
-                remediation: "Emit an envelope that satisfies the measurement schema; an unavailable entry must state why.",
-                recoverable: true,
-              });
-              terminal = "failed";
-              await saveFlowState(workspaceDir, state);
-              await appendEvent(workspaceDir, { type: "unit_failed", key: unitKey, reason: "invalid_measurement_envelope" });
-              return "failed";
-            }
-          }
-          // Declared measurements run AFTER this unit's effects, so the values
-          // they report describe the workspace this attempt produced.
-          await runDeclaredMeasurements(spec, opts, state, invocationId, "post");
-          if (transaction && spec.kind !== "measurement") {
-            await journalTransition(workspaceDir, transaction, "measured",
-              { applied_effects: unit.committedEffects ?? [] });
-          }
-          // Verification requests are issued at the same point and for the same
-          // reason: a criterion compiled before the repair cannot name the bytes
-          // the repair produced.
-          //
-          // A criterion naming a verifier the workflow never declared cannot be
-          // answered, and saying so is this unit's failure — not the run's. An
-          // uncaught throw here aborted runFlow with the attempt journaled at
-          // `measured`, which the next run read as another process's wreckage
-          // and refused to reconcile: one manifest omission bricked the whole
-          // workspace.
-          try {
-            await issueUnitVerifications(spec, opts, unit, invocationId);
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            unit.status = "failed";
-            unit.executionOutcome = "failed";
-            unit.contractOutcome = "unreachable";
-            unit.lastError = `verification could not be issued: ${message}`;
-            await appendFlowFailure(workspaceDir, {
-              stage: unitKey, attempt: unit.attempts,
-              failure_class: "deterministic_contract", code: "unissuable_verification",
-              message: unit.lastError,
-              remediation: "Declare the verifier in workflow.verifiers, or give the criterion a metric the workflow measures.",
-              recoverable: false,
-            });
-            terminal = "failed";
-            await saveFlowState(workspaceDir, state);
-            await appendEvent(workspaceDir, { type: "unit_failed", key: unitKey, reason: "unissuable_verification" });
-            return "failed";
-          }
-          unit.contractOutcome = await judgeContract(spec, opts, state, unitKey);
-          // Tell the domain layer how this attempt was judged, BEFORE anything
-          // acts on the judgment — diagnosis included. The domain owns the
-          // attempt ledger and knows what strategy each attempt was; only the
-          // kernel knows the outcome, and a ledger in which every attempt reads
-          // `dispatched` asks the diagnosing unit to choose a different
-          // strategy from a history where nothing has failed.
-          const outcomeReported = await reportAttemptOutcome(spec, opts, unit, unitKey, invocationId);
-          // The replacement strategy has now been JUDGED, which is the terminal
-          // outcome the directive lifecycle was waiting for. If it did not work,
-          // diagnosis runs again and supersedes this decision with a different
-          // one — which is not the same directive applied twice.
-          for (const objective of resolveDirectivesFor(state, unitKey)) {
-            await appendEvent(workspaceDir, {
-              type: "diagnosis_directive_resolved", key: unitKey, objective,
-              outcome: unit.contractOutcome,
-            });
-          }
-          // Measured and judged: the attempt is complete, whatever the
-          // contract concluded — and only `committed` counts as complete to
-          // recovery. A measurement settles here too: it commits its envelope
-          // like any other unit, and ending it at `measured` left finished
-          // measurements looking resumable forever.
-          if (transaction) terminal = "committed";
-
-          // Progress is recorded per scoped objective, so movement on one cannot
-          // reset another's stagnation counter.
-          const measured = contractSnapshot(state);
-          const prior = state.units[unitKey]?.priorObserved ?? {};
-          for (const [index, criterion] of (spec.acceptance ?? []).filter(isMetricCriterion).entries()) {
-            const objective = objectives[index]!;
-            const snapshotName = snapshotKey(criterion.metric, criterion.scope_key);
-            unit.objectiveProgress = recordAttempt(
-              unit.objectiveProgress, objective, strategyFingerprint(objective, unitKey, strategy),
-              unit.contractOutcome, prior[snapshotName], measured[snapshotName]).state;
-          }
-          // Kept for the next attempt's before-state, so must_improve compares
-          // against what the previous attempt actually achieved.
-          unit.priorObserved = observedByDeclaredMeasurements(spec, opts.workflow, state);
-
-          // BOTH policies are applied. Treating "not immediately blocking" as
-          // success is the same collapse in a new place: unmet, improved,
-          // pending_verification, measurement_failed, strategy_exhausted,
-          // unreachable and repeated_strategy are all outcomes where the
-          // objective was NOT met, and every one of them used to fall through to
-          // succeeded.
-          const action = contractAction(unit.contractOutcome);
-          if (action === "continue") {
-            unit.status = "succeeded";
-            markCompleted(state, unit);
-            await writeAttemptReceipt(workspaceDir, state, unitKey, unitRuntime.id, spec);
-            await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: result.usage });
-            return "succeeded";
-          }
-
-          if (action === "block") {
-            state.blocks = raiseBlock(state, {
-              id: `block-${unitKey}-${invocationId}`, outcome: unit.contractOutcome,
-              unit_key: unitKey, objective: describeObjective(spec),
-              before: protectedBefore(spec, state, unit), after: contractSnapshot(state),
-              changed_files: spec.outputs,
-              created_at: new Date().toISOString(),
-              corrective_capability: correctiveCapabilityFor(spec),
-              ...await blockBinding(spec, opts, protectedBefore(spec, state, unit)),
-            }).blocks;
-            unit.status = "failed";
-            unit.lastError = `contract outcome ${unit.contractOutcome}`;
-            await saveFlowState(workspaceDir, state);
-            await appendEvent(workspaceDir, { type: "unit_blocked", key: unitKey, outcome: unit.contractOutcome });
-            return "failed";
-          }
-
-          // Each action does something DIFFERENT. Re-running the same mutation
-          // with near-identical feedback for all four recreates the original
-          // failure mode: the loop that repeats itself and calls it progress.
-          if (action === "retry_measurement_then_block") {
-            // The objective is unknown, not unmet. Re-run only the measurement;
-            // repeating the mutation would change the thing we failed to observe.
-            await runDeclaredMeasurements(spec, opts, state, invocationId, "remeasure");
-            unit.contractOutcome = await judgeContract(spec, opts, state, unitKey);
-            if (contractAction(unit.contractOutcome) === "continue") {
-              unit.status = "succeeded";
-              markCompleted(state, unit);
-              await saveFlowState(workspaceDir, state);
-              await appendEvent(workspaceDir, { type: "unit_succeeded", key: unitKey, usage: result.usage });
-              return "succeeded";
-            }
-            // "then block", and it has to be a real one. The objective cannot be
-            // observed twice running: the workspace now holds committed effects
-            // whose value nobody can measure, which is exactly a state nobody
-            // decided to keep. Leaving it as a plain failure let an ordinary
-            // resume carry on past it.
-            unit.status = "failed";
-            unit.lastError = `measurement could not be taken: ${unit.contractOutcome}`;
-            state.blocks = raiseBlock(state, {
-              id: `block-${unitKey}-${invocationId}-unmeasurable`, outcome: "operator_required",
-              unit_key: unitKey, objective: describeObjective(spec),
-              before: unit.priorObserved ?? {}, after: contractSnapshot(state),
-              changed_files: unit.committedEffects ?? [],
-              created_at: new Date().toISOString(),
-              corrective_capability: OPERATOR_CAPABILITY,
-              ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
-            }).blocks;
-            state.status = "paused_blocker";
-            await saveFlowState(workspaceDir, state);
-            await appendEvent(workspaceDir, { type: "unit_measurement_failed", key: unitKey });
-            return "failed";
-          }
-
-          if (action === "diagnose") {
-            // Diagnosis is a different unit's job, and it has to actually RUN.
-            // Recording the hook's name and pausing left the corrective path the
-            // kernel had just demanded sitting pending forever, while an
-            // ordinary resume was free to repeat the repair instead.
-            const hook = spec.on_diagnose;
-            unit.status = "failed";
-            // Diagnosis reads a history the outcome sink is responsible for
-            // making durable. Running it against a ledger that still records
-            // this attempt as unjudged asks the one unit that is supposed to
-            // see the whole history to choose a different strategy from a
-            // history in which nothing has failed — so an unreported outcome
-            // is an operator block, not a diagnosis run on stale evidence.
-            if (!outcomeReported) {
-              unit.lastError =
-                "the attempt outcome could not be recorded, so diagnosis has no judged history to read";
-              state.blocks = raiseBlock(state, {
-                id: `block-${unitKey}-${invocationId}-unreported`, outcome: "operator_required",
-                unit_key: unitKey, objective: describeObjective(spec),
-                before: unit.priorObserved ?? {}, after: contractSnapshot(state),
-                changed_files: unit.committedEffects ?? [],
-                created_at: new Date().toISOString(),
-                corrective_capability: OPERATOR_CAPABILITY,
-                ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
-              }).blocks;
-              state.status = "paused_blocker";
-              await saveFlowState(workspaceDir, state);
-              await appendEvent(workspaceDir, {
-                type: "diagnosis_blocked_on_history", key: unitKey, hook,
-              });
-              return "paused";
-            }
-            unit.lastError = hook
-              ? `objective unmet; diagnosis stage ${hook} is required`
-              : "objective unmet and no on_diagnose stage is declared";
-            state.status = "paused_blocker";
-            if (hook) {
-              // The gate is durable and outlives this process: until the
-              // diagnosis stage has succeeded AFTER this point, the unit refuses
-              // to run again.
-              unit.correctiveGate = { requires: hook, outcome: unit.contractOutcome, since: state.completionCounter };
-            } else {
-              // Nothing to hand it to. That is not a pause an operator can
-              // resume past, so it is a block.
-              state.blocks = raiseBlock(state, {
-                id: `block-${unitKey}-${invocationId}-undiagnosable`, outcome: "operator_required",
-                unit_key: unitKey, objective: describeObjective(spec),
-                before: unit.priorObserved ?? {}, after: contractSnapshot(state),
-                changed_files: unit.committedEffects ?? [],
-                created_at: new Date().toISOString(),
-                corrective_capability: OPERATOR_CAPABILITY,
-                ...await blockBinding(spec, opts, unit.priorObserved ?? {}),
-              }).blocks;
-            }
-            await saveFlowState(workspaceDir, state);
-            await appendEvent(workspaceDir, { type: "unit_needs_diagnosis", key: unitKey, hook });
-            if (hook) {
-              await runDiagnosisStage(hook, opts, state);
-              // Read the decision here, where the objective and the unit that
-              // failed it are both in hand. Consuming it later — or not at all,
-              // which is what used to happen — leaves the corrective gate to be
-              // discharged by the diagnosis stage merely having SUCCEEDED,
-              // which is satisfied equally by a decision that says the target is
-              // impossible.
-              await consumeDiagnosis(hook, spec, opts, state, unitKey, unit.directiveLineage);
-            }
-            await saveFlowState(workspaceDir, state);
-            return "paused";
-          }
-
-          if (action === "change_strategy") {
-            // Another attempt at the SAME strategy is what stalled. A different
-            // one has to be materialized, which this engine cannot invent — and
-            // the gate makes that durable, so a resume that re-renders the same
-            // packet is refused rather than quietly repeating the stall.
-            unit.status = "failed";
-            unit.lastError = "objective stalled; a different strategy must be materialized";
-            unit.correctiveGate = { requires: "different_strategy", outcome: unit.contractOutcome, since: state.completionCounter };
-            state.status = "paused_blocker";
-            await saveFlowState(workspaceDir, state);
-            await appendEvent(workspaceDir, { type: "unit_stalled", key: unitKey });
-            return "paused";
-          }
-
-          if (action === "retry") {
-            // Genuine progress short of the target: the same strategy is working
-            // and another attempt is the right move, bounded by the retry budget.
-            unit.lastError = `objective improved but not met: ${unit.contractOutcome}`;
-            retryFeedback = [`the objective improved but is not yet met (${unit.contractOutcome})`];
-            await appendEvent(workspaceDir, {
-              type: "unit_contract_improved", key: unitKey, outcome: unit.contractOutcome,
-            });
-            if (unit.attempts >= maxAttempts) {
-              unit.status = "failed";
-              await saveFlowState(workspaceDir, state);
-              return "failed";
-            }
+          const finalized = await finalizeCommitted({
+            invocationId,
+            journal: transaction ? (to, extra) => journalTransition(workspaceDir, transaction!, to, extra) : undefined,
+            taskWorkspace: transaction?.workspace,
+            usage: result.usage,
+          });
+          if (finalized.terminal) terminal = finalized.terminal;
+          if (finalized.outcome === "retry") {
+            retryFeedback = finalized.feedback;
             continue;
           }
-
-          if (action === "defer_to_round") {
-            // A measurement is outstanding. The unit is not finished and not
-            // failed; it waits rather than claiming an objective it cannot see.
-            // Marked, so re-entry resolves the outstanding verification instead
-            // of repeating a mutation whose effects are already committed.
-            unit.awaitingVerification = true;
-            unit.status = "pending";
-            state.status = "paused_blocker";
-            await saveFlowState(workspaceDir, state);
-            await appendEvent(workspaceDir, { type: "unit_pending_verification", key: unitKey });
-            return "paused";
-          }
-
-          // pause and reject stop the run. Returning "failed" let the outer
-          // scheduler overwrite the requested pause with a failure status, so the
-          // reason an operator needed to see was replaced by a generic one.
-          unit.status = "pending";
-          unit.lastError = `contract outcome ${unit.contractOutcome}`;
-          state.status = "paused_blocker";
-          await saveFlowState(workspaceDir, state);
-          await appendEvent(workspaceDir, { type: "unit_contract_paused", key: unitKey, outcome: unit.contractOutcome });
-          return "paused";
+          return finalized.outcome;
         }
         retryFeedback = report.findings;
         unit.lastError = report.findings.join("; ");
@@ -3291,6 +3361,14 @@ async function runUnit(
         return "failed";
       }
     } finally {
+      // Flow state is the authority on completion, so it is durable BEFORE the
+      // journal says `committed`. Journaling first left a window in which the
+      // attempt was settled but the unit was not, and the next run started the
+      // finished worker again. The reverse window is caught up at startup.
+      if (transaction && terminal === "committed") {
+        await saveFlowState(workspaceDir, state);
+        failpoint("success-persisted", unitKey);
+      }
       if (transaction) {
         // Cleanup must never replace the failure that caused it. A throw from
         // here would surface instead of the original error, and the reader
@@ -3300,6 +3378,7 @@ async function runUnit(
           await endTransaction(workspaceDir, transaction, terminal, {}, (message) => {
             void appendEvent(workspaceDir, { type: "lease_release_failed", key: unitKey, message });
           });
+          if (terminal === "committed") failpoint("committed", unitKey);
         } catch (error) {
           void appendEvent(workspaceDir, {
             type: "transaction_cleanup_failed", key: unitKey,
@@ -4712,6 +4791,11 @@ export async function reconcilePendingCommits(workspaceDir: string): Promise<str
   const reconciled: string[] = [];
   for (const manifest of await pendingCommits(workspaceDir)) {
     const complete = manifest.done.length === manifest.planned.length;
+    // A finished commit is an applied attempt: say so in its journal before
+    // the manifest that proves it is cleared. A rolled-back one applied
+    // nothing, and its attempt stays uncertain only for what it may have done
+    // outside the workspace.
+    if (complete && manifest.unit_key) await journalRecoveredApplication(workspaceDir, manifest.unit_key, manifest.invocation_id, manifest.planned);
     await reconcileCommit(workspaceDir, manifest, complete ? "finish" : "rollback");
     reconciled.push(`${manifest.invocation_id}:${complete ? "finished" : "rolled back"}`);
   }
@@ -4742,6 +4826,7 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // effects have landed, and reading that as the starting point would build the
   // next unit on bytes nobody decided to keep.
   await reconcilePendingCommits(workspaceDir);
+  if (existing) await settleRecordedCompletions(workspaceDir, existing);
 
   const mismatches = findCapabilityMismatches(workflow, opts.runtime.id, opts);
   if (mismatches.length > 0) {
@@ -4866,6 +4951,7 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
       ? await runLoopStage(stage, opts, state, runtimeMaxConcurrent)
       : await runExecutableStage(stage, opts, state, runtimeMaxConcurrent);
     await saveFlowState(workspaceDir, state);
+    if (outcome === "succeeded") failpoint("acknowledged");
 
     if (outcome === "failed") {
       if (stage.phase) state.phases[stage.phase] = "failed";
