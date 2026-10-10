@@ -270,13 +270,39 @@ describe("the lock primitive itself", () => {
     const winners = await Promise.all(Array.from({ length: 6 }, () =>
       acquireFileLock(lockPath, { holder: "c", ttlMs: 30_000, waitMs: 1_500 })
         .then((lock) => lock, () => null)));
-    // Breaking by remove-then-retry let one contender delete the fresh lock a
-    // second contender had just taken. Renaming the directory aside is atomic:
+    // Retire only the observed owner record, not the canonical directory:
     // exactly one wins it, and the rest wait out the new holder.
     expect(winners.filter(Boolean)).toHaveLength(1);
     expect((await readLockRecord(lockPath))?.holder).toBe("c");
     await releaseFileLock(winners.find(Boolean)!);
   }, 60_000);
+
+  it("never displaces a successor created after the final stale observation", async () => {
+    const dir = await workspace();
+    const lockPath = path.join(dir, "replacement.lock");
+    await plantLock(lockPath, {
+      holder: "dead", token: "old", taken_at: new Date(0).toISOString(),
+      expires_at: new Date(0).toISOString(),
+    });
+    const rename = fs.rename.bind(fs);
+    let successor: Awaited<ReturnType<typeof acquireFileLock>> | undefined;
+    let movedCanonical = false;
+    vi.spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+      if (!successor && (source === lockPath || source === path.join(lockPath, ownerRecordName("old")))) {
+        await fs.unlink(path.join(lockPath, ownerRecordName("old")));
+        await fs.rmdir(lockPath);
+        successor = await acquireFileLock(lockPath, { holder: "successor", ttlMs: 30_000 });
+      }
+      if (source === lockPath) movedCanonical = true;
+      return rename(source, destination);
+    });
+    await expect(acquireFileLock(lockPath, { holder: "contender", ttlMs: 30_000, waitMs: 200 }))
+      .rejects.toBeInstanceOf(FileLockHeldError);
+    expect(successor).toBeDefined();
+    expect((await readLockRecord(lockPath))?.token).toBe(successor!.token);
+    expect(movedCanonical).toBe(false);
+    await releaseFileLock(successor!);
+  });
 
   it("does not release a lock that is no longer the one it took", async () => {
     const dir = await workspace();

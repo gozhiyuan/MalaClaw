@@ -6,7 +6,7 @@ import path from "node:path";
 /** An exclusive lock that is atomic to take, atomic to break, and safe to
  * release when someone else already has it.
  *
- * The lock is a DIRECTORY, and that is the whole design. `mkdir` either creates
+ * The lock is a DIRECTORY. `mkdir` either creates
  * it or fails with EEXIST, with no window in between, so the directory's
  * existence IS the claim. Everything else — who holds it, until when, whether
  * the holder is inside a critical section — is metadata written to a file
@@ -165,42 +165,35 @@ async function writeOwner(lockPath: string, record: LockRecord): Promise<void> {
   await fs.rename(staging, target);
 }
 
-/** Takes the whole lock directory aside, atomically, and hands back whatever
- * was there.
- *
- * Exactly one caller can rename a given directory: the others get ENOENT. That
- * is what makes both breaking an abandoned lock and releasing one's own safe —
- * the winner holds the actual claim and can decide what to do with it, instead
- * of removing a path that may since have come to mean something else.
- *
- * Used ONLY where relinquishing is the point: breaking and releasing. Renewal
- * must never come near it. */
-async function claimAside(lockPath: string, tag: string): Promise<
-  { taken: true; aside: string; held: Held } | { taken: false }
-> {
-  const aside = `${lockPath}.${tag}-${crypto.randomUUID()}`;
+/** Remove only the observed owner's record, never move the canonical claim.
+ * Moving a directory after inspecting it can move a successor's empty mkdir
+ * claim instead. Its writer then publishes into a restored foreign directory,
+ * producing two owner records and stranding every contender. Token-addressed
+ * rename plus rmdir cannot remove a successor's nonempty directory. */
+async function retireOwner(lockPath: string, token: string, staleOnly: boolean): Promise<void> {
+  const owner = path.join(lockPath, ownerRecordName(token));
+  const aside = `${lockPath}.retired-${crypto.randomUUID()}`;
   try {
-    await fs.rename(lockPath, aside);
+    await fs.rename(owner, aside);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return { taken: false };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
-  return { taken: true, aside, held: await readHeld(aside) };
-}
-
-/** Puts a claimed directory back, unless someone has since taken the lock. */
-async function restore(lockPath: string, aside: string): Promise<void> {
   try {
-    await fs.rename(aside, lockPath);
-    return;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    // Someone took the lock while we held this aside. Theirs is current; the
-    // one we are holding is superseded and must not be reinstated over it.
-    if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "EPERM") throw error;
+    const record = JSON.parse(await fs.readFile(aside, "utf8")) as LockRecord;
+    if (staleOnly && (Date.parse(record.expires_at) > Date.now() || holderAlive(record) === true)) {
+      // A renewal won the race. Restore without overwriting a newer record.
+      await fs.link(aside, owner).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST" && error.code !== "ENOENT") throw error;
+      });
+      return;
+    }
+    await fs.rmdir(lockPath).catch((error: NodeJS.ErrnoException) => {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
+    });
+  } finally {
+    await fs.rm(aside, { force: true });
   }
-  await fs.rm(aside, { recursive: true, force: true });
 }
 
 export type AcquireLockOptions = {
@@ -274,22 +267,11 @@ export async function acquireFileLock(
           && Date.parse(latest.record.expires_at) <= Date.now()
           && holderAlive(latest.record) !== true;
       if (stillStale) {
-        const claimed = await claimAside(lockPath, "stale");
-        if (claimed.taken) {
-          const current = claimed.held;
-          const stillLive = current.state === "held"
-            && (Date.parse(current.record.expires_at) > Date.now()
-              || holderAlive(current.record) === true);
-          if (stillLive || (current.state === "unexplained"
-            && Date.now() - current.since < UNEXPLAINED_GRACE_MS)) {
-            // We took a lock that had been renewed or replaced since the check,
-            // or whose holder is demonstrably still running. Either way it is
-            // live and it is not ours; put it back and keep waiting.
-            await restore(lockPath, claimed.aside);
-          } else {
-            await fs.rm(claimed.aside, { recursive: true, force: true });
-          }
-        }
+        if (latest.state === "held") await retireOwner(lockPath, latest.record.token, true);
+        else await fs.rmdir(lockPath).catch((error: NodeJS.ErrnoException) => {
+          // Only an empty abandoned claim may be removed without identity.
+          if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
+        });
       }
       // The deadline binds here too. A lock that keeps looking stale and keeps
       // turning out live on inspection would otherwise spin this loop forever,
@@ -304,17 +286,10 @@ export async function acquireFileLock(
 
 /** Releases a lock only if it is still the one we took.
  *
- * The directory is claimed aside first, so the decision is made about the claim
- * we actually hold rather than about whatever the path means by the time the
- * removal lands. A successor's lock is put back untouched. */
+ * Only this token's record is retired. The directory disappears only when
+ * empty; a successor's owner record is never moved or removed. */
 export async function releaseFileLock(lock: HeldLock): Promise<void> {
-  const claimed = await claimAside(lock.path, "release");
-  if (!claimed.taken) return;
-  if (claimed.held.state === "held" && claimed.held.record.token === lock.token) {
-    await fs.rm(claimed.aside, { recursive: true, force: true });
-    return;
-  }
-  await restore(lock.path, claimed.aside);
+  await retireOwner(lock.path, lock.token, false);
 }
 
 /** Extends a held lock's expiry, WITHOUT letting go of it.
