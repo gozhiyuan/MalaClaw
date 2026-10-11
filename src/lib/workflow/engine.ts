@@ -1481,7 +1481,7 @@ async function runProducersOf(
   visiting = new Set<string>(),
 ): Promise<void> {
   if (needed.length === 0) return;
-  const producers: Array<{ stage: StandardStage; key: string }> = [];
+  const producers: Array<{ stage: StandardStage; key: string; scoped: boolean; matched: string[] }> = [];
   const visit = (stages: readonly WorkflowStage[], loopPrefix?: string): void => {
     for (const candidate of stages) {
       if ("stages" in candidate) {
@@ -1497,13 +1497,20 @@ async function runProducersOf(
       }
       if ("steps" in candidate || candidate.type === "action_dispatch") continue;
       const stage = candidate as StandardStage;
-      if (!(stage.outputs ?? []).some((output) => needed.some((input) =>
-        output === input || matchesEnvelope(output, input)))) continue;
-      producers.push({ stage, key: loopPrefix ? `${loopPrefix}-${stage.id}` : stage.id });
+      const matched = needed.filter((input) => (stage.outputs ?? []).some((output) =>
+        output === input || matchesEnvelope(output, input)));
+      if (matched.length === 0) continue;
+      producers.push({ stage, key: loopPrefix ? `${loopPrefix}-${stage.id}` : stage.id, scoped: loopPrefix !== undefined, matched });
     }
   };
   visit(opts.workflow.stages);
-  for (const producer of producers) {
+  // The consumer's own round shadows the outer workflow. When both produce an
+  // artifact, refreshing it means re-running the round's producer only:
+  // re-running the outer one too repeated finished work outside the round and
+  // left the artifact in whichever order the two happened to run.
+  const inRound = new Set(producers.filter((p) => p.scoped).flatMap((p) => p.matched));
+  const effective = producers.filter((p) => p.scoped || p.matched.some((output) => !inRound.has(output)));
+  for (const producer of effective) {
     if (producer.key === consumerId || visiting.has(producer.key)) continue;
     visiting.add(producer.key);
     const producerUnit = (state.units[producer.key] ??= UnitState.parse({}));
