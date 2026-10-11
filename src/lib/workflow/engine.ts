@@ -19,6 +19,7 @@ import type {
 import {
   appendEvent,
   readEvents,
+  type FlowEvent,
   clearFlowControl,
   checkpointsDir,
   createInitialFlowState,
@@ -72,6 +73,7 @@ import {
 } from "./failures.js";
 import { pendingCommits, reconcileCommit } from "./effects.js";
 import { failpoint } from "./failpoints.js";
+import { acceptedSnapshotDigest } from "./accepted-snapshot.js";
 import { journalRecoveredApplication, settleRecordedCompletions } from "./attempt-reconciliation.js";
 import { assertRunnable } from "./blocks.js";
 import { activeBlocks, clearBlock, raiseBlock, reconcileBlockId, OPERATOR_CAPABILITY, type Block } from "./blocks.js";
@@ -799,9 +801,9 @@ async function recordAttemptTelemetry(
   model: string | undefined,
   metersUsage: boolean | undefined,
   invocationId: string | undefined,
+  callId: string,
 ): Promise<void> {
   const elapsedMs = Math.max(0, Date.now() - startedAtMs);
-  const callId = `${invocationId ?? unitKey}:${nodeCrypto.randomUUID()}`;
   await appendEvent(workspaceDir, {
     type: "unit_attempt_finished",
     key: unitKey,
@@ -818,13 +820,31 @@ async function recordAttemptTelemetry(
   await saveFlowState(workspaceDir, state);
 }
 
-/** Count any finished worker call whose event survived but whose usage never
- * reached flow state. Returns the invocations that did report back. */
-async function replayUnrecordedUsage(workspaceDir: string, state: FlowState): Promise<Set<string>> {
-  const returned = new Set<string>();
+/** A worker call's identity, journaled before the worker starts. A call that
+ * never reports back is then known to have been made, and its spend is
+ * recorded as unknown for that call — not inferred from whether some other
+ * call of the same invocation happened to report. */
+async function beginWorkerCall(
+  workspaceDir: string, unitKey: string, invocationId: string | undefined, metersUsage: boolean | undefined,
+): Promise<string> {
+  const callId = `${invocationId ?? unitKey}:${nodeCrypto.randomUUID()}`;
+  await appendEvent(workspaceDir, { type: "worker_call_dispatched", key: unitKey, call_id: callId,
+    invocation_id: invocationId, meters_usage: metersUsage === true });
+  return callId;
+}
+
+/** Bring run accounting up to the call journal: count each finished call whose
+ * usage never reached flow state, and record unknown usage for each dispatched
+ * call that never finished. Each exactly once, by call identity. Only called
+ * where no worker of this run can still be running. */
+async function replayUnrecordedUsage(workspaceDir: string, state: FlowState): Promise<void> {
+  const dispatched = new Map<string, FlowEvent>();
+  const finished = new Set<string>();
   for (const event of await readEvents(workspaceDir)) {
-    if (event.type !== "unit_attempt_finished" || typeof event.call_id !== "string") continue;
-    if (typeof event.invocation_id === "string") returned.add(event.invocation_id);
+    if (typeof event.call_id !== "string") continue;
+    if (event.type === "worker_call_dispatched") { dispatched.set(event.call_id, event); continue; }
+    if (event.type !== "unit_attempt_finished") continue;
+    finished.add(event.call_id);
     applyCallUsage(state, {
       callId: event.call_id, unitKey: String(event.key),
       invocationId: typeof event.invocation_id === "string" ? event.invocation_id : undefined,
@@ -832,7 +852,14 @@ async function replayUnrecordedUsage(workspaceDir: string, state: FlowState): Pr
       outcome: String(event.outcome ?? "unknown"), metersUsage: event.meters_usage === true,
     });
   }
-  return returned;
+  for (const [callId, event] of dispatched) {
+    if (finished.has(callId) || state.telemetry.meteredCalls.includes(callId)) continue;
+    state.telemetry.meteredCalls.push(callId);
+    state.telemetry.unmeteredAttempts.push({
+      unit_key: String(event.key), ...(typeof event.invocation_id === "string" ? { invocation_id: event.invocation_id } : {}),
+      reason: "worker_lost", at: new Date().toISOString(),
+    });
+  }
 }
 
 export type RunLimitCheck = { exceeded: boolean; reason?: string };
@@ -940,21 +967,8 @@ export async function declaredReadsDigest(root: string, reads: string[]): Promis
   return hash.digest("hex");
 }
 
-/** What an attempt consumed: its declared reads and inputs, excluding the
- * paths it may itself write. Continuing a committed attempt is valid only
- * while this still matches; its own effects necessarily changed the rest. */
-async function consumedInputsDigest(root: string, spec: WorkUnitSpec): Promise<string> {
-  const reads = [...(spec.reads ?? []), ...concreteOutputs(spec.inputs)];
-  const own = [...(spec.writes ?? []), ...(spec.owns ?? []), ...concreteOutputs(spec.outputs)];
-  const hash = nodeCrypto.createHash("sha256");
-  for (const rel of await materializedFiles(root)) {
-    if (!reads.some((pattern) => matchesEnvelope(pattern, rel))) continue;
-    if (own.some((pattern) => matchesEnvelope(pattern, rel))) continue;
-    hash.update(rel);
-    hash.update(await fs.readFile(path.join(root, rel)));
-  }
-  return hash.digest("hex");
-}
+/** What an attempt's accepted snapshot covers besides its committed effects. */
+const snapshotReads = (spec: WorkUnitSpec): string[] => [...(spec.reads ?? []), ...concreteOutputs(spec.inputs)];
 
 /** The identity of one attempt's work.
  *
@@ -2656,17 +2670,18 @@ async function runUnit(
     }
     let finalizing = recovery.action === "finalize" && spec.kind !== "measurement" ? recovery : undefined;
     if (finalizing) {
-      // Its effects were accepted for the inputs it consumed. If those changed
-      // since, finishing it would accept output for a workspace that no longer
-      // exists: it is superseded and the work is done again.
-      const recorded = finalizing.consumedDigest;
-      if (!recorded || recorded !== await consumedInputsDigest(workspaceDir, spec)) {
+      // Its effects were accepted as one snapshot of inputs and outputs. If
+      // any of it changed since — an input, or the committed output itself —
+      // finishing would accept a result that no longer exists: it is
+      // superseded and the work is done again.
+      const recorded = finalizing.acceptedDigest;
+      if (!recorded || recorded !== await acceptedSnapshotDigest(workspaceDir, snapshotReads(spec), finalizing.appliedEffects ?? [])) {
         await appendTransition(workspaceDir, {
           invocation_id: finalizing.invocationId!, idempotency_key: finalizing.idempotencyKey!, unit_key: unitKey,
           to: "reconciled", at: new Date().toISOString(), intended_effects: finalizing.appliedEffects ?? [],
           applied_effects: finalizing.appliedEffects ?? [], runner_id: RUNNER_ID,
-          detail: recorded ? "inputs changed since commit; superseded by a new attempt"
-            : "consumed inputs were not recorded; superseded by a new attempt",
+          detail: recorded ? "accepted inputs or outputs changed since commit; superseded by a new attempt"
+            : "accepted snapshot was not recorded; superseded by a new attempt",
         });
         await appendEvent(workspaceDir, { type: "unit_attempt_superseded", key: unitKey, invocation: finalizing.invocationId });
         finalizing = undefined;
@@ -3083,9 +3098,7 @@ async function runUnit(
 
     let transaction: Transaction | undefined;
     if (declaresEffects({ ...effectUnit, kind: spec.kind })) {
-      const consumedDigest = await consumedInputsDigest(workspaceDir, spec);
       const begun = await beginTransaction(workspaceDir, effectUnit, {
-        consumedDigest,
         invocationId, snapshotId: unit.inputDigest ?? state.workflowHash, owner: `${unitKey}@${process.pid}`,
         objective: describeObjective(spec),
         // The pass belongs to a measurement's identity: the same measurement
@@ -3155,6 +3168,7 @@ async function runUnit(
 
       failpoint("dispatched", unitKey);
       let attemptStartedAt = Date.now();
+      let callId = await beginWorkerCall(workspaceDir, unitKey, unit.invocationId, unitRuntime.capabilities?.meters_usage);
       let result: StageRunResult;
       let runtimeThrew = false;
       {
@@ -3185,7 +3199,7 @@ async function runUnit(
           });
         }
       }
-      await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel, unitRuntime.capabilities?.meters_usage, unit.invocationId);
+      await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel, unitRuntime.capabilities?.meters_usage, unit.invocationId, callId);
       if (result.remoteJob) unit.remoteJob = result.remoteJob;
 
       // Rate limits back off and re-run without consuming an attempt.
@@ -3202,6 +3216,7 @@ async function runUnit(
         await appendEvent(workspaceDir, { type: "unit_backoff", key: unitKey, backoffs });
         await sleep(opts.backoffMs ?? 1000);
         attemptStartedAt = Date.now();
+        callId = await beginWorkerCall(workspaceDir, unitKey, unit.invocationId, unitRuntime.capabilities?.meters_usage);
         result = await watched(() => unitRuntime.runStage({
           workspaceDir, taskWorkspaceRoot: transaction?.workspace.root, unitKey, owner: spec.owner, instructions: prompt,
           outputs: spec.outputs, timeoutMs: unitTimeoutMs(workflow),
@@ -3212,7 +3227,7 @@ async function runUnit(
           modelReasoningEffort: requestedModelReasoningEffort,
           abortSignal: abortController.signal,
         }));
-        await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel, unitRuntime.capabilities?.meters_usage, unit.invocationId);
+        await recordAttemptTelemetry(workspaceDir, state, unitKey, result, attemptStartedAt, unitRuntime.id, requestedModel, unitRuntime.capabilities?.meters_usage, unit.invocationId, callId);
       }
 
       unit.lastOutcome = result.outcome;
@@ -3251,6 +3266,7 @@ async function runUnit(
           unit.actualModel = fallbackModel;
           unit.actualModelReasoningEffort = fallbackModelReasoningEffort;
           const fallbackStartedAt = Date.now();
+          callId = await beginWorkerCall(workspaceDir, unitKey, unit.invocationId, fallbackRuntime!.capabilities?.meters_usage);
           result = await watched(() => fallbackRuntime!.runStage({
             owner: spec.owner, instructions: prompt,
             // The fallback runs inside the SAME transaction. Without the task
@@ -3268,7 +3284,7 @@ async function runUnit(
             ...remoteSubmissionHooks(workspaceDir, state, unit, spec.command),
             abortSignal: abortController.signal,
           }));
-          await recordAttemptTelemetry(workspaceDir, state, unitKey, result, fallbackStartedAt, fallback.runtime, fallbackModel, fallbackRuntime!.capabilities?.meters_usage, unit.invocationId);
+          await recordAttemptTelemetry(workspaceDir, state, unitKey, result, fallbackStartedAt, fallback.runtime, fallbackModel, fallbackRuntime!.capabilities?.meters_usage, unit.invocationId, callId);
           unit.lastOutcome = result.outcome;
         }
       }
@@ -3359,7 +3375,7 @@ async function runUnit(
         if (report.pass) {
           failpoint("validated", unitKey);
           if (transaction) {
-            const commit = await commitTransaction(workspaceDir, transaction);
+            const commit = await commitTransaction(workspaceDir, transaction, snapshotReads(spec));
             if ("violation" in commit) {
               unit.executionOutcome = "completed";
               unit.contractOutcome = commit.violation;
@@ -4899,7 +4915,9 @@ export async function reconcilePendingCommits(workspaceDir: string): Promise<str
     // the manifest that proves it is cleared. A rolled-back one applied
     // nothing, and its attempt stays uncertain only for what it may have done
     // outside the workspace.
-    if (complete && manifest.unit_key) await journalRecoveredApplication(workspaceDir, manifest.unit_key, manifest.invocation_id, manifest.planned);
+    if (complete && manifest.unit_key) {
+      await journalRecoveredApplication(workspaceDir, manifest.unit_key, manifest.invocation_id, manifest.planned, manifest.snapshot_reads);
+    }
     await reconcileCommit(workspaceDir, manifest, complete ? "finish" : "rollback");
     reconciled.push(`${manifest.invocation_id}:${complete ? "finished" : "rolled back"}`);
   }
@@ -5410,7 +5428,8 @@ export async function recoverOrphanedFlow(workspaceDir: string): Promise<FlowSta
   if (orphaned.length === 0) {
     throw new Error("Flow has no running unit to recover. Use the normal pause, resume, retry, or reopen command.");
   }
-  const returned = await replayUnrecordedUsage(workspaceDir, state);
+  // Calls that reported are counted; each call that never did is unknown spend.
+  await replayUnrecordedUsage(workspaceDir, state);
   for (const key of orphaned) {
     const unit = state.units[key];
     const lease = await readLease(workspaceDir, key);
@@ -5420,14 +5439,6 @@ export async function recoverOrphanedFlow(workspaceDir: string): Promise<FlowSta
       // The operator has confirmed no worker remains. The coordinator lock
       // prevents a new scheduler; the token check refuses a raced takeover.
       await releaseLease(workspaceDir, key, lease.token);
-    }
-    // A worker that reported back is accounted from its own event. Only one
-    // that never returned is lost, and what it spent is unknown, not zero.
-    if (!unit.invocationId || !returned.has(unit.invocationId)) {
-      state.telemetry.unmeteredAttempts.push({
-        unit_key: key, ...(unit.invocationId ? { invocation_id: unit.invocationId } : {}),
-        reason: "worker_lost", at: new Date().toISOString(),
-      });
     }
     // Reset what the lost execution claimed, not what judgment depends on.
     // The baseline, objective progress, rounds and lineage describe the work

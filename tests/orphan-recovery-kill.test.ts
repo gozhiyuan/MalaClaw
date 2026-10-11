@@ -25,7 +25,7 @@ it.skipIf(process.platform === "win32")("recovers a killed mutation through publ
   const ready = path.join(ws, "worker-ready");
   // Blocks only while PAUSE is set, so the same manifest completes on rerun.
   const body = `const fs=require("node:fs");` +
-    `if(process.env.ORPHAN_PAUSE==="yes"){fs.writeFileSync(${JSON.stringify(ready)},"x");setInterval(()=>{},1000);}` +
+    `if(process.env.ORPHAN_PAUSE==="yes"){fs.writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000);}` +
     `else{fs.mkdirSync("out",{recursive:true});fs.writeFileSync("out/result.txt","done");}`;
   await fs.writeFile(path.join(ws, "malaclaw.yaml"), `${JSON.stringify({
     version: 1,
@@ -60,6 +60,11 @@ it.skipIf(process.platform === "win32")("recovers a killed mutation through publ
   } finally {
     try { process.kill(-child.pid!, "SIGKILL"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
     await exited;
+    // The worker leads its own process group, so the scheduler's death leaves
+    // it running — the orphan this test is about. recover-orphan requires an
+    // operator to confirm none remains; so must the test.
+    const worker = Number(await fs.readFile(ready, "utf-8").catch(() => ""));
+    if (worker > 0) { try { process.kill(worker, "SIGKILL"); } catch { /* already gone */ } }
   }
 
   const flow = (...args: string[]) => execFileSync(process.execPath, [cli, "flow", ...args], {

@@ -88,7 +88,7 @@ it("does not finish a committed attempt whose inputs changed before recovery", a
   expect(await p.runs("produce")).toBe(2);
   const { journal, last } = await settled(p.ws, "produce");
   expect([...last.values()].every((to) => to === "committed" || to === "reconciled")).toBe(true);
-  expect(journal.some((e) => e.to === "reconciled" && /inputs changed/.test(e.detail ?? ""))).toBe(true);
+  expect(journal.some((e) => e.to === "reconciled" && /changed since commit/.test(e.detail ?? ""))).toBe(true);
 }, 60_000);
 
 it("finishes a committed last attempt without needing dispatch budget", async () => {
@@ -168,4 +168,94 @@ it("resolves reopen epochs by owning stage, not by the first matching prefix", a
   expect(result.out).not.toContain("already attempted");
   expect((await p.state()).status).toBe("completed");
   expect(await p.runs("foo-bar")).toBe(3);
+}, 60_000);
+
+/** Continuation is bound to the accepted post-commit snapshot: the validated
+ * output it committed and every dependency it read, owned or not. */
+it.each([
+  ["deleted", async (ws: string) => { await fs.rm(path.join(ws, "out", "result.txt")); }],
+  ["corrupted", async (ws: string) => { await fs.writeFile(path.join(ws, "out", "result.txt"), "garbage"); }],
+])("does not finish a committed attempt whose validated output was %s", async (_label, damage) => {
+  const p = await project({ stages: [{
+    id: "produce", owner: "eng", kind: "mutation", runtime: "script", reads: ["input/source.txt"],
+    owns: ["out/**"], writes: ["out/result.txt"], outputs: ["out/result.txt"],
+    command: logged("produce", `fs.mkdirSync("out",{recursive:true});fs.writeFileSync("out/result.txt","from "+fs.readFileSync("input/source.txt","utf8"))`) }] },
+  { "input/source.txt": "v1" });
+  await p.killAt("applied", "produce");
+  await damage(p.ws);
+  await p.recover();
+  p.flow("run");
+  expect((await p.state()).status).toBe("completed");
+  expect(await fs.readFile(path.join(p.ws, "out", "result.txt"), "utf-8")).toBe("from v1");
+  expect(await p.runs("produce")).toBe(2);
+}, 60_000);
+
+it("detects a changed dependency inside the unit's own directory", async () => {
+  const p = await project({ stages: [{
+    id: "produce", owner: "eng", kind: "mutation", runtime: "script", reads: ["work/input.txt"],
+    owns: ["work/**"], writes: ["work/result.txt"], outputs: ["work/result.txt"],
+    command: logged("produce", `fs.writeFileSync("work/result.txt","from "+fs.readFileSync("work/input.txt","utf8"))`) }] },
+  { "work/input.txt": "v1" });
+  await p.killAt("applied", "produce");
+  await fs.writeFile(path.join(p.ws, "work", "input.txt"), "v2");
+  await p.recover();
+  p.flow("run");
+  expect((await p.state()).status).toBe("completed");
+  expect(await fs.readFile(path.join(p.ws, "work", "result.txt"), "utf-8")).toBe("from v2");
+}, 60_000);
+
+it("keeps reported usage when the event log ends in a torn line", async () => {
+  const p = await project({
+    run_limits: { max_recorded_tokens: 100 },
+    stages: [
+      { id: "draft", owner: "writer", kind: "mutation", instructions: ["Draft out/a.md."],
+        owns: ["out/**"], writes: ["out/a.md"], outputs: ["out/a.md"] },
+      { id: "after", owner: "eng", runtime: "script", outputs: ["after.txt"],
+        command: logged("after", `fs.writeFileSync("after.txt","x")`) },
+    ] });
+  await p.killAt("applied", "draft", "--runtime", "codex");
+  // The crash window between journaling a call's usage and saving its count:
+  // flow state has not counted it, and a later append was torn mid-record.
+  const statePath = path.join(p.ws, ".malaclaw", "flow", "state.json");
+  const crashed = JSON.parse(await fs.readFile(statePath, "utf-8"));
+  crashed.telemetry = { ...crashed.telemetry, recordedTokens: 0, activeMs: 0, meteredCalls: [] };
+  await fs.writeFile(statePath, JSON.stringify(crashed));
+  await fs.appendFile(path.join(p.ws, ".malaclaw", "flow", "events.jsonl"), '{"type":"unit_attempt_fin');
+  await p.recover();
+  p.flow("run", "--runtime", "codex");
+  const s = await p.state();
+  expect(s.telemetry.recordedTokens).toBe(120);
+  expect(await p.runs("after")).toBe(0);
+}, 60_000);
+
+it("records unknown usage for a lost worker call even when an earlier call reported", async () => {
+  const p = await project({ stages: [
+    { id: "draft", owner: "writer", kind: "mutation", instructions: ["Draft out/a.md."],
+      owns: ["out/**"], writes: ["out/a.md"], outputs: ["out/a.md"] },
+  ] });
+  const pids = path.join(p.ws, "..", "pids.json");
+  const env = { ...process.env, MALACLAW_CODEX_BIN: fakeCodex, FAKE_CODEX_MODE: "ratelimit-then-hang",
+    FAKE_CODEX_PIDS: pids, FAKE_CODEX_COUNT: path.join(p.ws, "..", "count.txt"), RUN_LOG: path.join(p.ws, "..", "runs.log") };
+  const child = spawn(process.execPath, [cli, "flow", "run", "--runtime", "codex"], { cwd: p.ws, detached: true, stdio: "ignore", env });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  try {
+    const deadline = Date.now() + 30_000;
+    while (!(await fs.stat(pids).then(() => true, () => false))) {
+      if (child.exitCode !== null || Date.now() > deadline) throw new Error("second call never started");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  } finally {
+    try { process.kill(-child.pid!, "SIGKILL"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+    await exited;
+    // The worker leads its own process group and outlives the scheduler; end
+    // it as the operator must before recovering the orphan.
+    for (const pid of JSON.parse(await fs.readFile(pids, "utf-8").catch(() => "[]")) as number[]) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  }
+  await p.recover();
+  const s = await p.state();
+  // The rate-limited call reported its usage; the killed call reported none.
+  expect(s.telemetry.recordedTokens).toBe(50);
+  expect(s.telemetry.unmeteredAttempts.filter((e: { reason: string }) => e.reason === "worker_lost")).toHaveLength(1);
 }, 60_000);

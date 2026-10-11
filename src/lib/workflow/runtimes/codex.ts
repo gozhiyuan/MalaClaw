@@ -178,11 +178,14 @@ export class CodexRuntime implements WorkerRuntime {
       };
     }
     const outcome = classifyCliFailure(result.output);
+    // A failed call can still have spent tokens; what the CLI reported counts.
+    const usage = parseCodexJsonUsage(result.output);
     return {
       outcome,
       producedFiles: [],
       message: result.output.slice(0, 500),
       logRef: logPath,
+      ...(usage ? { usage } : {}),
       ...(outcome === "quota_exhausted" ? { retryAfterMs: quotaRetryAfterMs(result.output) } : {}),
     };
   }

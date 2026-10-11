@@ -607,16 +607,30 @@ async function appendFileEvent(workspaceDir: string, event: FlowEvent): Promise<
     .catch(() => { /* telemetry is best-effort by contract */ });
 }
 
+/** The event log, as far as it was durably written. A crash mid-append can
+ * tear the final record, which is skipped. Anything else that does not parse
+ * is corruption and is reported as such: reading it as an empty log discarded
+ * every earlier record, usage accounting included. */
 async function readFileEvents(workspaceDir: string): Promise<FlowEvent[]> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(eventsPath(workspaceDir), "utf-8");
-    return raw
-      .split("\n")
-      .filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as FlowEvent);
-  } catch {
-    return [];
+    raw = await fs.readFile(eventsPath(workspaceDir), "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
   }
+  const lines = raw.split("\n");
+  const events: FlowEvent[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    try {
+      events.push(JSON.parse(line) as FlowEvent);
+    } catch {
+      if (lines.slice(index + 1).every((rest) => !rest.trim())) break;
+      throw new Error(`flow event log ${eventsPath(workspaceDir)} is corrupt at line ${index + 1}`);
+    }
+  }
+  return events;
 }
 
 async function readFileFlowControl(workspaceDir: string): Promise<FlowControl | null> {

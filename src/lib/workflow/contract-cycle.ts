@@ -1,5 +1,6 @@
 import { matchesEnvelope } from "../schema.js";
 import { failpoint } from "./failpoints.js";
+import { acceptedSnapshotDigest } from "./accepted-snapshot.js";
 import type { StageRunResult } from "./runtimes/base.js";
 import { appendTransition, claimIdempotencyKey, idempotencyKey, RUNNER_ID } from "./attempts.js";
 import { clearCommitManifest, commitEffects, diffTaskWorkspace, validateDiff } from "./effects.js";
@@ -95,8 +96,6 @@ export async function beginTransaction(
      * claim; a retry increments it and gets a new one. Without this, the second
      * attempt of any unit refused itself as already claimed. */
     attempt: number;
-    /** What the attempt consumes, journaled so continuation can be validated. */
-    consumedDigest?: string;
     leaseTtlMs?: number;
     acceptedBackend?: AcceptedExecutionBackend;
   },
@@ -131,12 +130,11 @@ export async function beginTransaction(
   const stopHeartbeat = startHeartbeat(workspaceDir, unit.unitKey, token, 30_000);
 
   try {
-    const consumed = context.consumedDigest ? { input_digest: context.consumedDigest } : {};
-    await journal(workspaceDir, unit, context.invocationId, key, "prepared", consumed);
+    await journal(workspaceDir, unit, context.invocationId, key, "prepared");
     const workspace = await createTaskWorkspace(workspaceDir, unit, {
       invocationId: context.invocationId, snapshotId: context.snapshotId,
     });
-    await journal(workspaceDir, unit, context.invocationId, key, "dispatched", consumed);
+    await journal(workspaceDir, unit, context.invocationId, key, "dispatched");
     return { started: true, transaction: { workspace, token, invocationId: context.invocationId, idempotencyKey: key, stopHeartbeat, unit } };
   } catch (error) {
     // A failure materializing the workspace must not leave the unit locked by a
@@ -156,6 +154,8 @@ export type CommitResult =
  * attempt that broke its declaration has not earned any of its changes. */
 export async function commitTransaction(
   workspaceDir: string, transaction: Transaction,
+  /** What the attempt read, recorded with its accepted snapshot. */
+  snapshotReads?: readonly string[],
 ): Promise<CommitResult> {
   const diff = await diffTaskWorkspace(transaction.workspace, transaction.unit);
   const violation = validateDiff(diff, transaction.unit);
@@ -178,13 +178,14 @@ export async function commitTransaction(
   // on top of it. Held under the lease lock, a takeover cannot land in between.
   const committed = await withLeaseFence(
     workspaceDir, transaction.unit.unitKey, transaction.token,
-    () => commitEffects(workspaceDir, transaction.workspace, diff, { keepManifest: true }));
+    () => commitEffects(workspaceDir, transaction.workspace, diff, { keepManifest: true, snapshotReads }));
   failpoint("files-committed", transaction.unit.unitKey);
   // Journaled while the complete manifest still stands. Startup recovery that
   // finds a complete manifest records `applied` itself, so landed effects are
   // never left looking like an attempt that may have applied nothing.
+  const accepted = snapshotReads ? { accepted_digest: await acceptedSnapshotDigest(workspaceDir, snapshotReads, committed) } : {};
   await journal(workspaceDir, transaction.unit, transaction.invocationId, transaction.idempotencyKey,
-    "applied", { applied_effects: committed });
+    "applied", { applied_effects: committed, ...accepted });
   await clearCommitManifest(workspaceDir, transaction.invocationId);
   failpoint("applied", transaction.unit.unitKey);
   return { committed };

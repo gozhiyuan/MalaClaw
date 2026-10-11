@@ -123,3 +123,15 @@ it("fails a unit that arrives with its retry budget spent by naming the budget, 
   expect(failed.units.draft.status).toBe("failed");
   expect(failed.units.draft.lastError).toMatch(/retry budget exhausted: 1 of 1 .*flow retry/);
 });
+
+it("reads the event log up to a torn final record but never treats corruption as empty", async () => {
+  const { readEvents } = await import("../src/lib/workflow/state.js");
+  const dir = await workspace();
+  const events = path.join(dir, ".malaclaw", "flow", "events.jsonl");
+  await fs.mkdir(path.dirname(events), { recursive: true });
+  const valid = (n: number) => JSON.stringify({ type: "unit_attempt_finished", key: "draft", call_id: `c${n}` });
+  await fs.writeFile(events, `${valid(1)}\n${valid(2)}\n{"type":"unit_att`);
+  expect((await readEvents(dir)).map((e) => e.call_id)).toEqual(["c1", "c2"]);
+  await fs.writeFile(events, `${valid(1)}\nnot json\n${valid(2)}\n`);
+  await expect(readEvents(dir)).rejects.toThrow(/corrupt at line 2/);
+});

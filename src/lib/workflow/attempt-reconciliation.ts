@@ -6,6 +6,7 @@ import { appendTransition, readJournal, summarizeAttemptJournal, RUNNER_ID } fro
 import { activeBlocks, clearBlock, reconcileBlockId, OPERATOR_CAPABILITY } from "./blocks.js";
 import { readLease, releaseLease } from "./leases.js";
 import { assertFileFlowExecution } from "./flow-context.js";
+import { acceptedSnapshotDigest } from "./accepted-snapshot.js";
 
 export { reconcileBlockId } from "./blocks.js";
 
@@ -114,6 +115,7 @@ export async function settleRecordedCompletions(workspaceDir: string, state: Flo
  * `applied` is left alone, and one the journal never saw cannot be keyed. */
 export async function journalRecoveredApplication(
   workspaceDir: string, unitKey: string, invocationId: string, planned: string[],
+  snapshotReads?: readonly string[],
 ): Promise<void> {
   const mine = (await readJournal(workspaceDir, unitKey)).filter((entry) => entry.invocation_id === invocationId);
   const last = mine[mine.length - 1];
@@ -122,5 +124,7 @@ export async function journalRecoveredApplication(
     invocation_id: invocationId, idempotency_key: last.idempotency_key, unit_key: unitKey,
     to: "applied", at: new Date().toISOString(), intended_effects: last.intended_effects,
     applied_effects: [...planned].sort(), detail: "commit finished by startup recovery", runner_id: RUNNER_ID,
+    // Recorded after the commit is finished, as the transaction would have.
+    ...(snapshotReads ? { accepted_digest: await acceptedSnapshotDigest(workspaceDir, snapshotReads, planned) } : {}),
   });
 }

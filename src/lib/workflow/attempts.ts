@@ -35,10 +35,10 @@ export const AttemptTransition = z.object({
   intended_effects: z.array(z.string().min(1)).default([]),
   applied_effects: z.array(z.string().min(1)).default([]),
   detail: z.string().max(2_000).optional(),
-  /** Digest of what the attempt consumed (its declared reads, excluding its
-   * own effect paths), recorded at dispatch. Continuing a committed attempt
-   * is valid only while this still describes the workspace. */
-  input_digest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  /** On `applied`: digest of the accepted post-commit snapshot — every file
+   * the attempt read and every effect it committed, as committed. Continuing
+   * the attempt is valid only while this still describes the workspace. */
+  accepted_digest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   /** Which PROCESS wrote this transition.
    *
    * Recovery is about what another process left behind: an entry this run

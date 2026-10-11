@@ -85,6 +85,9 @@ export const CommitManifest = z.object({
    * the commit can also record it in that attempt's journal. Absent only in
    * manifests written before it was recorded. */
   unit_key: z.string().min(1).optional(),
+  /** What the attempt read, so recovery that finishes this commit can record
+   * the same accepted snapshot the transaction would have. */
+  snapshot_reads: z.array(z.string().min(1)).optional(),
   planned: z.array(z.string().min(1)),
   done: z.array(z.string().min(1)),
   deletions: z.array(z.string().min(1)).default([]),
@@ -201,7 +204,7 @@ export async function pendingCommits(canonicalDir: string): Promise<CommitManife
  * completed file from its backup — never guesses which half happened. */
 export async function commitEffects(
   canonicalDir: string, workspace: TaskWorkspace, diff: EffectDiff,
-  opts: { failAfter?: number; failBetween?: number; keepManifest?: boolean } = {},
+  opts: { failAfter?: number; failBetween?: number; keepManifest?: boolean; snapshotReads?: readonly string[] } = {},
 ): Promise<string[]> {
   if (diff.undeclared.length > 0) throw new Error("refusing to commit a diff with undeclared writes");
   const planned = [...diff.declared, ...diff.owned];
@@ -210,7 +213,8 @@ export async function commitEffects(
   // after the task workspace is gone.
   await stageBackups(canonicalDir, workspace.invocationId, planned);
   const staged_root = await stageNewBytes(canonicalDir, workspace, planned, diff.deleted);
-  const manifest = { unit_key: workspace.unitKey, planned, deletions: diff.deleted, staged_root };
+  const manifest = { unit_key: workspace.unitKey, planned, deletions: diff.deleted, staged_root,
+    ...(opts.snapshotReads ? { snapshot_reads: [...opts.snapshotReads] } : {}) };
   await writeCommitManifest(canonicalDir, workspace.invocationId, { ...manifest, done: [] });
   const committed: string[] = [];
   for (const rel of planned) {
