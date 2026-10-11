@@ -18,6 +18,7 @@ import type {
 } from "../schema.js";
 import {
   appendEvent,
+  readEvents,
   clearFlowControl,
   checkpointsDir,
   createInitialFlowState,
@@ -766,9 +767,28 @@ function reportsTokens(usage?: StageRunResult["usage"]): boolean {
     .some((value) => typeof value === "number" && Number.isFinite(value));
 }
 
-/** Attempt-level telemetry: EVERY attempt's tokens and active time are
- *  recorded in state (failed and retried attempts included), so run limits
- *  never undercount consumption. */
+/** One worker call's usage, applied to run accounting exactly once. */
+function applyCallUsage(state: FlowState, call: {
+  callId: string; unitKey: string; invocationId?: string; usage?: StageRunResult["usage"];
+  elapsedMs: number; outcome: string; metersUsage?: boolean;
+}): void {
+  if (state.telemetry.meteredCalls.includes(call.callId)) return;
+  state.telemetry.meteredCalls.push(call.callId);
+  state.telemetry.recordedTokens += usageTokens(call.usage);
+  state.telemetry.activeMs += call.elapsedMs;
+  if (call.metersUsage && !reportsTokens(call.usage)) {
+    state.telemetry.unmeteredAttempts.push({
+      unit_key: call.unitKey, ...(call.invocationId ? { invocation_id: call.invocationId } : {}),
+      reason: "usage_not_reported", outcome: call.outcome, at: new Date().toISOString(),
+    });
+  }
+}
+
+/** Attempt-level telemetry: EVERY worker call's tokens and active time are
+ *  recorded (failed and retried attempts included), so run limits never
+ *  undercount consumption. The event is durable first and carries the call's
+ *  identity; flow state then counts it and is saved at once. A process lost in
+ *  between leaves an event that recovery replays, not usage that vanished. */
 async function recordAttemptTelemetry(
   workspaceDir: string,
   state: FlowState,
@@ -780,24 +800,39 @@ async function recordAttemptTelemetry(
   metersUsage: boolean | undefined,
   invocationId: string | undefined,
 ): Promise<void> {
-  state.telemetry.recordedTokens += usageTokens(result.usage);
-  if (metersUsage && !reportsTokens(result.usage)) {
-    state.telemetry.unmeteredAttempts.push({
-      unit_key: unitKey, ...(invocationId ? { invocation_id: invocationId } : {}),
-      reason: "usage_not_reported", outcome: result.outcome, at: new Date().toISOString(),
-    });
-  }
   const elapsedMs = Math.max(0, Date.now() - startedAtMs);
-  state.telemetry.activeMs += elapsedMs;
+  const callId = `${invocationId ?? unitKey}:${nodeCrypto.randomUUID()}`;
   await appendEvent(workspaceDir, {
     type: "unit_attempt_finished",
     key: unitKey,
+    call_id: callId,
+    invocation_id: invocationId,
+    meters_usage: metersUsage === true,
     outcome: result.outcome,
     runtime,
     model,
     elapsedMs,
     usage: result.usage,
   });
+  applyCallUsage(state, { callId, unitKey, invocationId, usage: result.usage, elapsedMs, outcome: result.outcome, metersUsage });
+  await saveFlowState(workspaceDir, state);
+}
+
+/** Count any finished worker call whose event survived but whose usage never
+ * reached flow state. Returns the invocations that did report back. */
+async function replayUnrecordedUsage(workspaceDir: string, state: FlowState): Promise<Set<string>> {
+  const returned = new Set<string>();
+  for (const event of await readEvents(workspaceDir)) {
+    if (event.type !== "unit_attempt_finished" || typeof event.call_id !== "string") continue;
+    if (typeof event.invocation_id === "string") returned.add(event.invocation_id);
+    applyCallUsage(state, {
+      callId: event.call_id, unitKey: String(event.key),
+      invocationId: typeof event.invocation_id === "string" ? event.invocation_id : undefined,
+      usage: event.usage as StageRunResult["usage"], elapsedMs: Number(event.elapsedMs ?? 0),
+      outcome: String(event.outcome ?? "unknown"), metersUsage: event.meters_usage === true,
+    });
+  }
+  return returned;
 }
 
 export type RunLimitCheck = { exceeded: boolean; reason?: string };
@@ -899,6 +934,22 @@ export async function declaredReadsDigest(root: string, reads: string[]): Promis
   const hash = nodeCrypto.createHash("sha256");
   for (const rel of await materializedFiles(root)) {
     if (!reads.some((pattern) => matchesEnvelope(pattern, rel))) continue;
+    hash.update(rel);
+    hash.update(await fs.readFile(path.join(root, rel)));
+  }
+  return hash.digest("hex");
+}
+
+/** What an attempt consumed: its declared reads and inputs, excluding the
+ * paths it may itself write. Continuing a committed attempt is valid only
+ * while this still matches; its own effects necessarily changed the rest. */
+async function consumedInputsDigest(root: string, spec: WorkUnitSpec): Promise<string> {
+  const reads = [...(spec.reads ?? []), ...concreteOutputs(spec.inputs)];
+  const own = [...(spec.writes ?? []), ...(spec.owns ?? []), ...concreteOutputs(spec.outputs)];
+  const hash = nodeCrypto.createHash("sha256");
+  for (const rel of await materializedFiles(root)) {
+    if (!reads.some((pattern) => matchesEnvelope(pattern, rel))) continue;
+    if (own.some((pattern) => matchesEnvelope(pattern, rel))) continue;
     hash.update(rel);
     hash.update(await fs.readFile(path.join(root, rel)));
   }
@@ -2451,8 +2502,15 @@ async function runUnit(
 
   // Interrupted attempts stay counted, so a unit can arrive with its budget
   // already spent. It must then say so, not fail under a stale error.
-  const enteredExhausted = unit.attempts >= maxAttempts;
-  while (unit.attempts < maxAttempts) {
+  // Continuing a committed attempt that was interrupted before it was judged
+  // dispatches nothing, so it needs no dispatch budget. Gating it on the budget
+  // left a last attempt's accepted work unable to finish.
+  let continuation = spec.kind !== "measurement" && summarizeAttemptJournal(await readJournal(workspaceDir, unitKey))
+    .uncertain.some((entry) => entry.to === "applied" || entry.to === "measured");
+  let enteredExhausted = unit.attempts >= maxAttempts && !continuation;
+  while (unit.attempts < maxAttempts || continuation) {
+    const onlyContinuation = unit.attempts >= maxAttempts;
+    continuation = false;
     let beforeOutputs = await outputSnapshots(workspaceDir, spec.outputs);
     unit.attempts += 1;
     unit.status = "running";
@@ -2589,7 +2647,31 @@ async function runUnit(
         detail: "interrupted measurement superseded by a new measurement of the same workspace",
       });
     }
-    const finalizing = recovery.action === "finalize" && spec.kind !== "measurement" ? recovery : undefined;
+    let finalizing = recovery.action === "finalize" && spec.kind !== "measurement" ? recovery : undefined;
+    if (finalizing) {
+      // Its effects were accepted for the inputs it consumed. If those changed
+      // since, finishing it would accept output for a workspace that no longer
+      // exists: it is superseded and the work is done again.
+      const recorded = finalizing.consumedDigest;
+      if (!recorded || recorded !== await consumedInputsDigest(workspaceDir, spec)) {
+        await appendTransition(workspaceDir, {
+          invocation_id: finalizing.invocationId!, idempotency_key: finalizing.idempotencyKey!, unit_key: unitKey,
+          to: "reconciled", at: new Date().toISOString(), intended_effects: finalizing.appliedEffects ?? [],
+          applied_effects: finalizing.appliedEffects ?? [], runner_id: RUNNER_ID,
+          detail: recorded ? "inputs changed since commit; superseded by a new attempt"
+            : "consumed inputs were not recorded; superseded by a new attempt",
+        });
+        await appendEvent(workspaceDir, { type: "unit_attempt_superseded", key: unitKey, invocation: finalizing.invocationId });
+        finalizing = undefined;
+      }
+    }
+    if (onlyContinuation && !finalizing) {
+      // The budget was open only to continue accepted work, and there is none
+      // left to continue: dispatching would exceed the budget.
+      unit.attempts -= 1;
+      enteredExhausted = true;
+      break;
+    }
     const invocationId = recovery.action === "resume" || finalizing
       ? recovery.invocationId!
       : nodeCrypto.randomUUID();
@@ -2994,7 +3076,9 @@ async function runUnit(
 
     let transaction: Transaction | undefined;
     if (declaresEffects({ ...effectUnit, kind: spec.kind })) {
+      const consumedDigest = await consumedInputsDigest(workspaceDir, spec);
       const begun = await beginTransaction(workspaceDir, effectUnit, {
+        consumedDigest,
         invocationId, snapshotId: unit.inputDigest ?? state.workflowHash, owner: `${unitKey}@${process.pid}`,
         objective: describeObjective(spec),
         // The pass belongs to a measurement's identity: the same measurement
@@ -3058,6 +3142,8 @@ async function runUnit(
       if (needsBaseline(spec, unit)) {
         await runDeclaredMeasurements(spec, opts, state, `baseline:${invocationId}`, "baseline");
         unit.priorObserved = observedByDeclaredMeasurements(spec, opts.workflow, state);
+        // Judgment needs this after a restart; held only in memory it was lost.
+        await saveFlowState(workspaceDir, state);
       }
 
       failpoint("dispatched", unitKey);
@@ -4837,7 +4923,12 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   // effects have landed, and reading that as the starting point would build the
   // next unit on bytes nobody decided to keep.
   await reconcilePendingCommits(workspaceDir);
-  if (existing) await settleRecordedCompletions(workspaceDir, existing);
+  if (existing) {
+    await settleRecordedCompletions(workspaceDir, existing);
+    const before = existing.telemetry.meteredCalls.length;
+    await replayUnrecordedUsage(workspaceDir, existing);
+    if (existing.telemetry.meteredCalls.length !== before) await saveFlowState(workspaceDir, existing);
+  }
 
   const mismatches = findCapabilityMismatches(workflow, opts.runtime.id, opts);
   if (mismatches.length > 0) {
@@ -5278,11 +5369,20 @@ export async function cancelFlow(workspaceDir: string): Promise<FlowState> {
   return state;
 }
 
+/** Whether a unit key belongs to a top-level stage: the stage itself, one of
+ * its steps or fan-out items (`id.` / `id[`), or a loop round (`id-r<n>-`).
+ * A bare `id-` prefix made stage `foo` claim the units of an unrelated stage
+ * `foo-bar`. */
+export function unitBelongsToStage(unitKey: string, stageId: string): boolean {
+  if (unitKey === stageId || unitKey.startsWith(`${stageId}.`) || unitKey.startsWith(`${stageId}[`)) return true;
+  return unitKey.startsWith(`${stageId}-r`) && /^-r\d+-/.test(unitKey.slice(stageId.length));
+}
+
 /** The strategy part of an attempt's identity. Computed in one place: the
  * claim checked before dispatch and the transaction begun for it must agree. */
 function attemptStrategy(spec: WorkUnitSpec, unit: UnitState, state: FlowState, unitKey: string): string {
-  const inStage = (id: string) => unitKey === id || unitKey.startsWith(`${id}.`) || unitKey.startsWith(`${id}-`);
-  const stage = Object.keys(state.reopenEpochs).find(inStage);
+  const owners = Object.keys(state.reopenEpochs).filter((id) => unitBelongsToStage(unitKey, id));
+  const stage = owners.includes(unitKey) ? unitKey : owners.sort((a, b) => b.length - a.length)[0];
   const epoch = stage ? state.reopenEpochs[stage] : undefined;
   return `${spec.kind ?? "plain"}${unit.rerunPass ? `/${unit.rerunPass}` : ""}${epoch ? `/reopen:${epoch}` : ""}`;
 }
@@ -5303,6 +5403,7 @@ export async function recoverOrphanedFlow(workspaceDir: string): Promise<FlowSta
   if (orphaned.length === 0) {
     throw new Error("Flow has no running unit to recover. Use the normal pause, resume, retry, or reopen command.");
   }
+  const returned = await replayUnrecordedUsage(workspaceDir, state);
   for (const key of orphaned) {
     const unit = state.units[key];
     const lease = await readLease(workspaceDir, key);
@@ -5313,19 +5414,23 @@ export async function recoverOrphanedFlow(workspaceDir: string): Promise<FlowSta
       // prevents a new scheduler; the token check refuses a raced takeover.
       await releaseLease(workspaceDir, key, lease.token);
     }
-    // A lost worker reported nothing; what it spent is unknown, not zero.
-    state.telemetry.unmeteredAttempts.push({
-      unit_key: key, ...(unit.invocationId ? { invocation_id: unit.invocationId } : {}),
-      reason: "worker_lost", at: new Date().toISOString(),
-    });
-    // Reset unfinished execution, not an external provider's durable identity.
-    // Losing the handle here turns a recovered poll/collect into a new submit.
-    // The saved handle is not acceptance: outputs still require collection and
-    // the original validators before this unit can complete.
-    state.units[key] = UnitState.parse({ attempts: unit.attempts,
-      ...(unit.remoteJob ? { remoteJob: unit.remoteJob } : {}),
-      ...(unit.remoteSubmissionIntent ? { remoteSubmissionIntent: unit.remoteSubmissionIntent } : {}),
-      ...(unit.remoteReconciliations ? { remoteReconciliations: unit.remoteReconciliations } : {}) });
+    // A worker that reported back is accounted from its own event. Only one
+    // that never returned is lost, and what it spent is unknown, not zero.
+    if (!unit.invocationId || !returned.has(unit.invocationId)) {
+      state.telemetry.unmeteredAttempts.push({
+        unit_key: key, ...(unit.invocationId ? { invocation_id: unit.invocationId } : {}),
+        reason: "worker_lost", at: new Date().toISOString(),
+      });
+    }
+    // Reset what the lost execution claimed, not what judgment depends on.
+    // The baseline, objective progress, rounds and lineage describe the work
+    // being judged; discarding them made a recovered repair look unmet and
+    // handed a working strategy to an operator. A saved remote handle is kept
+    // too: losing it turns a recovered poll/collect into a new submit, and it
+    // is not acceptance, since outputs still face the original validators.
+    const { status: _status, lastOutcome: _outcome, executionOutcome: _execution,
+      contractOutcome: _contract, lastError: _error, retryAt: _retryAt, ...context } = unit;
+    state.units[key] = UnitState.parse({ ...context, status: "pending" });
   }
   state.status = "cancelled";
   await requestFlowControl(workspaceDir, "cancel");
@@ -5456,7 +5561,7 @@ export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef
   const start = workflow.stages.findIndex((stage) => stage.id === stageId);
   if (start === -1) throw new Error(`Unknown top-level stage "${stageId}".`);
   const reopened = workflow.stages.slice(start).map((stage) => stage.id);
-  const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
+  const belongsTo = unitBelongsToStage;
   if (Object.entries(state.units).some(([key, unit]) => unit.remoteSubmissionIntent && reopened.some(id => belongsTo(key, id))))
     throw new Error("Unresolved remote submission: reconcile provider state before reopening these stages");
   // Reopening is the operator's decision to redo these units from a known
@@ -5603,7 +5708,7 @@ export async function forkFlow(
     pendingApprovals: [],
     // Telemetry is per-workspace: inheriting the parent's spend would make the
     // fork's own run limits fire against work it never did.
-    telemetry: { recordedTokens: 0, activeMs: 0, unmeteredAttempts: [] },
+    telemetry: { recordedTokens: 0, activeMs: 0, unmeteredAttempts: [], meteredCalls: [] },
     branch: {
       name: options.name,
       parent_workspace: path.resolve(workspaceDir),
@@ -5615,7 +5720,7 @@ export async function forkFlow(
   });
 
   const resetSet = new Set(partition.reset);
-  const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
+  const belongsTo = unitBelongsToStage;
   for (const id of partition.reset) {
     const stage = workflow.stages.find((candidate) => candidate.id === id);
     forkState.units[id] = UnitState.parse({ phase: stage?.phase });

@@ -39,29 +39,32 @@ export async function reconcileAttempt(
     const journal = await readJournal(workspaceDir, unitKey);
     const mine = journal.filter((entry) => entry.invocation_id === invocationId);
     const last = mine[mine.length - 1];
-    if (last?.to === "reconciled") {
-      if (last.detail !== detail) throw new Error(`Attempt ${invocationId} was already reconciled with a different decision`);
-      return state;
+    // A replay of the same decision completes whatever a crash left undone.
+    // The journal entry alone is not the reconciliation: the block and the
+    // unit's outcome are cleared below, and a process lost between the two
+    // left the block standing while the replay reported success.
+    const replay = last?.to === "reconciled";
+    if (replay && last.detail !== detail) throw new Error(`Attempt ${invocationId} was already reconciled with a different decision`);
+    if (!replay) {
+      const uncertain = summarizeAttemptJournal(journal).uncertain.find((entry) => entry.invocation_id === invocationId);
+      if (!uncertain) throw new Error(`${invocationId} is not an uncertain attempt of ${unitKey}; inspect \`malaclaw flow status\``);
+      // Recorded evidence outranks an attestation. Effects that landed need
+      // inspecting for what they changed, not a statement that none did.
+      if (mine.some((entry) => entry.to === "applied" || entry.applied_effects.length > 0)) {
+        const stage = /^(.+?)-r\d+-/.exec(unitKey)?.[1] ?? unitKey.split(/[.[]/)[0];
+        throw new Error(`Attempt ${invocationId} recorded applied effects; it cannot be reconciled as not applied. ` +
+          `Inspect what it changed, then run \`malaclaw flow reopen ${stage}\` to redo the stage from a known state`);
+      }
+      const lease = await readLease(workspaceDir, unitKey);
+      if (lease && Date.parse(lease.lease_expires_at) > Date.now()) {
+        throw new Error(`A live lease still holds ${unitKey}; run \`malaclaw flow recover-orphan --yes\` once no worker remains`);
+      }
+      await appendTransition(workspaceDir, {
+        invocation_id: invocationId, idempotency_key: uncertain.idempotency_key, unit_key: unitKey,
+        to: "reconciled", at: new Date().toISOString(),
+        intended_effects: uncertain.intended_effects, applied_effects: [], detail, runner_id: RUNNER_ID,
+      });
     }
-    const uncertain = summarizeAttemptJournal(journal).uncertain.find((entry) => entry.invocation_id === invocationId);
-    if (!uncertain) throw new Error(`${invocationId} is not an uncertain attempt of ${unitKey}; inspect \`malaclaw flow status\``);
-    // Recorded evidence outranks an attestation. Effects that landed need
-    // inspecting for what they changed, not a statement that none did.
-    if (mine.some((entry) => entry.to === "applied" || entry.applied_effects.length > 0)) {
-      const stage = /^(.+?)-r\d+-/.exec(unitKey)?.[1] ?? unitKey.split(/[.[]/)[0];
-      throw new Error(`Attempt ${invocationId} recorded applied effects; it cannot be reconciled as not applied. ` +
-        `Inspect what it changed, then run \`malaclaw flow reopen ${stage}\` to redo the stage from a known state`);
-    }
-    const lease = await readLease(workspaceDir, unitKey);
-    if (lease && Date.parse(lease.lease_expires_at) > Date.now()) {
-      throw new Error(`A live lease still holds ${unitKey}; run \`malaclaw flow recover-orphan --yes\` once no worker remains`);
-    }
-
-    await appendTransition(workspaceDir, {
-      invocation_id: invocationId, idempotency_key: uncertain.idempotency_key, unit_key: unitKey,
-      to: "reconciled", at: new Date().toISOString(),
-      intended_effects: uncertain.intended_effects, applied_effects: [], detail, runner_id: RUNNER_ID,
-    });
     let next = state;
     const blockId = reconcileBlockId(unitKey, invocationId);
     if (activeBlocks(next).some((block) => block.id === blockId)) {

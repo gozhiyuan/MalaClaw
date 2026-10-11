@@ -124,3 +124,17 @@ it("lets an operator reopen supersede interrupted attempts that all applied effe
   const last = new Map((await readJournal(ws, "produce")).map((e) => [e.invocation_id, e.to]));
   expect([...last.values()].every((to) => to === "committed" || to === "reconciled")).toBe(true);
 });
+
+it("finishes the state update when a reconciliation is replayed after a crash", async () => {
+  const ws = await uncertainWorkspace();
+  // The journal entry landed; the process died before flow state was saved.
+  await reconcileAttempt(ws, "produce", INV, "killed before commit");
+  const lost = (await loadFlowState(ws))!;
+  await saveFlowState(ws, raiseBlock({ ...lost, blocks: [] }, {
+    id: reconcileBlockId("produce", INV), outcome: "requires_reconciliation", unit_key: "produce",
+    objective: "produce", before: {}, after: {}, changed_files: [], created_at: at, corrective_capability: "operator",
+  }));
+  await reconcileAttempt(ws, "produce", INV, "killed before commit");
+  expect(activeBlocks((await loadFlowState(ws))!)).toEqual([]);
+  expect((await readJournal(ws, "produce")).filter((e) => e.to === "reconciled")).toHaveLength(1);
+});

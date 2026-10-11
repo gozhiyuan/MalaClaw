@@ -95,6 +95,8 @@ export async function beginTransaction(
      * claim; a retry increments it and gets a new one. Without this, the second
      * attempt of any unit refused itself as already claimed. */
     attempt: number;
+    /** What the attempt consumes, journaled so continuation can be validated. */
+    consumedDigest?: string;
     leaseTtlMs?: number;
     acceptedBackend?: AcceptedExecutionBackend;
   },
@@ -129,11 +131,12 @@ export async function beginTransaction(
   const stopHeartbeat = startHeartbeat(workspaceDir, unit.unitKey, token, 30_000);
 
   try {
-    await journal(workspaceDir, unit, context.invocationId, key, "prepared");
+    const consumed = context.consumedDigest ? { input_digest: context.consumedDigest } : {};
+    await journal(workspaceDir, unit, context.invocationId, key, "prepared", consumed);
     const workspace = await createTaskWorkspace(workspaceDir, unit, {
       invocationId: context.invocationId, snapshotId: context.snapshotId,
     });
-    await journal(workspaceDir, unit, context.invocationId, key, "dispatched");
+    await journal(workspaceDir, unit, context.invocationId, key, "dispatched", consumed);
     return { started: true, transaction: { workspace, token, invocationId: context.invocationId, idempotencyKey: key, stopHeartbeat, unit } };
   } catch (error) {
     // A failure materializing the workspace must not leave the unit locked by a

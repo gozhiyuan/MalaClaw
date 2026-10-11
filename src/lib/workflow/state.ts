@@ -357,8 +357,12 @@ export const FlowState = z.object({
         outcome: z.string().optional(),
         at: z.string().datetime(),
       }).strict()).default([]),
+      /** Worker calls already counted above, by dispatch identity. Usage is
+       * journaled as an event first; a call whose event survived a crash but
+       * whose count did not is replayed exactly once. */
+      meteredCalls: z.array(z.string().min(1)).default([]),
     })
-    .default({ recordedTokens: 0, activeMs: 0, unmeteredAttempts: [] }),
+    .default({ recordedTokens: 0, activeMs: 0, unmeteredAttempts: [], meteredCalls: [] }),
   foreachItems: z.record(z.array(z.string())).default({}),
   /** How many times each top-level stage was reopened. A reopened unit is
    * deliberately doing finished work again, so this enters its attempt

@@ -151,7 +151,7 @@ describe("forkFlow", () => {
     const ws = await completedRun();
     const result = await forkFlow(ws, workflow, { fromStage: "draft", name: "g", target: "../fork-g" });
     tempDirs.push(result.target);
-    expect((await loadFlowState(result.target))!.telemetry).toEqual({ recordedTokens: 0, activeMs: 0, unmeteredAttempts: [] });
+    expect((await loadFlowState(result.target))!.telemetry).toEqual({ recordedTokens: 0, activeMs: 0, unmeteredAttempts: [], meteredCalls: [] });
   });
 
   it("runs to completion in the fork, with a different runtime", async () => {

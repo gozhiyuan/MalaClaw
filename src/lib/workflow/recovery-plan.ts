@@ -9,6 +9,8 @@ export type AttemptRecoveryPlan = {
   /** For `finalize`: the interrupted attempt's own key and recorded effects. */
   idempotencyKey?: string;
   appliedEffects?: string[];
+  /** For `finalize`: what the attempt consumed at dispatch, if recorded. */
+  consumedDigest?: string;
 };
 
 export type AttemptRecoverySnapshot = {
@@ -47,8 +49,10 @@ export function decideAttemptRecovery(snapshot: AttemptRecoverySnapshot): Attemp
     const appliedEffects = [...new Set(journal
       .filter((entry) => entry.invocation_id === settledLast.invocation_id)
       .flatMap((entry) => entry.applied_effects))].sort();
+    const consumedDigest = journal.find((entry) =>
+      entry.invocation_id === settledLast.invocation_id && entry.input_digest)?.input_digest;
     return { action: "finalize", invocationId: settledLast.invocation_id,
-      idempotencyKey: settledLast.idempotency_key, appliedEffects };
+      idempotencyKey: settledLast.idempotency_key, appliedEffects, ...(consumedDigest ? { consumedDigest } : {}) };
   }
   if (abandoned.length > 0) {
     // Name an attempt an operator can actually settle: one that applied
