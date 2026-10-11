@@ -46,7 +46,17 @@ describe("pure attempt recovery decisions", () => {
   });
   it("reconciles rather than finishes when another abandoned attempt is also uncertain", () => {
     const journal = [transition("dispatched", "older"), transition("applied", "old", "key", ["out.md"])];
-    expect(decideAttemptRecovery(snapshot({ journal })).action).toBe("reconcile");
+    // Names the attempt an operator can settle as not applied; once it is, the
+    // applied one is the sole abandoned attempt and is finished.
+    expect(decideAttemptRecovery(snapshot({ journal }))).toMatchObject({ action: "reconcile", invocationId: "older" });
+    const settled = [...journal, transition("reconciled", "older")];
+    expect(decideAttemptRecovery(snapshot({ journal: settled }))).toMatchObject({ action: "finalize", invocationId: "old" });
+  });
+  it("says so when every abandoned attempt applied effects", () => {
+    const journal = [transition("applied", "first", "k1", ["a.md"]), transition("applied", "second", "k2", ["b.md"])];
+    expect(decideAttemptRecovery(snapshot({ journal }))).toMatchObject({
+      action: "reconcile", detail: expect.stringMatching(/applied effects.*reopen/),
+    });
   });
   it("uses injected time to distinguish a live lease from an expired lease", () => {
     const lease = Lease.parse({ unit_key: "u", lease_owner: "foreign@1", generation: 1,

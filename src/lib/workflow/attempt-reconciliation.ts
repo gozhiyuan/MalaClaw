@@ -48,7 +48,9 @@ export async function reconcileAttempt(
     // Recorded evidence outranks an attestation. Effects that landed need
     // inspecting for what they changed, not a statement that none did.
     if (mine.some((entry) => entry.to === "applied" || entry.applied_effects.length > 0)) {
-      throw new Error(`Attempt ${invocationId} recorded applied effects; it cannot be reconciled as not applied`);
+      const stage = /^(.+?)-r\d+-/.exec(unitKey)?.[1] ?? unitKey.split(/[.[]/)[0];
+      throw new Error(`Attempt ${invocationId} recorded applied effects; it cannot be reconciled as not applied. ` +
+        `Inspect what it changed, then run \`malaclaw flow reopen ${stage}\` to redo the stage from a known state`);
     }
     const lease = await readLease(workspaceDir, unitKey);
     if (lease && Date.parse(lease.lease_expires_at) > Date.now()) {

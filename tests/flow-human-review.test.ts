@@ -96,7 +96,7 @@ describe("review requests on pending approvals", () => {
     await approveFlow(ws, approval.id);
     await fs.appendFile(path.join(ws, "reports/design.md"), "Changed after approval");
     await expect(runFlow({ workflow: reviewWorkflow(), workspaceDir: ws, runtime: new DryRunRuntime() }))
-      .rejects.toThrow("changed since the question");
+      .rejects.toThrow("no longer matches what was approved");
     expect((await loadFlowState(ws))!.units.build.status).toBe("pending");
   });
 
@@ -147,7 +147,7 @@ describe("review requests on pending approvals", () => {
     const paused = await runFlow({ workflow, workspaceDir: ws, runtime: new DryRunRuntime() });
     await approveFlow(ws, paused.pendingApprovals[0].id);
     await expect(runFlow({ workflow, workspaceDir: ws, runtime: new DryRunRuntime() }))
-      .rejects.toThrow("changed since the question");
+      .rejects.toThrow("no longer matches what was approved");
     expect((await loadFlowState(ws))!.units.build.attempts).toBe(0);
   });
 

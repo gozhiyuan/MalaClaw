@@ -104,3 +104,22 @@ it("keeps run-wide spend across an operator retry that refreshes a unit's attemp
   expect(retried.telemetry.recordedTokens).toBe(300);
   expect(retried.telemetry.unmeteredAttempts).toHaveLength(1);
 });
+
+it("fails a unit that arrives with its retry budget spent by naming the budget, not a stale error", async () => {
+  const dir = await workspace();
+  modelRuntime("test-budget-model", { total_tokens: 10 });
+  const wf = workflow("test-budget-model");
+  await run(dir, wf);
+  const done = (await loadFlowState(dir))!;
+  // As after recovering a lost worker with max_attempts 1.
+  done.status = "idle";
+  done.units.draft.status = "pending";
+  done.units.draft.attempts = 1;
+  done.units.draft.rounds = 0;
+  done.units.draft.lastError = "operator cancelled Codex";
+  await saveFlowState(dir, done);
+  await run(dir, wf);
+  const failed = (await loadFlowState(dir))!;
+  expect(failed.units.draft.status).toBe("failed");
+  expect(failed.units.draft.lastError).toMatch(/retry budget exhausted: 1 of 1 .*flow retry/);
+});

@@ -360,6 +360,11 @@ export const FlowState = z.object({
     })
     .default({ recordedTokens: 0, activeMs: 0, unmeteredAttempts: [] }),
   foreachItems: z.record(z.array(z.string())).default({}),
+  /** How many times each top-level stage was reopened. A reopened unit is
+   * deliberately doing finished work again, so this enters its attempt
+   * identity: without it the redo computed the very key of the attempt it was
+   * redoing and was refused as already attempted. */
+  reopenEpochs: z.record(z.number().int().positive()).default({}),
   /** Present only in a forked workspace. Records where this run came from, so
    * a fork's provenance is explicit rather than inferred from a directory
    * name. Absent on ordinary runs. */

@@ -87,3 +87,40 @@ it("refuses while a coordinator runs or a live lease holds the unit", async () =
   await acquireLease(leased, "produce", "produce@1", 60_000, Date.now(), INV);
   await expect(reconcileAttempt(leased, "produce", INV, "x")).rejects.toThrow(/lease/);
 });
+
+it("lets an operator reopen supersede interrupted attempts that all applied effects", async () => {
+  const { WorkflowDef: Wf } = await import("../src/lib/schema.js");
+  const { runFlow, reopenFlowFrom } = await import("../src/lib/workflow/engine.js");
+  const { ScriptRuntime } = await import("../src/lib/workflow/runtimes/script.js");
+  const ws = await fs.mkdtemp(path.join(os.tmpdir(), "malaclaw-reopen-supersede-"));
+  dirs.push(ws);
+  const wf = Wf.parse({ ir_version: 2, stages: [{
+    id: "produce", owner: "eng", kind: "mutation", runtime: "script",
+    owns: ["out/**"], writes: ["out/result.txt"], outputs: ["out/result.txt"],
+    command: { cmd: process.execPath, args: ["-e", "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/result.txt','v1')"] } }] });
+  const run = () => runFlow({ workflow: wf, workspaceDir: ws, runtime: new ScriptRuntime() }).catch(() => {});
+  await run();
+  // Two attempts from processes that died after applying, neither judged.
+  for (const [invocation, key] of [["11111111-aaaa-4aaa-8aaa-111111111111", "k-a"], ["22222222-bbbb-4bbb-8bbb-222222222222", "k-b"]]) {
+    for (const to of ["prepared", "dispatched", "applied"]) {
+      await appendTransition(ws, { invocation_id: invocation, idempotency_key: key, unit_key: "produce", to, at,
+        intended_effects: ["out/result.txt"], applied_effects: to === "applied" ? ["out/result.txt"] : [], runner_id: "dead" } as Parameters<typeof appendTransition>[1]);
+    }
+  }
+  const state = (await loadFlowState(ws))!;
+  state.status = "idle";
+  state.units.produce = { ...state.units.produce, status: "pending", rounds: 0, attempts: 0 };
+  await saveFlowState(ws, state);
+  await run();
+  const blocked = (await loadFlowState(ws))!;
+  expect(activeBlocks(blocked).map((b) => b.outcome)).toEqual(["requires_reconciliation"]);
+  expect(blocked.units.produce.lastError).toMatch(/all applied effects.*reopen/);
+
+  await reopenFlowFrom(ws, wf, "produce");
+  await run();
+  const done = (await loadFlowState(ws))!;
+  expect(done.status).toBe("completed");
+  expect(activeBlocks(done)).toEqual([]);
+  const last = new Map((await readJournal(ws, "produce")).map((e) => [e.invocation_id, e.to]));
+  expect([...last.values()].every((to) => to === "committed" || to === "reconciled")).toBe(true);
+});

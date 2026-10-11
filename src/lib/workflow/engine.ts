@@ -73,7 +73,7 @@ import { pendingCommits, reconcileCommit } from "./effects.js";
 import { failpoint } from "./failpoints.js";
 import { journalRecoveredApplication, settleRecordedCompletions } from "./attempt-reconciliation.js";
 import { assertRunnable } from "./blocks.js";
-import { activeBlocks, raiseBlock, reconcileBlockId, OPERATOR_CAPABILITY, type Block } from "./blocks.js";
+import { activeBlocks, clearBlock, raiseBlock, reconcileBlockId, OPERATOR_CAPABILITY, type Block } from "./blocks.js";
 import { blocksWorkspace } from "./outcomes.js";
 import { contractAction, type ContractOutcome } from "./outcomes.js";
 import { evaluateContract } from "./acceptance.js";
@@ -98,7 +98,7 @@ import {
   beginTransaction, commitTransaction, declaresEffects, endTransaction, journalTransition,
   transactionKey, type EffectDeclaration, type Transaction, type TransactionTerminal,
 } from "./contract-cycle.js";
-import { appendTransition, readJournal, RUNNER_ID } from "./attempts.js";
+import { appendTransition, readJournal, RUNNER_ID, summarizeAttemptJournal } from "./attempts.js";
 import { decideAttemptRecovery, type AttemptRecoveryPlan } from "./recovery-plan.js";
 import { readLease, releaseLease } from "./leases.js";
 import {
@@ -2449,6 +2449,9 @@ async function runUnit(
       : initialFeedback;
   let backoffs = 0;
 
+  // Interrupted attempts stay counted, so a unit can arrive with its budget
+  // already spent. It must then say so, not fail under a stale error.
+  const enteredExhausted = unit.attempts >= maxAttempts;
   while (unit.attempts < maxAttempts) {
     let beforeOutputs = await outputSnapshots(workspaceDir, spec.outputs);
     unit.attempts += 1;
@@ -2541,7 +2544,7 @@ async function runUnit(
     ]);
     const claimKey = transactionKey(unitKey, {
       objective: describeObjective(spec),
-      strategy: `${spec.kind ?? "plain"}${unit.rerunPass ? `/${unit.rerunPass}` : ""}`,
+      strategy: attemptStrategy(spec, unit, state, unitKey),
       attempt: unit.attempts, snapshotId: attemptIdentityDigest,
     });
     unit.idempotencyKey = claimKey;
@@ -2997,7 +3000,7 @@ async function runUnit(
         // The pass belongs to a measurement's identity: the same measurement
         // taken before an effect and after it are not the same piece of work,
         // and sharing a key made the second refuse itself as already done.
-        strategy: `${spec.kind ?? "plain"}${unit.rerunPass ? `/${unit.rerunPass}` : ""}`,
+        strategy: attemptStrategy(spec, unit, state, unitKey),
         attempt: unit.attempts,
       });
       if (!begun.started) {
@@ -3209,13 +3212,17 @@ async function runUnit(
 
       if (result.outcome === "cancelled") {
         terminal = "cancelled";
+        // An operator stopped it; that is not an attempt at the work, and
+        // counting it left a single-attempt unit unable to run again on resume.
+        const cancelledAttempt = unit.attempts;
+        unit.attempts -= 1;
         // Preserve any partial declared artifacts as a diagnostic checkpoint,
         // but do not mark this unit complete. An explicit resume will re-run it.
         await checkpointOutputs(workspaceDir, unitKey, spec.outputs);
         unit.status = "pending";
         unit.lastError = result.message ?? "operator cancelled in-flight unit";
         await appendFlowFailure(workspaceDir, {
-          stage: unitKey, attempt: unit.attempts,
+          stage: unitKey, attempt: cancelledAttempt,
           failure_class: "operator_state", code: "operator_cancelled",
           message: unit.lastError,
           remediation: "Resume the cancelled flow when the operator is ready; completed checkpoints remain preserved.",
@@ -3391,7 +3398,11 @@ async function runUnit(
   }
 
   unit.status = "failed";
-  await appendEvent(workspaceDir, { type: "unit_failed", key: unitKey });
+  if (enteredExhausted) {
+    unit.lastError = `retry budget exhausted: ${unit.attempts} of ${maxAttempts} attempt(s) already spent, ` +
+      "interrupted attempts included; run `malaclaw flow retry` to grant a new budget";
+  }
+  await appendEvent(workspaceDir, { type: "unit_failed", key: unitKey, ...(enteredExhausted ? { reason: "retry_budget_exhausted" } : {}) });
   return "failed";
 }
 
@@ -5009,10 +5020,22 @@ export async function runFlowUnlocked(opts: RunFlowOptions): Promise<FlowState> 
   return state;
 }
 
+/** An approval is of one revision; nothing proceeds on an edited one. The
+ * refusal names which approval went stale and the reopen that redoes it and
+ * everything downstream, leaving upstream work intact. */
 async function assertGrantedReviewsCurrent(workspaceDir: string, state: FlowState): Promise<void> {
-  for (const unit of Object.values(state.units))
-    if (unit.approvalGranted && unit.approvedArtifactSnapshot)
+  for (const [key, unit] of Object.entries(state.units)) {
+    if (!unit.approvalGranted || !unit.approvedArtifactSnapshot) continue;
+    try {
       await assertReviewSnapshotCurrent(workspaceDir, unit.approvedArtifactSnapshot);
+    } catch {
+      // Loop rounds are `<loop>-r<n>-<child>`; steps and items are `<stage>.<step>[<item>]`.
+      const stage = /^(.+?)-r\d+-/.exec(key)?.[1] ?? key.split(/[.[]/)[0];
+      throw new Error(`The approved review of ${key} no longer matches what was approved ` +
+        `(${unit.approvedArtifactSnapshot.patterns.join(", ")} changed after approval). Nothing downstream may proceed on it. ` +
+        `Run \`malaclaw flow reopen ${stage}\` to redo it and the work that depends on it, then review the new revision.`);
+    }
+  }
 }
 
 async function assertPendingReviewCurrent(workspaceDir: string, state: FlowState,
@@ -5255,6 +5278,15 @@ export async function cancelFlow(workspaceDir: string): Promise<FlowState> {
   return state;
 }
 
+/** The strategy part of an attempt's identity. Computed in one place: the
+ * claim checked before dispatch and the transaction begun for it must agree. */
+function attemptStrategy(spec: WorkUnitSpec, unit: UnitState, state: FlowState, unitKey: string): string {
+  const inStage = (id: string) => unitKey === id || unitKey.startsWith(`${id}.`) || unitKey.startsWith(`${id}-`);
+  const stage = Object.keys(state.reopenEpochs).find(inStage);
+  const epoch = stage ? state.reopenEpochs[stage] : undefined;
+  return `${spec.kind ?? "plain"}${unit.rerunPass ? `/${unit.rerunPass}` : ""}${epoch ? `/reopen:${epoch}` : ""}`;
+}
+
 /** Recover from a crashed scheduler after an operator has independently
  * confirmed that no worker remains. This is intentionally separate from the
  * normal cancel path: it never attempts to signal a process and it changes
@@ -5427,8 +5459,30 @@ export async function reopenFlowFrom(workspaceDir: string, workflow: WorkflowDef
   const belongsTo = (key: string, id: string) => key === id || key.startsWith(`${id}.`) || key.startsWith(`${id}-`);
   if (Object.entries(state.units).some(([key, unit]) => unit.remoteSubmissionIntent && reopened.some(id => belongsTo(key, id))))
     throw new Error("Unresolved remote submission: reconcile provider state before reopening these stages");
+  // Reopening is the operator's decision to redo these units from a known
+  // state, so their interrupted attempts are superseded rather than left
+  // uncertain. Left open, they raised the same reconciliation block on the
+  // next run, which made a unit whose attempts had all applied effects
+  // impossible to recover. Only reconciliation blocks are cleared here; a
+  // contract block keeps its own repair path.
+  const reopenedKeys = Object.keys(state.units).filter((key) => reopened.some((id) => belongsTo(key, id)));
+  for (const key of reopenedKeys) {
+    for (const entry of summarizeAttemptJournal(await readJournal(workspaceDir, key)).uncertain) {
+      await appendTransition(workspaceDir, {
+        invocation_id: entry.invocation_id, idempotency_key: entry.idempotency_key, unit_key: key,
+        to: "reconciled", at: new Date().toISOString(), intended_effects: entry.intended_effects,
+        applied_effects: entry.applied_effects, runner_id: RUNNER_ID, detail: `superseded by operator reopen of ${stageId}`,
+      });
+    }
+  }
+  for (const block of activeBlocks(state)) {
+    if (block.outcome === "requires_reconciliation" && reopenedKeys.includes(block.unit_key)) {
+      Object.assign(state, clearBlock(state, block.id, OPERATOR_CAPABILITY, `superseded by operator reopen of ${stageId}`));
+    }
+  }
   for (const id of reopened) {
     const stage = workflow.stages.find((candidate) => candidate.id === id);
+    state.reopenEpochs[id] = (state.reopenEpochs[id] ?? 0) + 1;
     state.units[id] = UnitState.parse({ phase: stage?.phase });
     for (const key of Object.keys(state.units)) {
       if (key !== id && belongsTo(key, id)) delete state.units[key];

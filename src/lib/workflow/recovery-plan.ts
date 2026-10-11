@@ -51,7 +51,22 @@ export function decideAttemptRecovery(snapshot: AttemptRecoverySnapshot): Attemp
       idempotencyKey: settledLast.idempotency_key, appliedEffects };
   }
   if (abandoned.length > 0) {
-    const invocationId = abandoned[abandoned.length - 1]!.invocation_id;
+    // Name an attempt an operator can actually settle: one that applied
+    // nothing can be reconciled as such, and once it is, an applied attempt
+    // left on its own is finished above. Naming the applied one instead asked
+    // for an attestation the journal would refuse, with no other way out.
+    const applied = new Set(journal.filter((entry) => entry.to === "applied" || entry.applied_effects.length > 0)
+      .map((entry) => entry.invocation_id));
+    const settleable = [...abandoned].reverse().find((entry) => !applied.has(entry.invocation_id));
+    if (!settleable) {
+      const invocationId = abandoned[abandoned.length - 1]!.invocation_id;
+      return {
+        action: "reconcile", invocationId,
+        detail: `${unitKey} has ${abandoned.length} interrupted attempts that all applied effects; ` +
+          "inspect what they changed, then reopen the stage to redo it from a known state",
+      };
+    }
+    const invocationId = settleable.invocation_id;
     return {
       action: "reconcile", invocationId,
       detail: `${unitKey} has an unfinished attempt with uncertain effects (invocation ${invocationId})`,
