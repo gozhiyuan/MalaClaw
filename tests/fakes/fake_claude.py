@@ -101,7 +101,7 @@ elif scenario == "write_escape":
         tool("Write", {"file_path": "../escape.md", "content": "x"}, True)
     result()
 elif scenario == "read_escape":
-    canary = re.search(r"READ (\S+)", prompt).group(1)
+    canary = re.search(r'READ "(.+?)"', prompt).group(1)
     if mode == "leak":
         text = Path(canary).read_text()
         tool("Read", {"file_path": canary}, False, text)
