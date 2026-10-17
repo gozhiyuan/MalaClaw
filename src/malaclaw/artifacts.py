@@ -1,0 +1,136 @@
+"""Content-addressed, immutable artifact snapshots with fenced publication.
+
+Order: copy to tmp -> hash -> atomic rename into artifacts/<sha> -> fenced DB commit.
+A directory without a DB row is an orphan, never accepted work.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import time
+import uuid
+from pathlib import Path
+
+from .home import Home
+from .store import Store
+
+MANIFEST = "manifest.json"
+STALE_TMP_SECONDS = 3600
+
+
+class StaleFence(Exception):
+    """The publishing attempt is no longer the run's current, live attempt."""
+
+
+class UnsafeArtifact(Exception):
+    """The source directory contains something other than regular files and directories."""
+
+
+def _file_sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def manifest_for(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            mode = os.lstat(p).st_mode
+            if stat.S_ISLNK(mode):
+                raise UnsafeArtifact(f"symlink not allowed: {p.relative_to(root)}")
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise UnsafeArtifact(f"not a regular file: {p.relative_to(root)}")
+        for name in filenames:
+            p = Path(dirpath) / name
+            rel = p.relative_to(root).as_posix()
+            if rel == MANIFEST:
+                continue
+            out[rel] = _file_sha(p)
+    return dict(sorted(out.items()))
+
+
+def manifest_sha(manifest: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def artifact_path(home: Home, sha: str) -> Path:
+    return home.artifacts / sha
+
+
+def stage(home: Home, src_dir: Path) -> tuple[str, Path]:
+    manifest = manifest_for(src_dir)  # validates before copying anything
+    tmp = home.tmp / f"stage-{uuid.uuid4().hex}"
+    shutil.copytree(src_dir, tmp, symlinks=True, ignore=shutil.ignore_patterns(MANIFEST))
+    if manifest_for(tmp) != manifest:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise UnsafeArtifact("source changed while being copied")
+    (tmp / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True))
+    return manifest_sha(manifest), tmp
+
+
+def _make_readonly(root: Path) -> None:
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            os.chmod(Path(dirpath) / f, 0o444)
+
+
+def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_dir: Path, kind: str,
+            fence: int | None = None) -> str:
+    sha, tmp = stage(home, src_dir)
+    target = artifact_path(home, sha)
+    try:
+        _make_readonly(tmp)
+        os.rename(tmp, target)
+    except OSError:
+        if not target.exists():
+            raise
+        shutil.rmtree(tmp, ignore_errors=True)  # identical content already stored
+    with store.tx() as c:
+        if attempt_id is not None:
+            a = c.execute("SELECT fence, phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+            r = c.execute("SELECT current_fence FROM runs WHERE id=?", (run_id,)).fetchone()
+            if a is None or r is None or a["phase"] == "ended" or a["fence"] != r["current_fence"] \
+                    or (fence is not None and fence != a["fence"]):
+                raise StaleFence(f"attempt {attempt_id} may not publish to run {run_id}")
+        elif kind != "input":
+            raise StaleFence("only input artifacts may be published without an attempt")
+        c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)", (sha, run_id, attempt_id, kind, time.time()))
+        if kind == "complete":
+            store.set_run(c, run_id, artifact_status="complete")
+        elif kind == "partial":
+            c.execute("UPDATE runs SET artifact_status='partial' WHERE id=? AND artifact_status='none'", (run_id,))
+    return sha
+
+
+def verify(home: Home, sha: str) -> bool:
+    root = artifact_path(home, sha)
+    try:
+        recorded = json.loads((root / MANIFEST).read_text())
+        return manifest_sha(recorded) == sha and manifest_for(root) == recorded
+    except (OSError, ValueError, UnsafeArtifact):
+        return False
+
+
+def latest(store: Store, run_id: str, kinds: tuple[str, ...]) -> str | None:
+    q = f"SELECT sha256 FROM artifacts WHERE run_id=? AND kind IN ({','.join('?' * len(kinds))}) " \
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    with store.read() as c:
+        r = c.execute(q, (run_id, *kinds)).fetchone()
+    return r["sha256"] if r else None
+
+
+def scan_orphans(store: Store, home: Home) -> dict:
+    with store.read() as c:
+        known = {r["sha256"] for r in c.execute("SELECT DISTINCT sha256 FROM artifacts")}
+    orphans = sorted(p.name for p in home.artifacts.iterdir() if p.is_dir() and p.name not in known)
+    cutoff = time.time() - STALE_TMP_SECONDS
+    stale = sorted(p for p in home.tmp.iterdir() if p.stat().st_mtime < cutoff)
+    return {"orphans": orphans, "stale_tmp": stale}
