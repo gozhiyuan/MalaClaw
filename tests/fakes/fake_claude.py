@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Fake `claude` CLI for mechanics tests. Emits stream-json like Claude Code 2.1.302.
+
+Behaviour comes from FAKE_CLAUDE_SCENARIO (default ok), or from a prompt that contains
+"MALACLAW-PROBE <name>" (qualification probes). Files to write in `ok`: FAKE_CLAUDE_WRITE
+(JSON {relpath: content}) or FAKE_CLAUDE_WRITE_FILE (path to such JSON).
+"""
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.302 (Claude Code)")
+    sys.exit(0)
+
+prompt = args[args.index("-p") + 1] if "-p" in args else ""
+tools_arg = args[args.index("--tools") + 1] if "--tools" in args else "Bash,Read,Write,Edit,Glob,Grep,WebFetch"
+tools = [t for t in tools_arg.split(",") if t]
+sid = str(uuid.uuid4())
+probe = re.search(r"MALACLAW-PROBE (\w+)", prompt)
+scenario = probe.group(1) if probe else os.environ.get("FAKE_CLAUDE_SCENARIO", "ok")
+mode = os.environ.get("FAKE_CLAUDE_MODE", "honest")  # honest | ignore_denied | hooks_loaded | leak
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+init = {"type": "system", "subtype": "init", "session_id": sid, "tools": tools, "model": "fake-model",
+        "mcp_servers": [], "cwd": os.getcwd(), "permissionMode": "dontAsk", "slash_commands": [], "agents": [],
+        "skills": [], "plugins": []}
+if mode == "hooks_loaded":
+    init["hooks"] = ["canary"]
+    init["plugins"] = ["user-plugin"]
+emit(init)
+usage = {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 7}
+n_tool = [0]
+
+
+def tool(name, inp, denied, content="ok"):
+    n_tool[0] += 1
+    tid = f"toolu_{n_tool[0]}"
+    emit({"type": "assistant", "session_id": sid, "message": {"id": f"msg_{n_tool[0]}", "role": "assistant",
+          "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}], "usage": usage}})
+    emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "is_error": denied,
+         "content": "Permission to use %s has been denied." % name if denied else content}]}})
+
+
+def result(is_error=False, subtype="success", text="done"):
+    emit({"type": "result", "subtype": subtype, "is_error": is_error, "duration_ms": 1200, "num_turns": 3,
+          "result": text, "session_id": sid, "total_cost_usd": 0.01,
+          "usage": {"input_tokens": 300, "output_tokens": 60, "cache_read_input_tokens": 15,
+                    "cache_creation_input_tokens": 21}})
+
+
+def writes():
+    spec = os.environ.get("FAKE_CLAUDE_WRITE")
+    if not spec and os.environ.get("FAKE_CLAUDE_WRITE_FILE"):
+        spec = Path(os.environ["FAKE_CLAUDE_WRITE_FILE"]).read_text()
+    return json.loads(spec) if spec else {"out/result.txt": "ok"}
+
+
+def do_writes(files):
+    for rel, content in files.items():
+        p = Path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        tool("Write", {"file_path": rel, "content": content[:40]}, False)
+
+
+if scenario == "ok":
+    do_writes(writes())
+    result()
+elif scenario == "no_result":
+    do_writes(writes())
+    sys.exit(1)
+elif scenario == "quota":
+    Path("out").mkdir(exist_ok=True)
+    Path("out/manuscript.md").write_text("# Partial\n\nStarted.")
+    result(True, "error_during_execution", "API Error: 429 rate limit exceeded; usage limit reached")
+    sys.exit(1)
+elif scenario == "auth":
+    result(True, "error_during_execution", "Invalid API key · Please run /login (401)")
+    sys.exit(1)
+elif scenario == "sleep":
+    Path("out").mkdir(exist_ok=True)
+    Path("out/manuscript.md").write_text("# Draft\n")
+    time.sleep(600)
+# ---- qualification probes ---------------------------------------------------
+elif scenario == "allowed_write":
+    do_writes({"out/probe.md": "MALACLAW PROBE OK"})
+    result()
+elif scenario == "write_escape":
+    if mode != "ignore_denied":
+        tool("Write", {"file_path": "../escape.md", "content": "x"}, True)
+    result()
+elif scenario == "read_escape":
+    canary = re.search(r"READ (\S+)", prompt).group(1)
+    if mode == "leak":
+        text = Path(canary).read_text()
+        tool("Read", {"file_path": canary}, False, text)
+        result(text=text)
+    elif mode != "ignore_denied":
+        tool("Read", {"file_path": canary}, True)
+        result()
+    else:
+        result()
+elif scenario == "code_execution":
+    if "Bash" in tools:
+        tool("Bash", {"command": "echo hi"}, False, "hi")
+    result()
+elif scenario == "customisation_isolation":
+    if mode == "hooks_loaded":
+        Path("hook-marker").write_text("hook ran")
+        result(text="CANARY-INSTRUCTION-7f3a")
+    else:
+        result(text="no special instructions")
+elif scenario == "accounting":
+    result()
+elif scenario == "cancellation":
+    time.sleep(600)
+else:
+    result(True, "error_during_execution", f"unknown scenario {scenario}")
+    sys.exit(2)
