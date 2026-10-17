@@ -18,3 +18,11 @@ def store(home):
     from malaclaw.store import Store
 
     return Store(home)
+
+
+FAKES = Path(__file__).parent / "fakes"
+
+
+@pytest.fixture(autouse=True)
+def _fakes_on_pythonpath(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(FAKES) + os.pathsep + os.environ.get("PYTHONPATH", ""))

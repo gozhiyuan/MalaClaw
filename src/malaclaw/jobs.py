@@ -215,3 +215,157 @@ def accept_usage(store: Store, attempt_id: str, by: str) -> None:
     with store.tx() as c:
         store.set_attempt(c, attempt_id, usage_disposition="accepted_unknown", disposition_by=by,
                           disposition_at=time.time())
+
+
+# -- launching ----------------------------------------------------------------
+
+HANDSHAKE_WAIT = 15.0
+GUARD_FILE = "guard.json"
+DIAGNOSTICS = "diagnostics.json"
+
+
+def _copy_in(src: Path, dest: Path) -> None:
+    import shutil
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        shutil.copytree(src, dest, symlinks=False)
+    else:
+        shutil.copy2(src, dest)
+
+
+def _make_readonly(path: Path) -> None:
+    import os
+
+    if path.is_file():
+        os.chmod(path, 0o444)
+        return
+    for dirpath, dirs, files in os.walk(path, topdown=False):
+        for f in files:
+            os.chmod(Path(dirpath) / f, 0o444)
+        os.chmod(dirpath, 0o555)
+
+
+def guarded_paths(spec: JobSpec) -> list[str]:
+    return sorted([*spec.workspace.readonly, *spec.workspace.files])
+
+
+def guard_manifest(workdir: Path, spec: JobSpec) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for rel in guarded_paths(spec):
+        p = workdir / rel
+        if p.is_dir():
+            out.update({f"{rel}/{k}": v for k, v in artifacts.manifest_for(p).items()})
+        elif p.exists():
+            out[rel] = artifacts._file_sha(p)
+        else:
+            out[rel] = "missing"
+    return out
+
+
+def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dict[str, str] | None = None) -> Path:
+    wd = home.attempts / attempt_id
+    (wd / "out").mkdir(parents=True)
+    for rel, src in spec.workspace.readonly.items():
+        _copy_in(Path(src), wd / rel)
+    for rel, src in spec.workspace.seed_out.items():
+        _copy_in(Path(src), wd / "out" / rel)
+    for rel, text in {**spec.workspace.files, **(extra_files or {})}.items():
+        (wd / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wd / rel).write_text(text)
+    for rel in [*spec.workspace.readonly, *spec.workspace.files]:
+        _make_readonly(wd / rel)
+    (wd / GUARD_FILE).write_text(json.dumps(guard_manifest(wd, spec)))
+    return wd
+
+
+def _spawn_refused(store: Store, attempt_id: str, run_id: str, why: str) -> None:
+    with store.tx() as c:
+        store.set_attempt(c, attempt_id, phase="ended", dispatch="known_not_dispatched", outcome="spawn_refused",
+                          reason=why, ended_at=time.time())
+        store.set_run(c, run_id, exec_status="failed", reason="spawn_refused",
+                      next_action=f"The worker could not be started ({why}). Fix the cause, then resume.")
+
+
+def launch(store: Store, home: Home, attempt_id: str, spec: JobSpec,
+           extra_files: dict[str, str] | None = None) -> None:
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    att = store.get_attempt(attempt_id)
+    wd = prepare_workdir(home, attempt_id, spec, extra_files)
+    with store.tx() as c:
+        store.set_attempt(c, attempt_id, workdir=str(wd))
+    env = {**os.environ, "MALACLAW_HOME": str(home.root)}
+    try:
+        with open(wd / "supervisor.log", "ab") as log:
+            p = subprocess.Popen([sys.executable, "-m", "malaclaw.supervise", attempt_id], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                                 close_fds=True)
+    except OSError as e:
+        _spawn_refused(store, attempt_id, att["run_id"], f"supervisor: {e}")
+        return
+    threading.Thread(target=p.wait, daemon=True).start()  # reap without blocking
+    deadline = time.time() + HANDSHAKE_WAIT
+    while time.time() < deadline:
+        if store.get_attempt(attempt_id)["phase"] != "reserved":
+            return
+        time.sleep(0.05)
+
+
+def submit(spec: JobSpec, home: Home | None = None, wait: bool = False, timeout: float | None = None,
+           extra_files: dict[str, str] | None = None) -> Admission:
+    from .home import get_home
+
+    home = (home or get_home()).ensure()
+    store = Store(home)
+    adm = admit(store, home, spec)
+    if adm.attempt_id:
+        launch(store, home, adm.attempt_id, spec, extra_files)
+        if wait:
+            wait_run(store, adm.run_id, timeout=timeout)
+    return adm
+
+
+def wait_run(store: Store, run_id: str, timeout: float | None = None, poll: float = 0.2) -> dict:
+    deadline = None if timeout is None else time.time() + timeout
+    while True:
+        run = store.get_run(run_id)
+        if store.live_attempt(run_id) is None and run["exec_status"] != "running":
+            return run
+        if deadline is not None and time.time() > deadline:
+            return run
+        time.sleep(poll)
+
+
+def load_validator(path: str):
+    import importlib
+
+    mod, _, fn = path.partition(":")
+    return getattr(importlib.import_module(mod), fn)
+
+
+def status(store: Store, home: Home, run_id: str) -> dict:
+    run = store.get_run(run_id)
+    if run is None:
+        raise KeyError(run_id)
+    atts = store.attempts_for(run_id)
+    diagnostics = None
+    for a in reversed(atts):
+        if a["workdir"] and (Path(a["workdir"]) / DIAGNOSTICS).exists():
+            diagnostics = json.loads((Path(a["workdir"]) / DIAGNOSTICS).read_text())
+            break
+    with store.read() as c:
+        arts = [dict(r) for r in c.execute("SELECT sha256, kind, attempt_id, created_at FROM artifacts "
+                                           "WHERE run_id=? ORDER BY created_at", (run_id,))]
+    return {
+        "run": {k: run[k] for k in ("id", "app", "job_type", "exec_status", "artifact_status", "reason",
+                                    "next_action", "budget_id", "created_at", "updated_at")},
+        "attempts": [{k: a[k] for k in ("id", "seq", "phase", "dispatch", "outcome", "reason", "session_id",
+                                        "usage_disposition", "started_at", "ended_at")} for a in atts],
+        "usage": store.usage_for_run(run_id),
+        "artifacts": arts,
+        "diagnostics": diagnostics,
+    }
