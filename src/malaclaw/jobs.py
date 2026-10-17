@@ -263,9 +263,19 @@ def guard_manifest(workdir: Path, spec: JobSpec) -> dict[str, str]:
     return out
 
 
-def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dict[str, str] | None = None) -> Path:
+def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dict[str, str] | None = None,
+                    seed_dir: Path | None = None) -> Path:
+    import os
+    import shutil
+
     wd = home.attempts / attempt_id
     (wd / "out").mkdir(parents=True)
+    if seed_dir is not None:
+        shutil.copytree(seed_dir, wd / "out", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(artifacts.MANIFEST))
+        for dirpath, _dirs, files in os.walk(wd / "out"):
+            for f in files:
+                os.chmod(Path(dirpath) / f, 0o644)
     for rel, src in spec.workspace.readonly.items():
         _copy_in(Path(src), wd / rel)
     for rel, src in spec.workspace.seed_out.items():
@@ -273,7 +283,7 @@ def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dic
     for rel, text in {**spec.workspace.files, **(extra_files or {})}.items():
         (wd / rel).parent.mkdir(parents=True, exist_ok=True)
         (wd / rel).write_text(text)
-    for rel in [*spec.workspace.readonly, *spec.workspace.files]:
+    for rel in [*spec.workspace.readonly, *spec.workspace.files, *(extra_files or {})]:
         _make_readonly(wd / rel)
     (wd / GUARD_FILE).write_text(json.dumps(guard_manifest(wd, spec)))
     return wd
@@ -288,14 +298,14 @@ def _spawn_refused(store: Store, attempt_id: str, run_id: str, why: str) -> None
 
 
 def launch(store: Store, home: Home, attempt_id: str, spec: JobSpec,
-           extra_files: dict[str, str] | None = None) -> None:
+           extra_files: dict[str, str] | None = None, seed_dir: Path | None = None) -> None:
     import os
     import subprocess
     import sys
     import threading
 
     att = store.get_attempt(attempt_id)
-    wd = prepare_workdir(home, attempt_id, spec, extra_files)
+    wd = prepare_workdir(home, attempt_id, spec, extra_files, seed_dir)
     with store.tx() as c:
         store.set_attempt(c, attempt_id, workdir=str(wd))
     env = {**os.environ, "MALACLAW_HOME": str(home.root)}
@@ -351,6 +361,13 @@ def status(store: Store, home: Home, run_id: str) -> dict:
     run = store.get_run(run_id)
     if run is None:
         raise KeyError(run_id)
+    if run["exec_status"] == "completed":
+        sha = artifacts.latest(store, run_id, ("complete",))
+        if sha is None or not artifacts.verify(home, sha):
+            with store.tx() as c:
+                store.set_run(c, run_id, exec_status="blocked", reason="artifact_corrupt",
+                              next_action=f"Artifact {sha} is missing or fails its hash check; inspect it.")
+            run = store.get_run(run_id)
     atts = store.attempts_for(run_id)
     diagnostics = None
     for a in reversed(atts):
@@ -369,3 +386,140 @@ def status(store: Store, home: Home, run_id: str) -> dict:
         "artifacts": arts,
         "diagnostics": diagnostics,
     }
+
+
+# -- reconcile / cancel / resume -------------------------------------------------
+
+RESERVED_GRACE = 60.0
+
+
+def _events_usage(spec: JobSpec, workdir: str | None):
+    if not workdir:
+        return [("invocations", 1, True), ("input_tokens", 0, False), ("output_tokens", 0, False)], None
+    # The adapter marks totals unknown when no final result event was recorded.
+    report = spec.make_adapter().parse_events(Path(workdir) / "events.jsonl")
+    return report.as_usage_rows(), report.session_id
+
+
+def reconcile(store: Store, home: Home, now=time.time) -> list[str]:
+    from . import procs
+
+    touched: list[str] = []
+    with store.read() as c:
+        live = [dict(r) for r in c.execute("SELECT * FROM attempts WHERE phase!='ended'")]
+    for a in live:
+        run = store.get_run(a["run_id"])
+        spec = JobSpec.from_json(run["spec_json"])
+        if a["phase"] == "reserved":
+            if now() - a["reserved_at"] < RESERVED_GRACE:
+                continue
+            with store.tx() as c:
+                cur = c.execute("SELECT phase FROM attempts WHERE id=?", (a["id"],)).fetchone()
+                if cur["phase"] != "reserved":
+                    continue
+                store.set_attempt(c, a["id"], phase="ended", dispatch="known_not_dispatched", outcome="spawn_lost",
+                                  ended_at=now())
+                store.set_run(c, a["run_id"], exec_status="interrupted", reason="spawn_lost",
+                              next_action="The supervisor never started. Resume to try again.")
+            touched.append(a["id"])
+            continue
+        if procs.alive(a["sup_pid"], a["sup_start"]):
+            continue
+        if a["phase"] == "starting":
+            rows = [("invocations", 1, True), ("input_tokens", 0, False), ("output_tokens", 0, False)]
+            _end_lost(store, a, "uncertain", "worker_uncertain", rows, None,
+                      "The supervisor died while starting the worker; it may have run. Usage is unknown.")
+        else:
+            if procs.alive(a["worker_pid"], a["worker_start"]):
+                procs.terminate_group(a["worker_pgid"], a["worker_pid"], a["worker_start"])
+            rows, sid = _events_usage(spec, a["workdir"])
+            _end_lost(store, a, None, "worker_lost", rows, sid,
+                      "The supervisor died; the worker was stopped. Partial files may exist; resume to continue.")
+        touched.append(a["id"])
+    return touched
+
+
+def _end_lost(store: Store, a: dict, dispatch: str | None, reason: str, rows, session_id, nxt: str) -> None:
+    with store.tx() as c:
+        cur = c.execute("SELECT phase FROM attempts WHERE id=?", (a["id"],)).fetchone()
+        if cur["phase"] == "ended":
+            return
+        for kind, value, known in rows:
+            store.add_usage(c, a["id"], kind, value, known)
+        fields = dict(phase="ended", outcome="lost", reason=reason, ended_at=time.time())
+        if dispatch:
+            fields["dispatch"] = dispatch
+        if session_id:
+            fields["session_id"] = session_id
+        store.set_attempt(c, a["id"], **fields)
+        store.set_run(c, a["run_id"], exec_status="interrupted", reason=reason, next_action=nxt)
+
+
+def cancel(store: Store, home: Home, run_id: str, wait: float = 15.0) -> str:
+    from . import procs
+
+    a = store.live_attempt(run_id)
+    if a is None:
+        with store.tx() as c:
+            run = c.execute("SELECT exec_status FROM runs WHERE id=?", (run_id,)).fetchone()
+            if run and run["exec_status"] in ("queued", "blocked", "interrupted", "failed"):
+                store.set_run(c, run_id, exec_status="cancelled", reason="cancelled",
+                              next_action="Cancelled before running.")
+                return "cancelled"
+        return "nothing_to_cancel"
+    with store.tx() as c:
+        store.set_attempt(c, a["id"], cancel_requested=1)
+    if procs.alive(a["sup_pid"], a["sup_start"]):
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if store.get_attempt(a["id"])["phase"] == "ended":
+                return "cancelled"
+            time.sleep(0.1)
+        return "cancel_requested"
+    if a["phase"] == "reserved":
+        with store.tx() as c:
+            store.set_attempt(c, a["id"], phase="ended", dispatch="known_not_dispatched", outcome="cancelled",
+                              ended_at=time.time())
+            store.set_run(c, run_id, exec_status="cancelled", reason="cancelled", next_action="Cancelled.")
+        return "cancelled"
+    if a["worker_pid"] and not procs.alive(a["worker_pid"], a["worker_start"]) and procs.start_time(a["worker_pid"]):
+        # A process holds the pid but it is not our worker: never signal it.
+        with store.tx() as c:
+            store.add_usage(c, a["id"], "invocations", 1, True)
+            store.add_usage(c, a["id"], "input_tokens", 0, False)
+            store.set_attempt(c, a["id"], phase="ended", dispatch="uncertain", outcome="uncertain",
+                              reason="pid_reused", ended_at=time.time())
+            store.set_run(c, run_id, exec_status="interrupted", reason="worker_uncertain",
+                          next_action="The worker could not be identified safely; nothing was signalled.")
+        return "uncertain"
+    if a["worker_pid"]:
+        procs.terminate_group(a["worker_pgid"], a["worker_pid"], a["worker_start"])
+    run = store.get_run(run_id)
+    rows, sid = _events_usage(JobSpec.from_json(run["spec_json"]), a["workdir"])
+    with store.tx() as c:
+        for kind, value, known in rows:
+            store.add_usage(c, a["id"], kind, value, known)
+        store.set_attempt(c, a["id"], phase="ended", outcome="cancelled", ended_at=time.time())
+        store.set_run(c, run_id, exec_status="cancelled", reason="cancelled", next_action="Cancelled.")
+    return "cancelled"
+
+
+def resume(store: Store, home: Home, run_id: str, continuation_note: str | None = None,
+           budget_id: str | None = None, wait: bool = False, timeout: float | None = None) -> Admission:
+    run = store.get_run(run_id)
+    if run is None:
+        raise NotResumable(f"no such run {run_id}")
+    spec = JobSpec.from_json(run["spec_json"])
+    if budget_id is not None:
+        spec.budget_id = budget_id
+        with store.tx() as c:
+            store.set_run(c, run_id, budget_id=budget_id, spec_json=spec.to_json())
+    adm = admit(store, home, spec, run_id=run_id)
+    if adm.attempt_id:
+        sha = artifacts.latest(store, run_id, ("partial", "rejected", "complete"))
+        seed = artifacts.artifact_path(home, sha) if sha else None
+        extra = {"CONTINUE.md": continuation_note} if continuation_note else None
+        launch(store, home, adm.attempt_id, spec, extra_files=extra, seed_dir=seed)
+        if wait:
+            wait_run(store, run_id, timeout=timeout)
+    return adm
