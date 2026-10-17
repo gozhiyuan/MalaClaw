@@ -149,3 +149,15 @@ def test_supervisor_crash_before_dispatch_releases(store, home):
     make_attempt(store, run_id, "att-crash2", phase="starting", workdir=str(wd))
     Supervisor("att-crash2").crash()
     assert store.get_attempt("att-crash2")["dispatch"] == "known_not_dispatched"
+
+
+def test_seeded_out_files_are_writable(store, home, tmp_path):
+    seed = tmp_path / "seed"
+    (seed / "sub").mkdir(parents=True)
+    (seed / "sub" / "m.md").write_text("x")
+    os.chmod(seed / "sub" / "m.md", 0o444)
+    s = spec()
+    s.workspace.seed_out = {"draft": str(seed)}
+    adm = jobs.admit(store, home, s)
+    wd = jobs.prepare_workdir(home, adm.attempt_id, s)
+    assert os.access(wd / "out" / "draft" / "sub" / "m.md", os.W_OK)

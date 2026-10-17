@@ -273,13 +273,15 @@ def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dic
     if seed_dir is not None:
         shutil.copytree(seed_dir, wd / "out", dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns(artifacts.MANIFEST))
-        for dirpath, _dirs, files in os.walk(wd / "out"):
-            for f in files:
-                os.chmod(Path(dirpath) / f, 0o644)
     for rel, src in spec.workspace.readonly.items():
         _copy_in(Path(src), wd / rel)
     for rel, src in spec.workspace.seed_out.items():
         _copy_in(Path(src), wd / "out" / rel)
+    # Seeds often come from read-only artifacts; the worker must be able to edit its own output.
+    for dirpath, dirs, files in os.walk(wd / "out"):
+        os.chmod(dirpath, 0o755)
+        for f in files:
+            os.chmod(Path(dirpath) / f, 0o644)
     for rel, text in {**spec.workspace.files, **(extra_files or {})}.items():
         (wd / rel).parent.mkdir(parents=True, exist_ok=True)
         (wd / rel).write_text(text)
