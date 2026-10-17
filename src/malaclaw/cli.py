@@ -1,0 +1,133 @@
+"""`malaclaw` command line. Every command reconciles stale attempts first."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from . import artifacts, jobs, qualify
+from .adapters import get_adapter
+from .home import get_home
+from .store import Store
+
+EXIT = {"completed": 0, "running": 0, "queued": 3, "blocked": 3, "cancelled": 0, "interrupted": 4, "failed": 4}
+
+
+def _fmt_usage(usage: dict) -> str:
+    parts = []
+    for k in ("invocations", "turns", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+              "active_seconds"):
+        if k in usage:
+            u = usage[k]
+            parts.append(f"{k}={u['value']}{'' if u['known'] else ' (unknown)'}")
+    return ", ".join(parts) or "none recorded"
+
+
+def _print_status(st: dict) -> None:
+    r = st["run"]
+    print(f"{r['id']}  {r['job_type']}  {r['exec_status']}  artifacts={r['artifact_status']}"
+          + (f"  reason={r['reason']}" if r["reason"] else ""))
+    if r["next_action"]:
+        print(f"  next: {r['next_action']}")
+    print(f"  usage: {_fmt_usage(st['usage'])}")
+    for a in st["attempts"]:
+        print(f"  attempt {a['id']} #{a['seq']} {a['phase']} dispatch={a['dispatch']} outcome={a['outcome']}")
+    if st["diagnostics"] and st["diagnostics"].get("problems"):
+        print("  problems:")
+        for p in st["diagnostics"]["problems"]:
+            print(f"    - {p}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="malaclaw")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("run"); p.add_argument("--spec", required=True); p.add_argument("--wait", action="store_true")
+    p = sub.add_parser("status"); p.add_argument("run", nargs="?"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("cancel"); p.add_argument("run")
+    p = sub.add_parser("resume"); p.add_argument("run"); p.add_argument("--note"); p.add_argument("--budget")
+    p.add_argument("--wait", action="store_true")
+    p = sub.add_parser("artifacts"); p.add_argument("run")
+    p = sub.add_parser("accept-usage"); p.add_argument("attempt"); p.add_argument("--by", required=True)
+    p = sub.add_parser("qualify"); p.add_argument("--live", action="store_true")
+    p.add_argument("--adapter", default="claude_code"); p.add_argument("--executable", default="claude")
+    p.add_argument("--model")
+    sub.add_parser("reconcile")
+    p = sub.add_parser("budget"); bsub = p.add_subparsers(dest="bcmd", required=True)
+    b = bsub.add_parser("create"); b.add_argument("--tokens", type=int); b.add_argument("--invocations", type=int)
+    b.add_argument("--wall", type=int)
+    args = ap.parse_args(argv)
+
+    home = get_home().ensure()
+    store = Store(home)
+    jobs.reconcile(store, home)
+
+    if args.cmd == "run":
+        spec = jobs.JobSpec.from_json(Path(args.spec).read_text())
+        adm = jobs.submit(spec, home=home, wait=args.wait)
+        run = store.get_run(adm.run_id)
+        print(f"{adm.run_id} {run['exec_status']}" + (" (reused)" if adm.reused else ""))
+        return EXIT.get(run["exec_status"], 4)
+    if args.cmd == "status":
+        if not args.run:
+            runs = store.list_runs()
+            if not runs:
+                print("no runs")
+            for r in runs:
+                print(f"{r['id']}  {r['app']}/{r['job_type']}  {r['exec_status']}  {r['artifact_status']}"
+                      f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['created_at']))}")
+            return 0
+        st = jobs.status(store, home, args.run)
+        print(json.dumps(st, indent=1, default=str)) if args.json else _print_status(st)
+        return 0
+    if args.cmd == "cancel":
+        print(jobs.cancel(store, home, args.run))
+        return 0
+    if args.cmd == "resume":
+        try:
+            adm = jobs.resume(store, home, args.run, continuation_note=args.note, budget_id=args.budget,
+                              wait=args.wait)
+        except (jobs.AlreadyActive, jobs.NotResumable) as e:
+            print(f"refused: {type(e).__name__}: {e}", file=sys.stderr)
+            return 3
+        run = store.get_run(args.run)
+        print(f"{args.run} {run['exec_status']}" + (f" ({run['reason']})" if run["reason"] else ""))
+        return EXIT.get(run["exec_status"], 4)
+    if args.cmd == "artifacts":
+        with store.read() as c:
+            rows = c.execute("SELECT sha256, kind, attempt_id, created_at FROM artifacts WHERE run_id=? "
+                             "ORDER BY created_at", (args.run,)).fetchall()
+        for r in rows:
+            ok = artifacts.verify(home, r["sha256"])
+            print(f"{r['kind']:9} {r['sha256']} {'ok' if ok else 'CORRUPT'} {artifacts.artifact_path(home, r['sha256'])}")
+        return 0
+    if args.cmd == "accept-usage":
+        jobs.accept_usage(store, args.attempt, args.by)
+        print(f"{args.attempt}: unknown usage accepted by {args.by} (still recorded as unknown)")
+        return 0
+    if args.cmd == "qualify":
+        if not args.live:
+            print("qualify makes live model calls; pass --live to confirm.", file=sys.stderr)
+            return 2
+        adapter = get_adapter(args.adapter, {"executable": args.executable, "model": args.model})
+        rec = qualify.qualify_live(home, adapter)
+        for name, pr in rec["probes"].items():
+            print(f"{'PASS' if pr['pass'] else 'FAIL'}  {name}: {pr['evidence']}")
+        print(f"status: {rec['status']}")
+        return 0 if rec["status"] == "supported" else 3
+    if args.cmd == "reconcile":
+        touched = jobs.reconcile(store, home)
+        orphans = artifacts.scan_orphans(store, home)
+        print(f"reconciled {len(touched)} attempt(s); orphans={len(orphans['orphans'])}"
+              f" stale_tmp={len(orphans['stale_tmp'])}")
+        return 0
+    if args.cmd == "budget":
+        print(store.create_budget(args.tokens, args.invocations, args.wall))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
