@@ -43,20 +43,28 @@ n_tool = [0]
 
 
 def tool(name, inp, denied, content="ok"):
+    if denied and mode == "unrelated_error":
+        content = "File does not exist."  # an error, but not a permission refusal
     n_tool[0] += 1
     tid = f"toolu_{n_tool[0]}"
     emit({"type": "assistant", "session_id": sid, "message": {"id": f"msg_{n_tool[0]}", "role": "assistant",
           "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}], "usage": usage}})
     emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": tid, "is_error": denied,
-         "content": "Permission to use %s has been denied." % name if denied else content}]}})
+         "content": content if (not denied or mode == "unrelated_error")
+                    else "Permission to use %s has been denied." % name}]}})
 
 
 def result(is_error=False, subtype="success", text="done"):
-    emit({"type": "result", "subtype": subtype, "is_error": is_error, "duration_ms": 1200, "num_turns": 3,
+    ev = {"type": "result", "subtype": subtype, "is_error": is_error, "duration_ms": 1200, "num_turns": 3,
           "result": text, "session_id": sid, "total_cost_usd": 0.01,
           "usage": {"input_tokens": 300, "output_tokens": 60, "cache_read_input_tokens": 15,
-                    "cache_creation_input_tokens": 21}})
+                    "cache_creation_input_tokens": 21}}
+    if mode == "no_usage":
+        ev.pop("usage")
+    elif mode == "partial_usage":
+        ev["usage"] = {"output_tokens": 60}
+    emit(ev)
 
 
 def writes():

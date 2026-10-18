@@ -103,7 +103,7 @@ RESUMABLE = {("interrupted", None), ("failed", None), ("blocked", "provider_quot
 NEXT_ACTIONS = {
     "capacity": "Wait for a running job to finish, then run `malaclaw resume {run}`.",
     "budget_serialised": "Another job in this budget is running; resume after it ends.",
-    "budget_exhausted": "The budget is exhausted. Create a new budget explicitly and resume with it.",
+    "budget_exhausted": "The budget's {detail} is exhausted. Create a new budget explicitly and resume with it.",
     "unknown_usage": "Attempts {ids} have unknown usage. Inspect them, then `malaclaw accept-usage <attempt> --by NAME`.",
     "adapter_unqualified": "Run `malaclaw qualify --live` for this adapter configuration ({why}).",
 }
@@ -200,6 +200,7 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
         if n_live >= home.max_workers():
             _hold(store, c, run_id, "queued", "capacity")
             return Admission(run_id, None, "queued", "capacity")
+        wall_cap = None
         if spec.budget_id:
             st = _budget_state(c, spec.budget_id)
             b = st["budget"]
@@ -207,15 +208,22 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
                 _hold(store, c, run_id, "blocked", "unknown_usage", ids=", ".join(st["unknown"]))
                 return Admission(run_id, None, "blocked", "unknown_usage")
             if b["invocation_limit"] is not None and st["charge"] >= b["invocation_limit"]:
-                _hold(store, c, run_id, "blocked", "budget_exhausted")
+                _hold(store, c, run_id, "blocked", "budget_exhausted", detail="invocation limit")
                 return Admission(run_id, None, "blocked", "budget_exhausted")
             if b["token_limit"] is not None:
                 if st["live"]:
                     _hold(store, c, run_id, "queued", "budget_serialised")
                     return Admission(run_id, None, "queued", "budget_serialised")
                 if st["tokens"] >= b["token_limit"]:
-                    _hold(store, c, run_id, "blocked", "budget_exhausted")
+                    _hold(store, c, run_id, "blocked", "budget_exhausted", detail="token limit (soft: one "
+                          "in-flight invocation may overshoot)")
                     return Admission(run_id, None, "blocked", "budget_exhausted")
+            if b["wall_seconds_limit"] is not None:
+                remaining = b["wall_seconds_limit"] - st["active_seconds"]
+                if remaining <= 0:
+                    _hold(store, c, run_id, "blocked", "budget_exhausted", detail="wall-time limit")
+                    return Admission(run_id, None, "blocked", "budget_exhausted")
+                wall_cap = remaining
         ok, why = qualification_ok(home, adapter)
         if not ok:
             _hold(store, c, run_id, "blocked", "adapter_unqualified", why=why)
@@ -226,7 +234,8 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
         attempt_id = new_id("att")
         c.execute("INSERT INTO attempts(id, run_id, seq, fence, phase, dispatch, deadline_at, adapter_id,"
                   " adapter_config_sha, reserved_at, updated_at, budget_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (attempt_id, run_id, seq, fence, "reserved", "none", t + spec.limits.wall_seconds,
+                  (attempt_id, run_id, seq, fence, "reserved", "none",
+                   t + min(spec.limits.wall_seconds, wall_cap if wall_cap is not None else spec.limits.wall_seconds),
                    adapter.id, adapter.config_sha(), t, t, spec.budget_id))
         store.set_run(c, run_id, current_fence=fence, exec_status="running", reason=None, next_action=None)
         return Admission(run_id, attempt_id, "running", None)

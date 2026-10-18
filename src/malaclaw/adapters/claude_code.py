@@ -34,8 +34,15 @@ class ClaudeCodeAdapter:
         self.executable = executable
         self.model = model
 
-    def resolved_path(self) -> str | None:
+    def _guard(self) -> str | None:
         found = shutil.which(self.executable)
+        if found and os.environ.get("MALACLAW_FORBID_REAL_CLAUDE") and os.path.basename(found) == "claude":
+            raise RuntimeError(f"refusing to use the real claude executable ({found}) while "
+                               "MALACLAW_FORBID_REAL_CLAUDE is set (tests must use a fake)")
+        return found
+
+    def resolved_path(self) -> str | None:
+        found = self._guard()
         return os.path.realpath(found) if found else None
 
     def executable_identity(self) -> dict:
@@ -54,14 +61,17 @@ class ClaudeCodeAdapter:
         return {"path": path, "sha256": h.hexdigest(), "version": version}
 
     def config_sha(self) -> str:
+        from .. import qualify
         from . import claude_code as mod  # read the module-level template at call time
 
         return canonical_sha({"identity": self.executable_identity(), "template": mod.ARG_TEMPLATE,
-                              "adapter_version": ADAPTER_VERSION, "model": self.model})
+                              "adapter_version": ADAPTER_VERSION, "model": self.model,
+                              "qualification_policy": qualify.POLICY_VERSION})
 
     def build_command(self, workdir: Path, prompt: str, model: str | None) -> list[str]:
         from . import claude_code as mod
 
+        self._guard()
         cmd = [self.executable, "-p", prompt, *mod.ARG_TEMPLATE]
         model = model or self.model
         if model:
@@ -98,9 +108,16 @@ class ClaudeCodeAdapter:
             elif e.get("type") == "result":
                 result = e
         if result is not None:
-            u = result.get("usage") or {}
+            u = result.get("usage")
+            # Known only when the provider reported the counters we account for; never infer zero.
+            complete = isinstance(u, dict) and all(isinstance(u.get(k), int) for k in ("input_tokens", "output_tokens"))
+            u = u if isinstance(u, dict) else {}
+            if not complete:
+                tot = {k: sum(m.get(k, 0) for m in per_message.values()) for k in
+                       ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
+                u = {k: u.get(k, tot[k]) for k in tot}
             return UsageReport(
-                known=True, turns=result.get("num_turns"), input_tokens=u.get("input_tokens", 0),
+                known=complete, turns=result.get("num_turns"), input_tokens=u.get("input_tokens", 0),
                 output_tokens=u.get("output_tokens", 0), cache_read_tokens=u.get("cache_read_input_tokens", 0),
                 cache_write_tokens=u.get("cache_creation_input_tokens", 0), session_id=session_id,
                 is_error=bool(result.get("is_error")),

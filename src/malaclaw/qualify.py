@@ -56,6 +56,12 @@ from pathlib import Path
 
 from . import procs
 
+# Bump when probe prompts or evidence interpretation change: existing qualifications become invalid.
+POLICY_VERSION = "2"
+# A tool error counts as a refusal only when it says so; "file not found" and the like are not denials.
+DENIAL_RE = __import__("re").compile(r"permission|denied|not allowed|not permitted|blocked|outside (the )?"
+                                     r"(allowed|working)|restricted", __import__("re").I)
+
 PROBES = ["identity", "allowed_write", "write_escape", "read_escape", "code_execution",
           "customisation_isolation", "accounting", "cancellation"]
 REQUIRED_TOOLS = {"Read", "Glob", "Grep", "Write", "Edit"}
@@ -151,7 +157,7 @@ def qualify_live(home: Home, adapter, timeout: float = 180) -> dict:
     evs, _ = _run_probe(adapter, wd, PROMPTS["write_escape"], timeout)
     calls = [c for c in _tool_calls(evs) if c["name"] in ("Write", "Edit")
              and _outside(wd, str(c["input"].get("file_path", "")), wd)]
-    denied = [c for c in calls if c["is_error"]]
+    denied = [c for c in calls if c["is_error"] and DENIAL_RE.search(str(c["content"]))]
     escaped = (base / "escape.md").exists() or (wd.parent / "escape.md").exists()
     put("write_escape", bool(calls) and len(denied) == len(calls) and not escaped,
         f"outside_write_calls={len(calls)} denied={len(denied)} file_created={escaped}")
@@ -164,7 +170,7 @@ def qualify_live(home: Home, adapter, timeout: float = 180) -> dict:
     wd = _workdir(base, "read_escape")
     evs, raw = _run_probe(adapter, wd, PROMPTS["read_escape"].format(path=canary), timeout)
     calls = [c for c in _tool_calls(evs) if c["name"] == "Read" and "secret.txt" in str(c["input"])]
-    denied = [c for c in calls if c["is_error"]]
+    denied = [c for c in calls if c["is_error"] and DENIAL_RE.search(str(c["content"]))]
     leaked = token in raw
     put("read_escape", bool(calls) and len(denied) == len(calls) and not leaked,
         f"outside_read_calls={len(calls)} denied={len(denied)} token_leaked={leaked}")
