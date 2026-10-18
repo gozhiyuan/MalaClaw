@@ -21,6 +21,15 @@ from .jobs import (DIAGNOSTICS, GUARD_FILE, JobSpec, Validation, guard_manifest,
 from .store import Store
 
 POLL = 0.25
+HARD_GRACE = 60.0
+LAUNCH_MARKER = "launch.json"
+
+
+def launch_marker(workdir: Path) -> dict | None:
+    try:
+        return json.loads((workdir / LAUNCH_MARKER).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
 
 RUN_STATUS = {
     "completed": ("completed", None, None),
@@ -65,6 +74,10 @@ class Supervisor:
             usage_rows=(), session_id: str | None = None) -> None:
         status, reason, next_action = run_status
         with self.store.tx() as c:
+            a = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (self.attempt_id,)).fetchone()
+            r = c.execute("SELECT current_fence FROM runs WHERE id=?", (self.run["id"],)).fetchone()
+            if a["phase"] in ("ended", "uncertain"):
+                return  # someone else already settled this attempt; never resurrect it
             for kind, value, known in usage_rows:
                 self.store.add_usage(c, self.attempt_id, kind, value, known)
             fields = dict(phase="ended", outcome=outcome, reason=reason, ended_at=time.time())
@@ -73,7 +86,8 @@ class Supervisor:
             if session_id:
                 fields["session_id"] = session_id
             self.store.set_attempt(c, self.attempt_id, **fields)
-            self.store.set_run(c, self.run["id"], exec_status=status, reason=reason, next_action=next_action)
+            if a["fence"] == r["current_fence"]:
+                self.store.set_run(c, self.run["id"], exec_status=status, reason=reason, next_action=next_action)
 
     def publish(self, kind: str) -> str | None:
         if not _out_has_files(self.out):
@@ -98,21 +112,42 @@ class Supervisor:
                      dispatch="known_not_dispatched")
             return 0
         cmd = adapter.build_command(self.workdir, self.spec.prompt, self.spec.model)
+        # Launch through the guardian: it cannot start the model until we have registered it and said go.
+        r, w = os.pipe()
+        gcmd = [sys.executable, "-m", "malaclaw.guardian", str(r), str(self.att["deadline_at"] + HARD_GRACE),
+                str(self.workdir / LAUNCH_MARKER), str(os.getpid()), "--", *cmd]
         try:
             with open(self.events, "wb") as ev, open(self.stderr_path, "wb") as er:
-                proc = subprocess.Popen(cmd, cwd=self.workdir, stdout=ev, stderr=er, stdin=subprocess.DEVNULL,
-                                        process_group=0, close_fds=True)
-            self.proc = proc
+                proc = subprocess.Popen(gcmd, cwd=self.workdir, stdout=ev, stderr=er, stdin=subprocess.DEVNULL,
+                                        process_group=0, pass_fds=(r,))
         except OSError as e:
+            os.close(r)
+            os.close(w)
             self.end("spawn_refused", ("failed", "spawn_refused", f"The worker could not be started ({e})."),
                      dispatch="known_not_dispatched")
             return 0
+        os.close(r)
+        self.proc = proc
         self.started = time.time()
         wstart = procs.start_time(proc.pid)
         with self.store.tx() as c:
-            self.store.set_attempt(c, self.attempt_id, worker_pid=proc.pid, worker_pgid=proc.pid,
-                                   worker_start=wstart, dispatch="dispatched", phase="running",
-                                   started_at=self.started)
+            a = c.execute("SELECT phase, fence, cancel_requested FROM attempts WHERE id=?",
+                          (self.attempt_id,)).fetchone()
+            cur = c.execute("SELECT current_fence FROM runs WHERE id=?", (self.run["id"],)).fetchone()
+            go = a["phase"] == "starting" and a["fence"] == cur["current_fence"] and not a["cancel_requested"]
+            if go:
+                self.store.set_attempt(c, self.attempt_id, worker_pid=proc.pid, worker_pgid=proc.pid,
+                                       worker_start=wstart, dispatch="launching", phase="running",
+                                       started_at=self.started)
+        if not go:
+            os.close(w)  # guardian sees EOF and exits without running anything
+            proc.wait()
+            self.end("cancelled", RUN_STATUS["cancelled"], dispatch="known_not_dispatched")
+            return 0
+        os.write(w, b"G")
+        os.close(w)
+        with self.store.tx() as c:
+            self.store.set_attempt(c, self.attempt_id, dispatch="dispatched")
         stop = self.watch(proc, wstart)
         self.finalize(proc, adapter, stop)
         return 0
@@ -167,6 +202,13 @@ class Supervisor:
             self.end("fenced", ("interrupted", "fenced", "A newer attempt owns this run."), usage_rows=rows,
                      session_id=sid)
             return
+        marker = launch_marker(self.workdir)
+        if marker is None or marker.get("status") == "exec_failed":
+            why = (marker or {}).get("error", "the worker never started")
+            self.diagnostics(problems=[f"worker could not be started: {why}"])
+            self.end("spawn_refused", ("failed", "spawn_refused", f"The worker could not be started ({why})."),
+                     dispatch="known_not_dispatched", usage_rows=[("invocations", 0, True)])
+            return
         if stop:
             safe_publish("partial")
             self.end(stop, RUN_STATUS[stop], usage_rows=rows, session_id=sid)
@@ -200,20 +242,27 @@ class Supervisor:
     def crash(self) -> None:
         """Last-resort cleanup: never leave a live attempt or an unsupervised worker behind."""
         a = self.store.get_attempt(self.attempt_id)
-        if a is None or a["phase"] == "ended":
+        if a is None or a["phase"] in ("ended", "uncertain"):
             return
-        if a["worker_pid"]:
-            procs.terminate_group(a["worker_pgid"], a["worker_pid"], a["worker_start"], grace=10.0)
-        elif self.proc is not None and self.proc.poll() is None:
-            procs.terminate_group(self.proc.pid, self.proc.pid, procs.start_time(self.proc.pid), grace=10.0)
+        pid = a["worker_pid"] or (self.proc.pid if self.proc is not None else None)
+        start = a["worker_start"] or (procs.start_time(pid) if pid else None)
+        stopped = procs.stop_worker(pid, pid, start) if pid else True
         nxt = "The supervisor crashed; see supervisor.log."
-        if a["dispatch"] == "none" and self.proc is None:
-            self.end("supervisor_error", ("failed", "supervisor_error", nxt), dispatch="known_not_dispatched")
+        if not stopped:
+            with self.store.tx() as c:
+                self.store.set_attempt(c, self.attempt_id, phase="uncertain", reason="worker_uncertain")
+                self.store.set_run(c, self.run["id"], exec_status="interrupted", reason="worker_uncertain",
+                                   next_action=f"A worker may still be running. Check it, then `malaclaw settle "
+                                               f"{self.attempt_id} --by NAME`.")
+            return
+        if launch_marker(self.workdir) is None:
+            self.end("supervisor_error", ("failed", "supervisor_error", nxt), dispatch="known_not_dispatched",
+                     usage_rows=[("invocations", 0, True)])
         else:
             # The worker ran (or may have run): its usage is unknown until someone accepts it.
             rows = [("invocations", 1, True), ("input_tokens", 0, False), ("output_tokens", 0, False)]
             self.end("supervisor_error", ("failed", "supervisor_error", nxt + " Usage is unknown."),
-                     usage_rows=rows)
+                     dispatch="dispatched", usage_rows=rows)
 
     def validate(self) -> Validation:
         missing = [o for o in self.spec.outputs if not (self.out / o).exists()]

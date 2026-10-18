@@ -48,3 +48,14 @@ def test_accept_usage(home, store, capsys):
     make_attempt(store, run, "a9", phase="ended")
     assert main(["accept-usage", "a9", "--by", "me"]) == 0
     assert store.get_attempt("a9")["usage_disposition"] == "accepted_unknown"
+
+
+def test_settle_command(home, store, capsys):
+    from helpers import make_attempt, make_run
+
+    run = make_run(store, "r10")
+    make_attempt(store, run, "a10", phase="uncertain", dispatch="dispatched", worker_pid=99999999,
+                 worker_pgid=99999999, worker_start="x")
+    assert main(["settle", "a10", "--by", "me"]) == 0
+    assert "settled" in capsys.readouterr().out
+    assert store.get_attempt("a10")["phase"] == "ended"

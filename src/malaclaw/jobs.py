@@ -393,14 +393,58 @@ def status(store: Store, home: Home, run_id: str) -> dict:
 # -- reconcile / cancel / resume -------------------------------------------------
 
 RESERVED_GRACE = 60.0
+UNKNOWN_ROWS = [("invocations", 1, True), ("input_tokens", 0, False), ("output_tokens", 0, False)]
+NOT_DISPATCHED_ROWS = [("invocations", 0, True)]
 
 
 def _events_usage(spec: JobSpec, workdir: str | None):
     if not workdir:
-        return [("invocations", 1, True), ("input_tokens", 0, False), ("output_tokens", 0, False)], None
+        return UNKNOWN_ROWS, None
     # The adapter marks totals unknown when no final result event was recorded.
     report = spec.make_adapter().parse_events(Path(workdir) / "events.jsonl")
     return report.as_usage_rows(), report.session_id
+
+
+def _launched(a: dict) -> bool:
+    from .supervise import launch_marker
+
+    if not a["workdir"]:
+        return True  # no launch record at all: assume the worker may have run
+    m = launch_marker(Path(a["workdir"]))
+    return m is not None and m.get("status") != "exec_failed"
+
+
+def _close_attempt(store: Store, a: dict, outcome: str, run_status: str, reason: str, nxt: str,
+                   launched: bool | None = None) -> None:
+    """End an attempt whose worker is known to be stopped, deciding dispatch from the launch marker."""
+    run = store.get_run(a["run_id"])
+    spec = JobSpec.from_json(run["spec_json"])
+    if launched if launched is not None else _launched(a):
+        rows, sid, dispatch = *_events_usage(spec, a["workdir"]), "dispatched"
+    else:
+        rows, sid, dispatch = NOT_DISPATCHED_ROWS, None, "known_not_dispatched"
+    with store.tx() as c:
+        cur = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (a["id"],)).fetchone()
+        if cur["phase"] == "ended":
+            return
+        for kind, value, known in rows:
+            store.add_usage(c, a["id"], kind, value, known)
+        fields = dict(phase="ended", outcome=outcome, reason=reason, dispatch=dispatch, ended_at=time.time())
+        if sid:
+            fields["session_id"] = sid
+        store.set_attempt(c, a["id"], **fields)
+        r = c.execute("SELECT current_fence FROM runs WHERE id=?", (a["run_id"],)).fetchone()
+        if cur["fence"] == r["current_fence"]:
+            store.set_run(c, a["run_id"], exec_status=run_status, reason=reason, next_action=nxt)
+
+
+def _mark_uncertain(store: Store, a: dict) -> None:
+    with store.tx() as c:
+        store.set_attempt(c, a["id"], phase="uncertain", reason="worker_uncertain")
+        store.set_run(c, a["run_id"], exec_status="interrupted", reason="worker_uncertain",
+                      next_action=f"A worker of attempt {a['id']} may still be running and could not be stopped. "
+                                  f"Stop it, then `malaclaw settle {a['id']} --by NAME`. Accepting usage does "
+                                  "not settle a worker.")
 
 
 def reconcile(store: Store, home: Home, now=time.time) -> list[str]:
@@ -408,53 +452,37 @@ def reconcile(store: Store, home: Home, now=time.time) -> list[str]:
 
     touched: list[str] = []
     with store.read() as c:
-        live = [dict(r) for r in c.execute("SELECT * FROM attempts WHERE phase!='ended'")]
+        live = [dict(r) for r in c.execute("SELECT * FROM attempts WHERE phase NOT IN ('ended','uncertain')")]
     for a in live:
-        run = store.get_run(a["run_id"])
-        spec = JobSpec.from_json(run["spec_json"])
         if a["phase"] == "reserved":
             if now() - a["reserved_at"] < RESERVED_GRACE:
                 continue
             with store.tx() as c:
-                cur = c.execute("SELECT phase FROM attempts WHERE id=?", (a["id"],)).fetchone()
+                cur = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (a["id"],)).fetchone()
                 if cur["phase"] != "reserved":
                     continue
                 store.set_attempt(c, a["id"], phase="ended", dispatch="known_not_dispatched", outcome="spawn_lost",
                                   ended_at=now())
-                store.set_run(c, a["run_id"], exec_status="interrupted", reason="spawn_lost",
-                              next_action="The supervisor never started. Resume to try again.")
+                r = c.execute("SELECT current_fence FROM runs WHERE id=?", (a["run_id"],)).fetchone()
+                if cur["fence"] == r["current_fence"]:
+                    store.set_run(c, a["run_id"], exec_status="interrupted", reason="spawn_lost",
+                                  next_action="The supervisor never started. Resume to try again.")
             touched.append(a["id"])
             continue
         if procs.alive(a["sup_pid"], a["sup_start"]):
             continue
         if a["phase"] == "starting":
-            rows = [("invocations", 1, True), ("input_tokens", 0, False), ("output_tokens", 0, False)]
-            _end_lost(store, a, "uncertain", "worker_uncertain", rows, None,
-                      "The supervisor died while starting the worker; it may have run. Usage is unknown.")
+            # No "go" is ever sent before registration, so nothing can have been dispatched.
+            _close_attempt(store, a, "spawn_lost", "interrupted", "spawn_lost",
+                           "The supervisor died before starting the worker; nothing ran. Resume to try again.",
+                           launched=False)
+        elif not procs.stop_worker(a["worker_pgid"], a["worker_pid"], a["worker_start"]):
+            _mark_uncertain(store, a)
         else:
-            if procs.alive(a["worker_pid"], a["worker_start"]):
-                procs.terminate_group(a["worker_pgid"], a["worker_pid"], a["worker_start"])
-            rows, sid = _events_usage(spec, a["workdir"])
-            _end_lost(store, a, None, "worker_lost", rows, sid,
-                      "The supervisor died; the worker was stopped. Partial files may exist; resume to continue.")
+            _close_attempt(store, a, "lost", "interrupted", "worker_lost",
+                           "The supervisor died; the worker was stopped. Partial files may exist; resume to continue.")
         touched.append(a["id"])
     return touched
-
-
-def _end_lost(store: Store, a: dict, dispatch: str | None, reason: str, rows, session_id, nxt: str) -> None:
-    with store.tx() as c:
-        cur = c.execute("SELECT phase FROM attempts WHERE id=?", (a["id"],)).fetchone()
-        if cur["phase"] == "ended":
-            return
-        for kind, value, known in rows:
-            store.add_usage(c, a["id"], kind, value, known)
-        fields = dict(phase="ended", outcome="lost", reason=reason, ended_at=time.time())
-        if dispatch:
-            fields["dispatch"] = dispatch
-        if session_id:
-            fields["session_id"] = session_id
-        store.set_attempt(c, a["id"], **fields)
-        store.set_run(c, a["run_id"], exec_status="interrupted", reason=reason, next_action=nxt)
 
 
 def cancel(store: Store, home: Home, run_id: str, wait: float = 15.0) -> str:
@@ -469,6 +497,8 @@ def cancel(store: Store, home: Home, run_id: str, wait: float = 15.0) -> str:
                               next_action="Cancelled before running.")
                 return "cancelled"
         return "nothing_to_cancel"
+    if a["phase"] == "uncertain":
+        return "uncertain"
     with store.tx() as c:
         store.set_attempt(c, a["id"], cancel_requested=1)
     if procs.alive(a["sup_pid"], a["sup_start"]):
@@ -478,32 +508,41 @@ def cancel(store: Store, home: Home, run_id: str, wait: float = 15.0) -> str:
                 return "cancelled"
             time.sleep(0.1)
         return "cancel_requested"
-    if a["phase"] == "reserved":
-        with store.tx() as c:
-            store.set_attempt(c, a["id"], phase="ended", dispatch="known_not_dispatched", outcome="cancelled",
-                              ended_at=time.time())
-            store.set_run(c, run_id, exec_status="cancelled", reason="cancelled", next_action="Cancelled.")
+    if a["phase"] in ("reserved", "starting"):
+        _close_attempt(store, a, "cancelled", "cancelled", "cancelled", "Cancelled before the worker started.",
+                       launched=False)
         return "cancelled"
-    if a["worker_pid"] and not procs.alive(a["worker_pid"], a["worker_start"]) and procs.start_time(a["worker_pid"]):
-        # A process holds the pid but it is not our worker: never signal it.
-        with store.tx() as c:
-            store.add_usage(c, a["id"], "invocations", 1, True)
-            store.add_usage(c, a["id"], "input_tokens", 0, False)
-            store.set_attempt(c, a["id"], phase="ended", dispatch="uncertain", outcome="uncertain",
-                              reason="pid_reused", ended_at=time.time())
-            store.set_run(c, run_id, exec_status="interrupted", reason="worker_uncertain",
-                          next_action="The worker could not be identified safely; nothing was signalled.")
+    if not procs.stop_worker(a["worker_pgid"], a["worker_pid"], a["worker_start"]):
+        _mark_uncertain(store, a)
         return "uncertain"
-    if a["worker_pid"]:
-        procs.terminate_group(a["worker_pgid"], a["worker_pid"], a["worker_start"])
-    run = store.get_run(run_id)
-    rows, sid = _events_usage(JobSpec.from_json(run["spec_json"]), a["workdir"])
-    with store.tx() as c:
-        for kind, value, known in rows:
-            store.add_usage(c, a["id"], kind, value, known)
-        store.set_attempt(c, a["id"], phase="ended", outcome="cancelled", ended_at=time.time())
-        store.set_run(c, run_id, exec_status="cancelled", reason="cancelled", next_action="Cancelled.")
+    _close_attempt(store, a, "cancelled", "cancelled", "cancelled", "Cancelled.")
     return "cancelled"
+
+
+def settle(store: Store, home: Home, attempt_id: str, by: str) -> str:
+    """Explicitly settle an uncertain worker after confirming nothing of it is still running."""
+    from . import procs
+
+    a = store.get_attempt(attempt_id)
+    if a is None:
+        raise KeyError(attempt_id)
+    if a["phase"] == "ended":
+        return "already_settled"
+    if a["phase"] != "uncertain":
+        return "not_uncertain"
+    if not procs.stop_worker(a["worker_pgid"], a["worker_pid"], a["worker_start"]):
+        return "still_running"
+    with store.tx() as c:
+        cur = c.execute("SELECT phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+        if cur["phase"] != "uncertain":
+            return "already_settled"
+        store.add_usage(c, attempt_id, "invocations", 1, True)
+        store.add_usage(c, attempt_id, "input_tokens", 0, False)
+        store.set_attempt(c, attempt_id, phase="ended", outcome="settled", reason="worker_settled",
+                          ended_at=time.time(), disposition_by=by)
+        store.set_run(c, a["run_id"], exec_status="interrupted", reason="worker_settled",
+                      next_action="The uncertain worker was settled. Resume explicitly to continue.")
+    return "settled"
 
 
 def resume(store: Store, home: Home, run_id: str, continuation_note: str | None = None,

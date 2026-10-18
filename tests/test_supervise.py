@@ -128,6 +128,7 @@ def test_supervisor_crash_kills_worker_and_marks_usage_unknown(store, home):
     w = subprocess.Popen(["sleep", "60"], start_new_session=True)
     wd = home.attempts / "att-crash"
     (wd / "out").mkdir(parents=True)
+    (wd / "launch.json").write_text('{"status": "started"}')
     make_attempt(store, run_id, "att-crash", phase="running", dispatch="dispatched", workdir=str(wd),
                  worker_pid=w.pid, worker_pgid=w.pid, worker_start=procs.start_time(w.pid))
     Supervisor("att-crash").crash()

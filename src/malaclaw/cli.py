@@ -51,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wait", action="store_true")
     p = sub.add_parser("artifacts"); p.add_argument("run")
     p = sub.add_parser("accept-usage"); p.add_argument("attempt"); p.add_argument("--by", required=True)
+    p = sub.add_parser("settle"); p.add_argument("attempt"); p.add_argument("--by", required=True)
     p = sub.add_parser("qualify"); p.add_argument("--live", action="store_true")
     p.add_argument("--adapter", default="claude_code"); p.add_argument("--executable", default="claude")
     p.add_argument("--model")
@@ -107,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
         jobs.accept_usage(store, args.attempt, args.by)
         print(f"{args.attempt}: unknown usage accepted by {args.by} (still recorded as unknown)")
         return 0
+    if args.cmd == "settle":
+        res = jobs.settle(store, home, args.attempt, args.by)
+        print(f"{args.attempt}: {res}")
+        return 0 if res in ("settled", "already_settled") else 3
     if args.cmd == "qualify":
         if not args.live:
             print("qualify makes live model calls; pass --live to confirm.", file=sys.stderr)

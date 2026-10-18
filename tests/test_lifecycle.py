@@ -46,15 +46,13 @@ def test_starting_with_live_supervisor_left_alone(store, home):
     assert store.get_attempt("a1")["phase"] == "starting"
 
 
-def test_starting_with_dead_supervisor_is_uncertain(store, home):
+def test_starting_with_dead_supervisor_is_not_dispatched(store, home):
     run = _run_with_spec(store, "r1")
     make_attempt(store, run, "a1", phase="starting", sup_pid=DEAD, sup_start="x")
     jobs.reconcile(store, home)
     a = store.get_attempt("a1")
-    assert (a["phase"], a["dispatch"], a["outcome"]) == ("ended", "uncertain", "lost")
-    r = store.get_run(run)
-    assert (r["exec_status"], r["reason"]) == ("interrupted", "worker_uncertain")
-    assert store.usage_for_run(run)["input_tokens"]["known"] is False
+    assert (a["phase"], a["dispatch"], a["outcome"]) == ("ended", "known_not_dispatched", "spawn_lost")
+    assert store.get_run(run)["reason"] == "spawn_lost"
 
 
 def test_running_both_dead_uses_events(store, home, tmp_path):
@@ -101,9 +99,10 @@ def test_cancel_pid_reuse_signals_nothing(store, home):
                      worker_pid=p.pid, worker_pgid=p.pid, worker_start="Thu Jan  1 00:00:00 1970")
         jobs.cancel(store, home, run)
         time.sleep(0.3)
-        assert p.poll() is None
+        assert p.poll() is None  # the reused pid belongs to someone else and is never signalled
         a = store.get_attempt("a1")
-        assert (a["phase"], a["outcome"], a["dispatch"]) == ("ended", "uncertain", "uncertain")
+        assert (a["phase"], a["outcome"], a["dispatch"]) == ("ended", "cancelled", "dispatched")
+        assert store.usage_for_run(run)["input_tokens"]["known"] is False  # no launch record: conservative
     finally:
         p.kill()
         p.wait()
