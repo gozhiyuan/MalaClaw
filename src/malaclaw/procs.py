@@ -90,42 +90,59 @@ def _reap(pid: int) -> None:
         pass
 
 
-def group_members(pgid: int) -> list[int]:
-    """Non-leader processes still in a process group (e.g. a worker orphaned by its guardian)."""
+def group_members(pgid: int) -> list[int] | None:
+    """Live non-leader processes in a process group, or None if the process table could not be read."""
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True, timeout=10,
-                             env={**os.environ, "LC_ALL": "C"}).stdout
+        # The ps process itself may be in the inspected group (when the guardian inspects its own group).
+        ps = subprocess.Popen(["ps", "-A", "-o", "pid=,pgid=,stat="], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, env={**os.environ, "LC_ALL": "C"})
+        stdout, _ = ps.communicate(timeout=10)
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return None
+    if ps.returncode != 0:
+        return None
     members = []
-    for line in out.splitlines():
+    for line in stdout.splitlines():
         parts = line.split()
-        if len(parts) == 2 and int(parts[1]) == pgid and int(parts[0]) != pgid and not _zombie(int(parts[0])):
+        if len(parts) >= 3 and parts[1].isdigit() and int(parts[1]) == pgid and int(parts[0]) not in (pgid, ps.pid) \
+                and not parts[2].startswith("Z"):
             members.append(int(parts[0]))
     return members
 
 
 def stop_worker(pgid: int | None, pid: int | None, start: str | None, grace: float = 10.0) -> bool:
-    """Stop a recorded worker group. True when nothing of ours is left running.
+    """Stop a recorded worker group. True only when nothing of ours is confirmed to be left running.
 
-    The leader is signalled only with a verified identity. If the leader is gone and no other process
-    holds its pid, the group id cannot have been reused while members remain, so orphans are ours.
-    If another process now holds the pid, its group is not ours and nothing is signalled.
+    - A leader whose pid now has a *different* start time is someone else: never signalled. POSIX does not
+      reuse a pid while a process group with that id still has members, so our group is then empty.
+    - A leader with the recorded start time, alive or a zombie, is ours: the whole group is stopped.
+    - If the process table cannot be read, the answer is uncertain (False), never "stopped".
     """
     if not pid:
         return True
+    pgid = pgid or pid
+    cur = start_time(pid)
+    if cur is not None and start is not None and cur != start:
+        return True
     if alive(pid, start):
-        terminate_group(pgid or pid, pid, start, grace=grace)
+        terminate_group(pgid, pid, start, grace=grace)
         if alive(pid, start):
             return False
-    if start_time(pid) is not None and not alive(pid, start):
-        return True  # pid reused by an unrelated process: never signal it
-    for m in group_members(pgid or pid):
-        try:
-            os.kill(m, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    deadline = time.time() + grace
-    while time.time() < deadline and group_members(pgid or pid):
-        time.sleep(0.1)
-    return not group_members(pgid or pid)
+    members = group_members(pgid)
+    if members is None:
+        return False
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for m in members:
+            try:
+                os.kill(m, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.time() + (grace if sig == signal.SIGTERM else 2 * grace)
+        while time.time() < deadline:
+            members = group_members(pgid)
+            if members is None:
+                return False
+            if not members:
+                return True
+            time.sleep(0.1)
+    return False

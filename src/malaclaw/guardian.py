@@ -24,13 +24,45 @@ def _mark(marker: Path, **data) -> None:
     os.replace(tmp, marker)
 
 
-def _stop(child: subprocess.Popen) -> None:
-    try:
-        child.terminate()
-        child.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.wait()
+def _cleanup_group(child: subprocess.Popen | None, grace: float = 5.0) -> None:
+    """Stop the worker and every other member of the guardian's process group (its descendants).
+
+    The guardian is the group leader, so members are signalled individually and the guardian itself is
+    never hit by its own cleanup. Anything still present after `grace` is killed.
+    """
+    from .procs import group_members
+
+    me = os.getpgrp()
+
+    def members() -> list[int]:
+        found = group_members(me)
+        return [] if found is None else found
+
+    targets = members()
+    if child is not None and child.poll() is None and child.pid not in targets:
+        targets.append(child.pid)
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        if child is not None:
+            child.poll()
+        if not members():
+            return
+        time.sleep(0.1)
+    for pid in members():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.time() + grace
+    while time.time() < deadline and members():
+        if child is not None:
+            child.poll()
+        time.sleep(0.1)
 
 
 def main(argv: list[str]) -> int:
@@ -53,17 +85,19 @@ def main(argv: list[str]) -> int:
         _mark(marker, status="exec_failed", error=str(e))
         return 127
     _mark(marker, status="started", pid=child.pid)
-    signal.signal(signal.SIGTERM, lambda *_: (_stop(child), sys.exit(143)))
+    stopping = []
+    signal.signal(signal.SIGTERM, lambda *_: stopping.append(143))
     while True:
         rc = child.poll()
         if rc is not None:
+            _cleanup_group(None)  # the worker exited: no owned descendant may keep running
             return rc if rc >= 0 else 128 - rc
-        if os.getppid() != parent:
-            _stop(child)
-            return 98
-        if time.time() > hard:
-            _stop(child)
-            return 124
+        code = (stopping[0] if stopping else
+                98 if os.getppid() != parent else
+                124 if time.time() > hard else None)
+        if code is not None:
+            _cleanup_group(child)
+            return code
         time.sleep(0.2)
 
 
