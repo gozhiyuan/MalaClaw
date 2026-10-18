@@ -122,24 +122,34 @@ def qualification_ok(home: Home, adapter) -> tuple[bool, str | None]:
 
 
 def _budget_state(c, budget_id: str) -> dict:
+    """Aggregate by the budget recorded on each attempt at admission (immutable ownership).
+
+    Attempts from before per-attempt ownership existed (budget_id NULL) are counted conservatively
+    against their run's current budget and reported as `unattributed`.
+    """
     b = c.execute("SELECT * FROM budgets WHERE id=?", (budget_id,)).fetchone()
-    q = "SELECT a.* FROM attempts a JOIN runs r ON r.id=a.run_id WHERE r.budget_id=?"
-    atts = [dict(r) for r in c.execute(q, (budget_id,))]
+    q = ("SELECT a.* FROM attempts a JOIN runs r ON r.id=a.run_id WHERE a.budget_id=? "
+         "OR (a.budget_id IS NULL AND r.budget_id=?)")
+    atts = [dict(r) for r in c.execute(q, (budget_id, budget_id))]
+    ids = [a["id"] for a in atts]
+    marks = ",".join("?" * len(ids)) or "NULL"
     unknown_usage = {r["attempt_id"] for r in c.execute(
-        "SELECT u.attempt_id FROM usage u JOIN attempts a ON a.id=u.attempt_id JOIN runs r ON r.id=a.run_id "
-        "WHERE r.budget_id=? AND u.known=0", (budget_id,))}
-    tokens = c.execute(
-        "SELECT COALESCE(SUM(u.value),0) FROM usage u JOIN attempts a ON a.id=u.attempt_id "
-        "JOIN runs r ON r.id=a.run_id WHERE r.budget_id=? AND u.kind IN ('input_tokens','output_tokens')",
-        (budget_id,)).fetchone()[0]
-    unk = [a["id"] for a in atts if a["phase"] == "ended" and a["usage_disposition"] is None
-           and (a["dispatch"] == "uncertain" or a["id"] in unknown_usage)]
+        f"SELECT attempt_id FROM usage WHERE known=0 AND attempt_id IN ({marks})", ids)}
+    tokens = c.execute(f"SELECT COALESCE(SUM(value),0) FROM usage WHERE kind IN ('input_tokens','output_tokens') "
+                       f"AND attempt_id IN ({marks})", ids).fetchone()[0]
+    active = c.execute(f"SELECT COALESCE(SUM(value),0) FROM usage WHERE kind='active_seconds' "
+                       f"AND attempt_id IN ({marks})", ids).fetchone()[0]
+    uncertain = [a["id"] for a in atts if a["phase"] == "ended" and
+                 (a["dispatch"] == "uncertain" or a["id"] in unknown_usage)]
     return {
         "budget": dict(b),
-        "unknown": unk,
+        "unknown": [i for i in uncertain if next(a for a in atts if a["id"] == i)["usage_disposition"] is None],
+        "unknown_total": uncertain,
         "charge": sum(1 for a in atts if a["dispatch"] != "known_not_dispatched"),
         "live": [a["id"] for a in atts if a["phase"] != "ended"],
         "tokens": tokens,
+        "active_seconds": active,
+        "unattributed": sum(1 for a in atts if a["budget_id"] is None),
     }
 
 
@@ -148,7 +158,13 @@ def _hold(store, c, run_id, status, reason, **fmt) -> None:
                   next_action=NEXT_ACTIONS.get(reason, "").format(run=run_id, **fmt))
 
 
-def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, now=time.time) -> Admission:
+_KEEP = object()
+
+
+def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, now=time.time,
+          budget_id=_KEEP) -> Admission:
+    """Admit a new run, or (with run_id) a resume. `budget_id` selects a different budget for this and
+    future admissions of the run; it is applied only once the run is known to be eligible."""
     adapter = spec.make_adapter()
     with store.tx() as c:
         if run_id is None and spec.reuse:
@@ -175,6 +191,11 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
                 raise AlreadyActive(live["id"])
             if not is_resumable(dict(run)):
                 raise NotResumable(f"run {run_id} is {run['exec_status']}/{run['reason']}")
+            if budget_id is not _KEEP and budget_id != run["budget_id"]:
+                spec.budget_id = budget_id
+                store.set_run(c, run_id, budget_id=budget_id, spec_json=spec.to_json())
+            else:
+                spec.budget_id = run["budget_id"]
         n_live = c.execute("SELECT COUNT(*) FROM attempts WHERE phase!='ended'").fetchone()[0]
         if n_live >= home.max_workers():
             _hold(store, c, run_id, "queued", "capacity")
@@ -204,9 +225,9 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
         seq = c.execute("SELECT COUNT(*) FROM attempts WHERE run_id=?", (run_id,)).fetchone()[0] + 1
         attempt_id = new_id("att")
         c.execute("INSERT INTO attempts(id, run_id, seq, fence, phase, dispatch, deadline_at, adapter_id,"
-                  " adapter_config_sha, reserved_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                  " adapter_config_sha, reserved_at, updated_at, budget_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                   (attempt_id, run_id, seq, fence, "reserved", "none", t + spec.limits.wall_seconds,
-                   adapter.id, adapter.config_sha(), t, t))
+                   adapter.id, adapter.config_sha(), t, t, spec.budget_id))
         store.set_run(c, run_id, current_fence=fence, exec_status="running", reason=None, next_action=None)
         return Admission(run_id, attempt_id, "running", None)
 
@@ -551,11 +572,7 @@ def resume(store: Store, home: Home, run_id: str, continuation_note: str | None 
     if run is None:
         raise NotResumable(f"no such run {run_id}")
     spec = JobSpec.from_json(run["spec_json"])
-    if budget_id is not None:
-        spec.budget_id = budget_id
-        with store.tx() as c:
-            store.set_run(c, run_id, budget_id=budget_id, spec_json=spec.to_json())
-    adm = admit(store, home, spec, run_id=run_id)
+    adm = admit(store, home, spec, run_id=run_id, budget_id=budget_id if budget_id is not None else _KEEP)
     if adm.attempt_id:
         sha = artifacts.latest(store, run_id, ("partial", "rejected", "complete"))
         seed = artifacts.artifact_path(home, sha) if sha else None

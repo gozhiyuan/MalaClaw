@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL RE
   deadline_at REAL, adapter_id TEXT, adapter_config_sha TEXT, session_id TEXT, workdir TEXT,
   reserved_at REAL NOT NULL, started_at REAL, ended_at REAL, outcome TEXT, reason TEXT,
   usage_disposition TEXT, disposition_by TEXT, disposition_at REAL,
-  cancel_requested INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+  cancel_requested INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, budget_id TEXT REFERENCES budgets(id));
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON attempts(run_id) WHERE phase != 'ended';
 CREATE TABLE IF NOT EXISTS usage(attempt_id TEXT NOT NULL REFERENCES attempts(id), kind TEXT NOT NULL,
   value INTEGER NOT NULL, known INTEGER NOT NULL, PRIMARY KEY(attempt_id, kind));
@@ -44,6 +45,34 @@ class Store:
         with self._connect() as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """v2.0 -> v2.1: attempts.budget_id records the budget that admitted each attempt."""
+        c = self._connect()
+        try:
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(attempts)")}
+            if "budget_id" in cols:
+                return
+            backup = self.home.db_path.with_name(f"malaclaw.db.bak-{int(time.time())}")
+            dst = sqlite3.connect(backup)
+            c.backup(dst)
+            dst.close()
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("ALTER TABLE attempts ADD COLUMN budget_id TEXT REFERENCES budgets(id)")
+            n = c.execute("SELECT COUNT(*) FROM attempts a JOIN runs r ON r.id=a.run_id "
+                          "WHERE r.budget_id IS NOT NULL").fetchone()[0]
+            note = (f"{n} pre-migration attempt(s) have unknown budget ownership (runs.budget_id may have "
+                    f"been reassigned); they are counted conservatively against their run's current budget. "
+                    f"Backup: {backup.name}")
+            c.execute("INSERT OR REPLACE INTO meta VALUES('migration_budget_ownership', ?)", (note,))
+            c.execute("COMMIT")
+        finally:
+            c.close()
+
+    def meta(self) -> dict:
+        with self.read() as c:
+            return {r["key"]: r["value"] for r in c.execute("SELECT key, value FROM meta")}
 
     def _connect(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.home.db_path, timeout=30, isolation_level=None)
