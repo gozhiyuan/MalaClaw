@@ -219,6 +219,11 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
                           "in-flight invocation may overshoot)")
                     return Admission(run_id, None, "blocked", "budget_exhausted")
             if b["wall_seconds_limit"] is not None:
+                # Cumulative active time: attempts sharing a wall budget run one at a time, so no two
+                # admissions can be granted the same remaining allowance.
+                if st["live"]:
+                    _hold(store, c, run_id, "queued", "budget_serialised")
+                    return Admission(run_id, None, "queued", "budget_serialised")
                 remaining = b["wall_seconds_limit"] - st["active_seconds"]
                 if remaining <= 0:
                     _hold(store, c, run_id, "blocked", "budget_exhausted", detail="wall-time limit")
@@ -463,6 +468,9 @@ def _close_attempt(store: Store, a: dict, outcome: str, run_status: str, reason:
     spec = JobSpec.from_json(run["spec_json"])
     if launched if launched is not None else _launched(a):
         rows, sid, dispatch = *_events_usage(spec, a["workdir"]), "dispatched"
+        # The supervisor that would have measured active time is gone: charge elapsed time as unknown.
+        rows = [r for r in rows if r[0] != "active_seconds"] + [
+            ("active_seconds", int(time.time() - (a["started_at"] or a["reserved_at"])), False)]
     else:
         rows, sid, dispatch = NOT_DISPATCHED_ROWS, None, "known_not_dispatched"
     with store.tx() as c:
@@ -580,6 +588,8 @@ def settle(store: Store, home: Home, attempt_id: str, by: str) -> str:
             return "already_settled"
         store.add_usage(c, attempt_id, "invocations", 1, True)
         store.add_usage(c, attempt_id, "input_tokens", 0, False)
+        store.add_usage(c, attempt_id, "active_seconds",
+                        int(time.time() - (a["started_at"] or a["reserved_at"])), False)
         store.set_attempt(c, attempt_id, phase="ended", outcome="settled", reason="worker_settled",
                           ended_at=time.time(), disposition_by=by)
         store.set_run(c, a["run_id"], exec_status="interrupted", reason="worker_settled",
