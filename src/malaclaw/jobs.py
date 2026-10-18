@@ -296,8 +296,11 @@ def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dic
                         ignore=shutil.ignore_patterns(artifacts.MANIFEST))
     for rel, src in spec.workspace.readonly.items():
         _copy_in(Path(src), wd / rel)
-    for rel, src in spec.workspace.seed_out.items():
-        _copy_in(Path(src), wd / "out" / rel)
+    if seed_dir is None:
+        # The original seed applies to a first attempt only; a saved snapshot is authoritative,
+        # including files it intentionally deleted.
+        for rel, src in spec.workspace.seed_out.items():
+            _copy_in(Path(src), wd / "out" / rel)
     # Seeds often come from read-only artifacts; the worker must be able to edit its own output.
     for dirpath, dirs, files in os.walk(wd / "out"):
         os.chmod(dirpath, 0o755)
@@ -328,7 +331,16 @@ def launch(store: Store, home: Home, attempt_id: str, spec: JobSpec,
     import threading
 
     att = store.get_attempt(attempt_id)
-    wd = prepare_workdir(home, attempt_id, spec, extra_files, seed_dir)
+    try:
+        wd = prepare_workdir(home, attempt_id, spec, extra_files, seed_dir)
+    except (OSError, ValueError) as e:
+        with store.tx() as c:
+            store.add_usage(c, attempt_id, "invocations", 0, True)
+            store.set_attempt(c, attempt_id, phase="ended", dispatch="known_not_dispatched",
+                              outcome="preparation_failed", reason=str(e)[:500], ended_at=time.time())
+            store.set_run(c, att["run_id"], exec_status="failed", reason="preparation_failed",
+                          next_action=f"The workspace could not be prepared ({e}); nothing ran. Fix it, then resume.")
+        return
     with store.tx() as c:
         store.set_attempt(c, attempt_id, workdir=str(wd))
     env = {**os.environ, "MALACLAW_HOME": str(home.root)}
@@ -572,9 +584,12 @@ def resume(store: Store, home: Home, run_id: str, continuation_note: str | None 
     if run is None:
         raise NotResumable(f"no such run {run_id}")
     spec = JobSpec.from_json(run["spec_json"])
+    sha = artifacts.latest(store, run_id, ("partial", "rejected", "complete"))
+    if sha is not None and not artifacts.verify(home, sha):
+        raise NotResumable(f"saved snapshot {sha} fails its hash check; inspect `malaclaw artifacts {run_id}` "
+                           "before resuming")
     adm = admit(store, home, spec, run_id=run_id, budget_id=budget_id if budget_id is not None else _KEEP)
     if adm.attempt_id:
-        sha = artifacts.latest(store, run_id, ("partial", "rejected", "complete"))
         seed = artifacts.artifact_path(home, sha) if sha else None
         extra = {"CONTINUE.md": continuation_note} if continuation_note else None
         launch(store, home, adm.attempt_id, spec, extra_files=extra, seed_dir=seed)

@@ -81,8 +81,11 @@ elif scenario == "no_result":
     do_writes(writes())
     sys.exit(1)
 elif scenario == "quota":
-    Path("out").mkdir(exist_ok=True)
-    Path("out/manuscript.md").write_text("# Partial\n\nStarted.")
+    if os.environ.get("FAKE_CLAUDE_WRITE") or os.environ.get("FAKE_CLAUDE_WRITE_FILE"):
+        do_writes(writes())
+    else:
+        Path("out").mkdir(exist_ok=True)
+        Path("out/manuscript.md").write_text("# Partial\n\nStarted.")
     result(True, "error_during_execution", "API Error: 429 rate limit exceeded; usage limit reached")
     sys.exit(1)
 elif scenario == "auth":
