@@ -12,11 +12,24 @@ Legacy implementation: tag `legacy-final`.
 ```bash
 malaclaw status [RUN] | cancel RUN | resume RUN [--note] [--budget] | artifacts RUN
 malaclaw accept-usage ATTEMPT --by NAME     # explicit disposition; usage stays recorded as unknown
+malaclaw settle ATTEMPT --by NAME           # end an `uncertain` worker after confirming it is stopped
 malaclaw qualify --live                     # live probes; required before any claude_code job
 malaclaw budget create [--tokens N] [--invocations N] [--wall S]
 malaclaw reconcile
 ```
 
 State lives in `$MALACLAW_HOME` (default `~/.malaclaw`). No job is retried automatically.
+
+Lifecycle guarantees:
+- Workers start through a guardian that runs nothing until the supervisor has durably registered it and sent
+  "go". A missing launch marker therefore proves non-dispatch. The guardian stops the worker if the supervisor
+  disappears, or at a hard deadline.
+- A worker that cannot be confirmed stopped puts its attempt in `uncertain`, which blocks the run and holds
+  capacity until `settle`. Accepting unknown usage does not settle a worker.
+- Each attempt is charged to the budget that admitted it (`attempts.budget_id`). Budgets enforce invocation,
+  token (soft) and wall-time limits.
+- Resume uses the newest verified snapshot as authoritative input.
+
+Tests set `MALACLAW_FORBID_REAL_CLAUDE=1`, which refuses the real `claude` executable.
 
 Development: `uv run pytest -q` (fake Claude CLI; no live calls).
