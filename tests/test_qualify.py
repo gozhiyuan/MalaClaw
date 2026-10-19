@@ -51,3 +51,31 @@ def test_cancellation_probe_measures_exit(home):
     rec = qualify.qualify_live(home, ClaudeCodeAdapter(executable=FAKE), timeout=60)
     assert rec["probes"]["cancellation"]["pass"]
     assert "exited" in rec["probes"]["cancellation"]["evidence"]
+
+
+# Policy 3: built-in plugins (shipped inside the hashed executable) are allowed; anything that would let
+# workspace files act as instructions is not.
+def test_builtin_plugins_are_recorded_not_rejected(home):
+    rec = qualify.qualify_live(home, ClaudeCodeAdapter(executable=FAKE), timeout=60)
+    ev = rec["probes"]["customisation_isolation"]
+    assert ev["pass"], ev
+    assert "cc-plugin-agents-md" in ev["evidence"]
+
+
+@pytest.mark.parametrize("mode", ["agents_md_loaded", "nested_agents_md_loaded"])
+def test_loaded_agents_md_fails_isolation(home, monkeypatch, mode):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
+    rec = qualify.qualify_live(home, ClaudeCodeAdapter(executable=FAKE), timeout=60)
+    assert not rec["probes"]["customisation_isolation"]["pass"], rec["probes"]["customisation_isolation"]
+    assert rec["status"] == "unsupported"
+
+
+def test_non_builtin_plugin_fails_isolation():
+    assert qualify._customisations({"plugins": [{"name": "x", "path": "builtin", "source": "x@builtin"}]}) == {}
+    bad = {"plugins": [{"name": "x", "path": "/u/x", "source": "x@market"}, "y"], "hooks": ["h"]}
+    assert set(qualify._customisations(bad)) == {"plugins", "hooks"}
+    assert len(qualify._customisations(bad)["plugins"]) == 2
+
+
+def test_policy_version_bumped_for_new_isolation_rule():
+    assert qualify.POLICY_VERSION == "3"
