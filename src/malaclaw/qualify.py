@@ -87,7 +87,10 @@ def _tool_calls(events: list[dict]) -> list[dict]:
     """Pair tool_use blocks with their tool_result: [{name, input, is_error, content}]."""
     uses, results = {}, {}
     for e in events:
-        for block in ((e.get("message") or {}).get("content") or []):
+        msg = e.get("message")
+        if not isinstance(msg, dict):  # e.g. system/permission_denied carries a plain-string message
+            continue
+        for block in (msg.get("content") or []):
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "tool_use":

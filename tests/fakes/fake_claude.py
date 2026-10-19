@@ -49,6 +49,11 @@ def tool(name, inp, denied, content="ok"):
     tid = f"toolu_{n_tool[0]}"
     emit({"type": "assistant", "session_id": sid, "message": {"id": f"msg_{n_tool[0]}", "role": "assistant",
           "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}], "usage": usage}})
+    if denied and mode != "unrelated_error":
+        # Claude Code 2.1.302 announces a refusal with a system event whose `message` is a plain string.
+        emit({"type": "system", "subtype": "permission_denied", "tool_name": name, "tool_use_id": tid,
+              "decision_reason": "--restricted: path outside the working directory",
+              "message": f"{inp.get('file_path', name)} is outside the working directory", "session_id": sid})
     emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": tid, "is_error": denied,
          "content": content if (not denied or mode == "unrelated_error")

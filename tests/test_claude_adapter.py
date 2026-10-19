@@ -126,3 +126,16 @@ def test_test_qualification_requires_env(store, home, monkeypatch):
     a = ClaudeCodeAdapter(executable=FAKE)
     qualify.write_test_qualification(home, a)
     assert qualify.check(home, a)[0] is False
+
+
+def test_parse_events_tolerates_string_messages(tmp_path):
+    """Real Claude Code 2.1.302 emits system events whose `message` is a string (e.g. permission_denied)."""
+    ev = tmp_path / "events.jsonl"
+    ev.write_text("\n".join(json.dumps(e) for e in [
+        {"type": "system", "subtype": "init", "session_id": "s"},
+        {"type": "system", "subtype": "permission_denied", "message": "/x is outside the working directory"},
+        {"type": "assistant", "message": "unexpected string"},
+        {"type": "result", "subtype": "success", "num_turns": 1, "session_id": "s",
+         "usage": {"input_tokens": 3, "output_tokens": 2}}]) + "\n")
+    r = ClaudeCodeAdapter(executable=FAKE).parse_events(ev)
+    assert r.known and r.input_tokens == 3

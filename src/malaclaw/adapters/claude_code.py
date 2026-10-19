@@ -102,8 +102,8 @@ class ClaudeCodeAdapter:
         for e in evs:
             session_id = e.get("session_id") or session_id
             if e.get("type") == "assistant":
-                msg = e.get("message") or {}
-                if msg.get("usage"):
+                msg = e.get("message")
+                if isinstance(msg, dict) and msg.get("usage"):
                     per_message[msg.get("id") or str(len(per_message))] = msg["usage"]
             elif e.get("type") == "result":
                 result = e
