@@ -31,6 +31,13 @@ def launch_marker(workdir: Path) -> dict | None:
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
+def worker_returncode(guardian_rc: int | None, marker: dict | None) -> int | None:
+    """The worker's own exit status. A guardian that had to kill its whole group records it in the marker."""
+    if marker and marker.get("cleanup") == "group_killed" and "worker_rc" in marker:
+        return marker["worker_rc"]
+    return guardian_rc
+
+
 RUN_STATUS = {
     "completed": ("completed", None, None),
     "cancelled": ("cancelled", "cancelled", "The run was cancelled. Resume explicitly to continue from saved files."),
@@ -213,10 +220,11 @@ class Supervisor:
             safe_publish("partial")
             self.end(stop, RUN_STATUS[stop], usage_rows=rows, session_id=sid)
             return
-        if proc.returncode != 0 or report.is_error:
-            status, reason = adapter.classify_failure(report, stderr, proc.returncode)
+        rc = worker_returncode(proc.returncode, marker)
+        if rc != 0 or report.is_error:
+            status, reason = adapter.classify_failure(report, stderr, rc)
             safe_publish("partial")
-            self.diagnostics(problems=[f"worker exited {proc.returncode}", report.error_text or stderr[-2000:]])
+            self.diagnostics(problems=[f"worker exited {rc}", report.error_text or stderr[-2000:]])
             nxt = {"provider_quota": "Provider quota or rate limit reached. Partial files saved; resume later.",
                    "provider_auth": "Provider authentication failed. Fix login, then resume. No fallback was used.",
                    }.get(reason, "The worker failed. See diagnostics; resume explicitly to retry.")
