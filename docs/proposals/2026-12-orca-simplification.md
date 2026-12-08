@@ -147,8 +147,7 @@ automations: [ { name, bot: role-id, trigger: cron|preset, prompt: path } ]
 
 ### 3.3 Example: `research-paper`
 
-The validator names follow the **provisional** MrMaLiang contract (PO-MrMaLiang, pending their audit at
-`MrMaLiang/…/mrmaliang-main-v2-audit/investigation/MAIN-V2-AUDIT.md`, which does not exist yet).
+The validator names and exit codes follow the MrMaLiang contract in `MrMaLiang/investigation/ORCA-SKILLS-MIGRATION-PROPOSAL.md` §4 (worktree `/Users/zhiyuanparis/orca/workspaces/MrMaLiang/mrmaliang-main-v2-audit`); manifest `validators.json` at the MrMaLiang repo root.
 
 ```yaml
 apiVersion: malaclaw/v1
@@ -220,7 +219,7 @@ outputs, then contract validators, then `artifacts.publish` (fenced). This is to
 | `src/malaclaw/config.py` | 150 | Loads and validates `malaclaw/v1`. `plan()` emits the Orca command list (dry run). `drift()` compares the result with `bot.json`. |
 | `src/malaclaw/store.py` migration | 20 | `attempts.backend`, `attempts.backend_handle` (JSON: run/task/dispatch ids) |
 | `src/malaclaw/cli.py` | 40 | `config validate|plan|drift`, `orca start|collect|cancel` |
-| `tests/fakes/fake_orca.py` + tests | 300 | Fake `orca` CLI with scripted receipts: `stop_unknown`, `lost`, late or repeated `worker_done`, replayed request, `orcaContinues=true`. Also a clean `git status` after `collect`, and idempotent `collect`. |
+| `tests/fakes/fake_orca.py` + tests | 300 | Fake `orca` CLI with scripted receipts: `stop_unknown`, `lost`, late or repeated `worker_done`, replayed request, `orcaContinues=true`. Fake validators: one fixture row per exit code **0, 1, 2, 3, 4**, plus missing report, malformed report, unknown code (e.g. 7) and timeout. The **3** row asserts a deliverable gate gives `blocked` and an advisory gate records `blocked` and still accepts. The **4** row asserts `error` and no `complete` publish. Also a clean `git status` after `collect`, and idempotent `collect`. |
 
 Total: about 600 LOC of production code, plus about 300 LOC of tests. The native core is unchanged.
 
@@ -259,9 +258,9 @@ asserts that `git status --porcelain` in the worktree is empty after `collect`.
 
 | MrMaLiang exposes | MalaClaw references |
 | --- | --- |
-| CLI verbs `mrmaliang <noun> <verb> --json --out <path>`; exit 0 pass, 1 fail, 2 error | Validator **names** in artifact contracts |
-| `validators.json` manifest: `schema_version`, then per validator name, command, input paths, report schema path, timeout, network (default `false`) | `validators.manifest` in config. MalaClaw resolves name → command and **copies no logic**. |
-| Report `{schema_version, validator, version, status, inputs[{path, sha256}], findings[{id, severity, claim_ref, source_ref, message}], summary}` | `accept()` stores the report in the artifact and gates on `status` and the gate type |
+| CLI verbs `mrmaliang <noun> <verb> --json --out <path>`; exit **0** pass, **1** gate failed (including missing evidence), **2** invalid input or schema, **3** blocked (required check or tool unavailable), **4** operational error. The JSON report is written **on failure too**. | Validator **names** in artifact contracts |
+| `validators.json` manifest: `schema_version`, then per validator name, command, input paths, report schema path, `timeout_seconds`, `network` (default `false`) | `validators.manifest` in config. MalaClaw resolves name → command and **copies no logic**. |
+| Report `{schema_version, validator, version, status: pass|fail|invalid|blocked|error (one per exit code 0–4), inputs[{path, sha256}], findings[{id, severity, claim_ref, source_ref, message}], summary}` | `accept()` stores the report in the artifact and gates on `status` and the gate type |
 | Orca skills (`SKILL.md`) with the same names, for bots to call directly | Role templates may list skills by name |
 | Sources, evidence store, citation and claim validation, render, templates | Nothing. MrMaLiang depends on nothing in MalaClaw for domain capability. |
 
@@ -270,13 +269,22 @@ The native job core stays an optional standalone backend that no Orca bot is req
 **Contract ownership and rules.**
 - `validators.json` and every report carry `schema_version`. MrMaLiang owns both schemas. MalaClaw refuses a manifest
   or report whose major version it does not support.
-- MalaClaw CI runs a contract test against a **pinned MrMaLiang revision**: it resolves the four names, runs each
-  verb on a fixture, and validates the report against the pinned schema. "Manifest schema agreed and pinned" is an
-  explicit Phase 1 exit criterion (§6).
-- Each validator is **deterministic** for given inputs. It uses **no network** unless the manifest declares it, and it
-  declares a **timeout**: `accept()` kills a validator that exceeds it and counts the result as `error`.
-- Exit 2 (`error`), a missing or malformed report, and a timeout are **never treated as pass**. On a deliverable gate
-  they lead to `rejected`. On an advisory gate they are recorded as `error`.
+- The pinned CI contract test and the Phase 1 exit "manifest schema agreed and pinned" are defined in MrMaLiang's
+  proposal §4 (path above). MalaClaw adopts them as written and does not restate them (§6 P1 refers to them).
+- Validators are **deterministic** for given input digests, tool pins and schema version, and make **no model calls**.
+  They use no network unless `network: true` is declared. `accept()` kills a validator that exceeds
+  `timeout_seconds` and counts the result as `error`.
+- **Exit-code mapping in `accept()`.** Nothing nonzero is ever a pass.
+
+  | Validator result | `accept()` verdict | Deliverable gate | Advisory gate |
+  | --- | --- | --- | --- |
+  | exit 0, report `status: pass` | accept | passes | recorded `pass` |
+  | exit 1, `status: fail` (gate failed, incl. missing evidence) | rejected | artifact published `rejected`; run `failed/invalid_output` | recorded `fail`, never blocks |
+  | exit 3, `status: blocked` (required check or tool unavailable) | blocked | cannot pass: artifact kept as `rejected`, run `blocked/validator_blocked` (resumable once the tool is available) | recorded `blocked`, never blocks |
+  | exit 2, `status: invalid` (input or schema); exit 4, `status: error` (operational) | error | not accepted: artifact `rejected`, run `failed/validator_error` | recorded `error` |
+  | missing or malformed report, unknown exit code, a `status` that does not match the exit code, or timeout | error | as exit 2/4 | recorded `error` |
+
+  The report is read on every exit code (MrMaLiang writes it on failure too), and it is stored with the artifact.
 
 **Migration seams found** (MrMaLiang main-v2 imports MalaClaw today; `MrMaLiang/pyproject.toml:6,15` declares
 `malaclaw` as an editable path dependency):
@@ -320,7 +328,7 @@ Orca exposes usage. Budget enforcement of tokens and wall time therefore stays n
 | Phase (review) | Work | Entry | Exit | Reversal |
 | --- | --- | --- | --- | --- |
 | **0** Validate main-v2 | This audit. 3× offline suite. Evidence catalogue (§1). | main-v2 `7367396` | 147/147 ×3 (done). Founder accepts §8 decisions. | Docs only |
-| **1** `kind: Application` + validator manifest; MrMaLiang skills | `config validate|plan` for `kind: Application` only (read-only: prints Orca commands, writes nothing to Orca), using `research-paper.yaml`. MrMaLiang (its PO): CLI verbs + `validators.json` (with `schema_version`) + skills. MalaClaw CI contract test against a pinned MrMaLiang revision (§4.4). `kind: Organization` / `software-studio.yaml` is **deferred** (Appendix A). | P0 accepted | `research-paper.yaml` validates and `plan` emits the expected Orca commands. **Manifest schema agreed and pinned** (`schema_version` + MrMaLiang revision in CI), and the contract test is green. Native tests 147/147. | Delete the new files. Orca is untouched. |
+| **1** `kind: Application` + validator manifest; MrMaLiang skills | `config validate|plan` for `kind: Application` only (read-only: prints Orca commands, writes nothing to Orca), using `research-paper.yaml`. MrMaLiang (its PO): CLI verbs + `validators.json` (with `schema_version`) + skills. MalaClaw CI runs the pinned contract test defined in MrMaLiang's proposal §4 (see §4.4). `kind: Organization` / `software-studio.yaml` is **deferred** (Appendix A). | P0 accepted | `research-paper.yaml` validates and `plan` emits the expected Orca commands. **Manifest schema agreed and pinned**, as defined in MrMaLiang's proposal §4, and the contract test is green. Native tests 147/147. | Delete the new files. Orca is untouched. |
 | **2** Adapter POC + real paper in Orca | `backends/`, `accept.py`, the store migration, fake-orca tests (§4.2). Then G0–G6 against an isolated `orca serve` runtime of the installed version, with fake workers on the G0-proven path. Then **one** founder-approved real paper with ceilings. | P1 exit; D2, D5 decided | Fake-orca suite green, including the clean-`git status`-after-collect test. G0–G6 pass, or each has a documented, accepted mitigation. The G2 measured maximum overrun is recorded and used for the live ceiling. One accepted manuscript with known invocations. Native suite unchanged. | `backend: native` is the default. The migration only adds nullable columns, and the backup follows the existing `_migrate` pattern (`store.py:50-71`). |
 | **3** Declarative app config + research template | `research-paper.yaml` drives Orca Tasks with `--deps`. Contracts use validator names. MrMaLiang removes domain imports of MalaClaw (§4.4 seams). | P2 exit | `research-paper` runs end-to-end on fake agents. MrMaLiang `src/` imports nothing from `malaclaw` except via the optional native path. | The config is additive. The native MrMaLiang path is kept. |
 | **4** Trim native core | Move `supervise`, `guardian`, `procs`, `qualify`, `claude_code`, budget admission into a `malaclaw[native]` extra (packaging, **not deletion**). | P3 exit; MrMaLiang `evaluation/run_case.py` no longer calls `malaclaw.guardian` directly, or pins `malaclaw[native]` | `pip install malaclaw` (Orca mode) works without native modules. `malaclaw[native]` passes all 147 current tests. | Re-merge the extra |
