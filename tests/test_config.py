@@ -41,8 +41,6 @@ def application_files(tmp_path):
 
 
 def test_research_paper_matches_mrmaliang_contract():
-    # The pin in the example YAML is provisional until MrMaLiang PR #15 merges to
-    # main-v2. Finalizing it is the Phase 1 exit criterion.
     application = config.load(EXAMPLE)
     assert {artifact: [(entry.name, entry.mode) for entry in entries]
             for artifact, entries in application.contracts.items()} == {

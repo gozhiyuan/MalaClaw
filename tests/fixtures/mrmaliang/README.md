@@ -1,1 +1,1 @@
-These provisional MrMaLiang contract files are byte-for-byte copies of `src/mrmaliang/contract/` in MrMaLiang PR #15. The commit and all seven digests are recorded in `examples/research-paper.yaml`. Finalize the pin after the contract merges to MrMaLiang `main-v2` to meet the Phase 1 exit criterion.
+These seven contract files are byte-for-byte copies of `src/mrmaliang/contract/` pinned to MrMaLiang `main-v2`. The commit and SHA-256 digests are recorded in [`examples/research-paper.yaml`](../../../examples/research-paper.yaml).

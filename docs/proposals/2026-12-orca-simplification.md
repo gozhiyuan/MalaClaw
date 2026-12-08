@@ -162,7 +162,7 @@ Phase 1 validates a closed Application schema. `groups`, `policies`, `automation
 
 The [research-paper Application](../../examples/research-paper.yaml) uses `mrmaliang.render` and `mrmaliang.package`
 as producers, `mrmaliang.validate-manuscript` as its citation gate, and `mrmaliang.validate-readiness` as an advisory
-check. It uses provisional contract files until the accepted MrMaLiang revision can be pinned.
+check. The Application records the pinned MrMaLiang `main-v2` revision and the SHA-256 digests of all seven contract files.
 
 | Config element | Native Orca object |
 | --- | --- |

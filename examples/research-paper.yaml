@@ -3,9 +3,9 @@ kind: Application
 metadata: {name: research-paper, version: 0.1.0, owner: po-mrmaliang}
 backend: orca
 validators:
-  # Byte-for-byte provisional pin from MrMaLiang PR #15. Update after it merges to main-v2.
+  # Contract pinned to MrMaLiang main-v2.
   directory: ../tests/fixtures/mrmaliang
-  revision: ca7eddf34b110b507233484eafc635f9c04fb346
+  revision: b8394a1e581dce5aab2858d4d58cc56922ff6d8c
   sha256:
     validators.json: 3dd5d4f5bca6b80729d89347b61aa64a2572d8e8b4cf855513817c6eb3d77edf
     schemas/validators-manifest.schema.json: 4fd38b53ec20c42600a8d3416e3b6ecc63f0db1762c5118d56b769c6fa16b0e0
