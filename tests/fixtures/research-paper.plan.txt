@@ -15,8 +15,9 @@ orca orchestration task-create --run '<run>' --task-title draft --spec-file '<re
 # Stage read-only input brief from <run inputs>/brief.md.
 # Expected output paths for sources relative to out/: 'bundle/**'
 # limits.wall_seconds=1800 is a soft deadline checked by the coordinator.
-orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --retry-request '<attempt_id>' --model '<strong>' --json
-# Explicit fallback: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --retry-request '<new_attempt_id>' --json
+orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --model '<strong>' --json
+# If the start receipt is lost, use its Orca request ID: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --model '<strong>' --retry-request '<orca_request_id>' --json
+# Explicit fallback: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
 # On worker_done: malaclaw orca collect <run> checks the dispatch and calls accept().
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
 # After gather worker_done: sources, deliverable (mrmaliang.validate-bundle) [refused: not implemented]
@@ -30,8 +31,9 @@ orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' -
 # Stage read-only input sources from <accepted artifact:sources>.
 # Expected output paths for manuscript relative to out/: 'project/**' project/package.zip
 # limits.wall_seconds=2400 is a soft deadline checked by the coordinator.
-orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --retry-request '<attempt_id>' --model '<strong>' --json
-# Explicit fallback: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --retry-request '<new_attempt_id>' --json
+orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --model '<strong>' --json
+# If the start receipt is lost, use its Orca request ID: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --model '<strong>' --retry-request '<orca_request_id>' --json
+# Explicit fallback: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
 # On worker_done: malaclaw orca collect <run> checks the dispatch and calls accept().
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
 # After draft worker_done: manuscript, producer (mrmaliang.render) [refused: not implemented]

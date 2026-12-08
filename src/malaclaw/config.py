@@ -132,6 +132,9 @@ def _load_yaml(path):
         depth = 0
 
         def compose_node(self, parent, index):
+            event = self.peek_event()
+            if isinstance(event, yaml.NodeEvent) and event.anchor is not None:
+                raise ConfigError("YAML aliases are not supported")
             if self.depth >= MAX_PARSE_DEPTH:
                 raise ConfigError(f"YAML exceeds the nesting depth limit of {MAX_PARSE_DEPTH}")
             self.depth += 1
@@ -141,7 +144,6 @@ def _load_yaml(path):
                 self.depth -= 1
 
         def construct_mapping(self, node, deep=False):
-            # Keep YAML merges from expanding repeated aliases into large mappings.
             if isinstance(node, yaml.MappingNode) and any(
                 key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value
             ):
@@ -154,6 +156,8 @@ def _load_yaml(path):
     source = _read_bounded(path, "YAML", MAX_CONFIG_BYTES)
     try:
         return _mapping(yaml.load(source, Loader=ConfigLoader), "Application")
+    except ConfigError:
+        raise
     # Explicit tags such as !!bool or !!timestamp leak lookup and attribute errors.
     except (ValueError, LookupError, AttributeError, TypeError, OverflowError, yaml.YAMLError) as exc:
         raise ConfigError(f"cannot load YAML: {exc}") from exc
@@ -496,14 +500,15 @@ def plan(application: Application, *, trust_manifest: bool = False) -> list[str]
             wall = job["limits"]["wall_seconds"]
             lines.append(f"# limits.wall_seconds={wall} is a soft deadline checked by the coordinator.")
         worker = [*orca, "worker-start", "--task", f"<task:{name}>", "--worktree", "<worktree>",
-                  "--agent", agent["primary"], "--retry-request", "<attempt_id>"]
+                  "--agent", agent["primary"]]
         if "model_class" in agent:
             worker.extend(["--model", f"<{agent['model_class']}>"])
         lines.append(shlex.join([*worker, "--json"]))
+        recovery = shlex.join([*worker, "--retry-request", "<orca_request_id>", "--json"])
+        lines.append(f"# If the start receipt is lost, use its Orca request ID: {recovery}")
         if "fallback" in agent:
             fallback = [*orca, "worker-start", "--task", f"<task:{name}>", "--worktree", "<worktree>",
-                        "--retry-of", "<dispatch>", "--agent", agent["fallback"],
-                        "--retry-request", "<new_attempt_id>", "--json"]
+                        "--retry-of", "<dispatch>", "--agent", agent["fallback"], "--json"]
             lines.append(f"# Explicit fallback: {shlex.join(fallback)}")
         lines.append("# On worker_done: malaclaw orca collect <run> checks the dispatch and calls accept().")
         lines.append("# Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.")

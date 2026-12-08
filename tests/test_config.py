@@ -215,6 +215,44 @@ def test_duplicate_yaml_keys_fail(application_files):
         config.load(path)
 
 
+def test_yaml_alias_graph_is_rejected_before_construction(tmp_path, monkeypatch):
+    def skip_construction(self, node):
+        # A regression should fail without constructing or formatting the graph.
+        return {}
+
+    monkeypatch.setattr(yaml.SafeLoader, "construct_document", skip_construction)
+    # Nine layers of ten references would expand a single scalar to a billion.
+    lines = ["level0: &level0 [text]"]
+    for level in range(1, 10):
+        references = ", ".join([f"*level{level - 1}"] * 10)
+        lines.append(f"level{level}: &level{level} [{references}]")
+    path = tmp_path / "aliases.yaml"
+    path.write_text("\n".join(lines) + "\n")
+    assert path.stat().st_size < config.MAX_CONFIG_BYTES
+
+    with pytest.raises(config.ConfigError, match="^YAML aliases are not supported$"):
+        config.load(path)
+
+
+def test_unbound_yaml_alias_is_rejected(tmp_path):
+    path = tmp_path / "unbound.yaml"
+    path.write_text("metadata: *missing\n")
+    with pytest.raises(config.ConfigError, match="^YAML aliases are not supported$"):
+        config.load(path)
+
+
+def test_yaml_alias_in_application_is_rejected_by_cli(application_files, capsys):
+    application, _, write = application_files
+    roles = application["roles"]
+    roles["writer"]["agent"] = roles["researcher"]["agent"]
+    path = write()
+
+    assert cli.main(["config", "validate", str(path)]) == 2
+    result = capsys.readouterr()
+    assert result.err == f"{path}: YAML aliases are not supported\n"
+    assert result.out == ""
+
+
 @pytest.mark.parametrize("location, typo", [
     ((), "role"),
     (("metadata",), "namee"),
