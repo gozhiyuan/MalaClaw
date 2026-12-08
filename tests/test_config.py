@@ -41,8 +41,8 @@ def application_files(tmp_path):
 
 
 def test_research_paper_matches_mrmaliang_contract():
-    # Phase 1 exit criterion: replace these provisional fixtures with the manifest
-    # and report schema from a pinned MrMaLiang revision after its Phase 2 lands.
+    # The pin in the example YAML is provisional until MrMaLiang PR #15 merges to
+    # main-v2. Finalizing it is the Phase 1 exit criterion.
     application = config.load(EXAMPLE)
     assert {artifact: [(entry.name, entry.mode) for entry in entries]
             for artifact, entries in application.contracts.items()} == {
@@ -58,6 +58,8 @@ def test_research_paper_matches_mrmaliang_contract():
     directory = EXAMPLE.parent / example["validators"]["directory"]
     manifest = json.loads((directory / "validators.json").read_text())
     assert application.exit_codes == EXIT_STATUS
+    manifest_schema = json.loads((directory / "schemas/validators-manifest.schema.json").read_text())
+    assert manifest_schema["properties"]["exit_codes"]["const"] == application.exit_codes
     assert set(application.validators) == {f"mrmaliang.{verb}" for verb in (
         "validate-bundle", "validate-manuscript", "validate-claims", "validate-assets", "validate-readiness",
         "prepare-sources", "render", "package", "doctor",
@@ -101,7 +103,7 @@ def test_config_cli_is_read_only_and_plans_in_dependency_order(tmp_path, monkeyp
 
 def test_manifest_commands_require_explicit_trust(application_files, capsys):
     _, manifest, write = application_files
-    argv = ["mrmaliang", "validate-bundle", "one argument", "apostrophe's", "$literal", "", "   ", '"' + "[" * 70,
+    argv = ["trusted validator", "validate-bundle", "one argument", "apostrophe's", "$literal", "   ", '"' + "[" * 70,
             "--bundle", "{bundle}", "--report", "{report}"]
     manifest["validators"][0]["command"] = argv
     for entry in manifest["validators"]:
@@ -247,9 +249,10 @@ def test_deferred_fields_report_phase_one(application_files, key):
         config.load(write())
 
 
-def test_yaml_constructor_error_is_reported_by_cli(tmp_path, capsys):
-    path = tmp_path / "bad-date.yaml"
-    path.write_text("apiVersion: malaclaw/v1\nkind: Application\nmetadata: {version: 2026-02-31}\n")
+@pytest.mark.parametrize("value", ["2026-02-31", "!!timestamp abc", "!!bool abc", "!!int ''", "!!float ''"])
+def test_yaml_constructor_error_is_reported_by_cli(tmp_path, capsys, value):
+    path = tmp_path / "bad-value.yaml"
+    path.write_text(f"apiVersion: malaclaw/v1\nkind: Application\nmetadata: {{version: {value}}}\n")
     assert cli.main(["config", "validate", str(path)]) == 2
     result = capsys.readouterr()
     assert "cannot load YAML" in result.err
@@ -321,6 +324,28 @@ def test_input_prefix_requires_a_relative_path(application_files, value):
     application, _, write = application_files
     application["jobs"]["gather"]["inputs"]["brief"] = value
     with pytest.raises(config.ConfigError, match="must be a nonempty relative path"):
+        config.load(write())
+
+
+@pytest.mark.parametrize("value", ["artifcat:sources", "Artifact:sources", "inputs:brief.md", "https://x.test/a"])
+def test_unknown_input_prefix_fails(application_files, value):
+    application, _, write = application_files
+    application["jobs"]["gather"]["inputs"]["brief"] = value
+    with pytest.raises(config.ConfigError, match="unknown input prefix"):
+        config.load(write())
+
+
+@pytest.mark.parametrize("value", ["notes.md", "./a:b.md", "/srv/notes.md", "docs/a:b.md"])
+def test_bare_local_input_paths_are_allowed(application_files, value):
+    application, _, write = application_files
+    application["jobs"]["gather"]["inputs"]["brief"] = value
+    assert config.load(write()).jobs["gather"]["inputs"]["brief"] == value
+
+
+def test_manifest_command_arguments_must_be_nonempty(application_files):
+    _, manifest, write = application_files
+    manifest["validators"][0]["command"].insert(2, "")
+    with pytest.raises(config.ConfigError, match="arguments must be nonempty"):
         config.load(write())
 
 

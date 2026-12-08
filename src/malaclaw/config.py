@@ -19,7 +19,10 @@ MAX_PARSE_DEPTH = 64
 MANIFEST_FILE = "validators.json"
 MANIFEST_SCHEMA = "schemas/validators-manifest.schema.json"
 REPORT_SCHEMA = "schemas/validator-report.schema.json"
-CONTRACT_FILES = (MANIFEST_FILE, MANIFEST_SCHEMA, REPORT_SCHEMA)
+CONTRACT_FILES = (
+    MANIFEST_FILE, MANIFEST_SCHEMA, REPORT_SCHEMA,
+    "examples/blocked.json", "examples/fail.json", "examples/pass.json", "examples/producer-partial.json",
+)
 
 
 class ConfigError(ValueError):
@@ -151,7 +154,8 @@ def _load_yaml(path):
     source = _read_bounded(path, "YAML", MAX_CONFIG_BYTES)
     try:
         return _mapping(yaml.load(source, Loader=ConfigLoader), "Application")
-    except (ValueError, yaml.YAMLError) as exc:
+    # Explicit tags such as !!bool or !!timestamp leak lookup and attribute errors.
+    except (ValueError, LookupError, AttributeError, TypeError, OverflowError, yaml.YAMLError) as exc:
         raise ConfigError(f"cannot load YAML: {exc}") from exc
 
 
@@ -216,10 +220,11 @@ def _load_contract(settings, base):
         if name in entries:
             raise ConfigError(f"duplicate manifest validator {name!r}")
         command = _list(entry.get("command"), f"{name}.command")
-        if len(command) < 2 or command[0] != "mrmaliang":
-            raise ConfigError(f"{name}.command must begin with the mrmaliang executable and a verb")
-        if any(not isinstance(arg, str) or (arg and not arg.isprintable()) for arg in command[1:]):
-            raise ConfigError(f"{name}.command arguments must be strings on one line")
+        if len(command) < 2 or command[1] != name.removeprefix("mrmaliang."):
+            raise ConfigError(f"{name}.command must begin with an executable and its declared verb")
+        _string(command[0], f"{name}.command executable")
+        if any(not isinstance(arg, str) or not arg or not arg.isprintable() for arg in command[1:]):
+            raise ConfigError(f"{name}.command arguments must be nonempty strings on one line")
         _manifest_inputs(entry, name)
         _names(entry.get("required_tools"), f"{name}.required_tools")
         if entry.get("report_schema") != REPORT_SCHEMA:
@@ -350,6 +355,9 @@ def _job_order(jobs, roles, contracts, base):
                 artifact_inputs.append(value.removeprefix("artifact:"))
             elif value.startswith("input:"):
                 _relative_parts(value.removeprefix("input:"), f"{field}.inputs.{key}")
+            elif re.match(r"[A-Za-z][A-Za-z0-9_+.-]*:", value):
+                # A misspelled prefix must not become a path that skips the dependency check.
+                raise ConfigError(f"{field}.inputs.{key} has an unknown input prefix: {value!r}")
         consumers[name] = artifact_inputs
         outputs = _names(job.get("outputs", []), f"{field}.outputs")
         for artifact in artifact_inputs + outputs:

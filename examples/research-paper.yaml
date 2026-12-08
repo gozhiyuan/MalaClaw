@@ -3,13 +3,17 @@ kind: Application
 metadata: {name: research-paper, version: 0.1.0, owner: po-mrmaliang}
 backend: orca
 validators:
-  # Provisional fixture derived from PR #15 at this revision. Replace at Phase 1 exit.
+  # Byte-for-byte provisional pin from MrMaLiang PR #15. Update after it merges to main-v2.
   directory: ../tests/fixtures/mrmaliang
-  revision: 4c557eafad1c85edec46263870d7e54700feb273
+  revision: ca7eddf34b110b507233484eafc635f9c04fb346
   sha256:
-    validators.json: e292c5b84372e522aa3778f806777a34101a97cefe8204af32c86ff038ca6886
-    schemas/validators-manifest.schema.json: 05481ed4fbe01fff5d37383f1b7209700b4a6c030b378668eaa5777f71bcc41e
-    schemas/validator-report.schema.json: f209b082915765991e989e8019f65c218bc3886a4eed025f81a4456e9eb5d191
+    validators.json: 3dd5d4f5bca6b80729d89347b61aa64a2572d8e8b4cf855513817c6eb3d77edf
+    schemas/validators-manifest.schema.json: 4fd38b53ec20c42600a8d3416e3b6ecc63f0db1762c5118d56b769c6fa16b0e0
+    schemas/validator-report.schema.json: 0f906319ca695f52b0d3fe1bbc6daedf2e44b2cd499c4ddf68321347f98bb3fe
+    examples/blocked.json: 43b998cabb96b6ec54e71786e73ec9e91c17d3f16519eefbaafc6560b270c55e
+    examples/fail.json: c728f4b51828600d05caad8bcfe86f396cf70674c3edcd2a7de582e0dd292fb6
+    examples/pass.json: 7685ed967a1790999bd6bb2528cb43128c4c03301e3afc2ab7b5e51811c2d36e
+    examples/producer-partial.json: 7218e34bba495a2e37a5068ac7d50cddf265e5a863b79278a9575b10f5df5472
 roles:
   researcher:
     kind: worker

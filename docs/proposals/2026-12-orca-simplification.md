@@ -121,7 +121,7 @@ backend: orca | native                      # native = optional standalone job c
 validators:
   directory: path                          # directory containing MrMaLiang's manifest and schemas (§4.4)
   revision: commit-sha                     # full MrMaLiang commit SHA
-  sha256: { <contract-file>: digest }      # validators.json and both schema files
+  sha256: { <contract-file>: digest }      # validators.json, both schemas, and example reports
 roles:                                      # -> Orca bots (Organization) or worker profiles (Application)
   <role-id>:
     kind: bot | worker
@@ -153,7 +153,8 @@ automations: [ { name, bot: role-id, trigger: cron|preset, prompt: path } ]
 
 `input:<relative-path>` names a file supplied under the run's input directory. The path must be nonempty and may not
 contain `..` segments. `artifact:<artifact-id>` names an accepted output from an upstream job. A bare local path is
-resolved relative to the YAML file if it is relative.
+resolved relative to the YAML file if it is relative. Any other `word:` prefix is rejected, so a local file whose first
+segment contains a colon is written as `./name:part`.
 
 Phase 1 validates a closed Application schema. `groups`, `policies`, `automations`, and role `owns` are deferred.
 
@@ -250,7 +251,7 @@ asserts that `git status --porcelain` in the worktree is empty after `collect`.
 | MrMaLiang exposes | MalaClaw references |
 | --- | --- |
 | CLI verbs `mrmaliang <verb>` take named path arguments. The JSON report is written on success and failure. The manifest's `exit_codes` table defines the mapping from codes 0–4 to report statuses. | Qualified validator names in artifact contracts, with concrete artifact paths bound to named inputs. |
-| `validators.json` declares `schema_version`, `exit_codes` and entries with `mrmaliang.<verb>` name, argv template, structured inputs, report schema, required tools, timeout, network permission, gate status, and implementation status. Only `gate: true` entries may serve as deliverable gates. | `validators.directory`, upstream commit, and SHA-256 digests for the manifest and both schemas. MalaClaw reads the files directly and fills the argv placeholders for implemented commands. |
+| `validators.json` declares `schema_version`, `exit_codes` and entries with `mrmaliang.<verb>` name, argv template, structured inputs, report schema, required tools, timeout, network permission, gate status, and implementation status. Only `gate: true` entries may serve as deliverable gates. | `validators.directory`, upstream commit, and SHA-256 digests for the manifest, schemas, and example reports. MalaClaw reads the files directly and fills the argv placeholders for implemented commands. |
 | One JSON report per run, written on failure too, conforming to the **single versioned JSON Schema MrMaLiang owns** (their proposal §4). The fields are listed here for reference only, not redefined: `schema_version`, `validator`, `version`, `operation`, `status`, `tools` (Pandoc, Matplotlib, pypdf versions), `inputs[{path, sha256}]`, `findings[{id, severity, claim_ref, source_ref, message}]`, `check_ids`, `outputs[{path, sha256}]`. Its `status` is one of `pass`, `fail`, `invalid`, `blocked`, `error`, one per exit code 0–4. | `accept()` validates the report against the pinned MrMaLiang schema, stores it with the artifact, and gates on exit code, `status` and gate type. **MalaClaw defines no report fields of its own.** |
 | Orca skills (`SKILL.md`) with the same names, for bots to call directly | Role templates may list skills by name |
 | Sources, evidence store, citation and claim validation, render, templates | Nothing. MrMaLiang depends on nothing in MalaClaw for domain capability. |

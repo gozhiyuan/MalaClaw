@@ -1,10 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/gozhiyuan/MrMaLiang/schemas/validator-report.schema.json",
   "title": "MrMaLiang validator report",
-  "description": "The one JSON report every mrmaliang CLI verb writes, on success and on failure. Owned by MrMaLiang; consumed by MalaClaw and Orca skills. See docs/validator-contract.md.",
+  "description": "The one JSON report every mrmaliang CLI verb writes, on success and on failure. Owned by MrMaLiang. Within a major version, objects are open: consumers ignore fields they do not know. See docs/validator-contract.md.",
   "type": "object",
-  "additionalProperties": true,
   "required": [
     "schema_version",
     "validator",
@@ -19,7 +17,7 @@
   ],
   "properties": {
     "schema_version": {
-      "description": "MAJOR.MINOR of this report schema. A consumer rejects a report whose major it does not know.",
+      "description": "MAJOR.MINOR of this report schema. A consumer accepts any minor of a major it knows and rejects an unknown major.",
       "type": "string",
       "pattern": "^1\\.(0|[1-9][0-9]*)$"
     },
@@ -33,186 +31,140 @@
       "minLength": 1
     },
     "operation": {
-      "description": "Name of the manifest entry that ran.",
+      "description": "The validators.json entry name that ran, e.g. mrmaliang.validate-claims.",
       "type": "string",
       "pattern": "^mrmaliang\\.[a-z][a-z0-9-]*$"
     },
     "status": {
-      "description": "One to one with the process exit code: pass 0, fail 1, invalid 2, blocked 3, error 4.",
-      "enum": [
-        "pass",
-        "fail",
-        "invalid",
-        "blocked",
-        "error"
-      ]
+      "description": "One to one with the process exit code, per the manifest's top-level exit_codes: pass 0, fail 1, invalid 2, blocked 3, error 4.",
+      "enum": ["pass", "fail", "invalid", "blocked", "error"]
     },
     "tools": {
-      "description": "Versions of the external tools the run used or probed; null when the tool is absent.",
+      "description": "Open map of the tools this run used or probed to their version. null means the probe found nothing; it does not by itself mean blocked.",
       "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/tool_version"
-      }
+      "propertyNames": {"pattern": "^[a-z][a-z0-9_.-]*$"},
+      "additionalProperties": {"type": ["string", "null"], "minLength": 1}
     },
     "inputs": {
-      "description": "Every input file read, with its digest. Directories are listed file by file.",
+      "description": "Every input file read, with its digest. Directory inputs are listed file by file.",
       "type": "array",
-      "items": {
-        "$ref": "#/$defs/digest"
-      }
+      "items": {"$ref": "#/$defs/digest"}
     },
     "findings": {
       "type": "array",
-      "items": {
-        "$ref": "#/$defs/finding"
-      }
+      "items": {"$ref": "#/$defs/finding"}
     },
     "check_ids": {
       "description": "Identifiers of the checks that ran, so a pass says what it covered.",
       "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      },
+      "items": {"type": "string", "minLength": 1},
       "uniqueItems": true
     },
     "outputs": {
       "description": "Every file written besides the report itself, with its digest.",
       "type": "array",
-      "items": {
-        "$ref": "#/$defs/digest"
-      }
+      "items": {"$ref": "#/$defs/digest"}
     },
     "delivery": {
-      "description": "Producers only: whether every planned output was written. A partial delivery is not a validation result.",
-      "enum": [
-        "complete",
-        "partial"
-      ]
+      "description": "Required on producer reports, absent on gate reports. complete only with status pass.",
+      "enum": ["complete", "partial"]
     }
   },
   "allOf": [
     {
       "description": "A pass carries no error-severity finding.",
-      "if": {
-        "properties": {
-          "status": {
-            "const": "pass"
-          }
-        }
-      },
+      "if": {"properties": {"status": {"const": "pass"}}},
       "then": {
         "properties": {
           "findings": {
-            "items": {
-              "properties": {
-                "severity": {
-                  "not": {
-                    "const": "error"
-                  }
-                }
-              }
-            }
+            "items": {"properties": {"severity": {"not": {"const": "error"}}}}
           }
         }
       }
     },
     {
-      "description": "Every non-pass status explains itself with at least one error-severity finding.",
-      "if": {
-        "properties": {
-          "status": {
-            "not": {
-              "const": "pass"
-            }
-          }
-        }
-      },
+      "description": "Every non-pass status explains itself with at least one error-severity finding, and never claims a complete delivery.",
+      "if": {"properties": {"status": {"not": {"const": "pass"}}}},
       "then": {
         "properties": {
           "findings": {
-            "contains": {
-              "properties": {
-                "severity": {
-                  "const": "error"
-                }
-              },
-              "required": [
-                "severity"
-              ]
-            }
-          }
+            "contains": {"properties": {"severity": {"const": "error"}}, "required": ["severity"]}
+          },
+          "delivery": {"const": "partial"}
         }
       }
+    },
+    {
+      "description": "Producers of schema 1.0 must report delivery.",
+      "if": {
+        "properties": {"operation": {"$ref": "#/$defs/producer_operations"}},
+        "required": ["operation"]
+      },
+      "then": {"required": ["delivery"]}
+    },
+    {
+      "description": "Gates of schema 1.0 never report delivery.",
+      "if": {
+        "properties": {"operation": {"$ref": "#/$defs/gate_operations"}},
+        "required": ["operation"]
+      },
+      "then": {"not": {"required": ["delivery"]}}
     }
   ],
   "$defs": {
-    "tool_version": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "minLength": 1
+    "gate_operations": {
+      "enum": [
+        "mrmaliang.validate-bundle",
+        "mrmaliang.validate-manuscript",
+        "mrmaliang.validate-claims",
+        "mrmaliang.validate-assets",
+        "mrmaliang.validate-readiness"
+      ]
+    },
+    "producer_operations": {
+      "enum": [
+        "mrmaliang.prepare-sources",
+        "mrmaliang.render",
+        "mrmaliang.package",
+        "mrmaliang.doctor"
+      ]
     },
     "digest": {
       "type": "object",
-      "additionalProperties": true,
-      "required": [
-        "path",
-        "sha256"
-      ],
+      "required": ["name", "path", "sha256"],
       "properties": {
-        "path": {
+        "name": {
+          "description": "The manifest input name this file belongs to, or out_dir for an output.",
           "type": "string",
-          "minLength": 1
+          "pattern": "^[a-z][a-z0-9_]*$"
         },
-        "sha256": {
+        "path": {
+          "description": "Relative to the path passed for that input or output, with / separators. \".\" when the argument is the file itself. Never absolute and never containing a .. segment.",
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
-        }
+          "pattern": "^(\\.|(?!/)(?!(.*/)?\\.\\.?(/|$))(?!.*\\\\)(?!.*//)(?!.*/$).+)$"
+        },
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "finding": {
       "type": "object",
-      "additionalProperties": true,
-      "required": [
-        "id",
-        "severity",
-        "claim_ref",
-        "source_ref",
-        "message"
-      ],
+      "required": ["id", "severity", "claim_ref", "source_ref", "message"],
       "properties": {
         "id": {
           "description": "Stable check identifier that produced the finding; appears in check_ids.",
           "type": "string",
           "minLength": 1
         },
-        "severity": {
-          "enum": [
-            "error",
-            "warning",
-            "info"
-          ]
-        },
+        "severity": {"enum": ["error", "warning", "info"]},
         "claim_ref": {
           "description": "The claim or manuscript location concerned, or null.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "source_ref": {
           "description": "The source key and locator concerned, or null.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
-        "message": {
-          "type": "string",
-          "minLength": 1
-        }
+        "message": {"type": "string", "minLength": 1}
       }
     }
   }
