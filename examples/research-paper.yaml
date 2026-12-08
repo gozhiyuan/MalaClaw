@@ -1,0 +1,43 @@
+apiVersion: malaclaw/v1
+kind: Application
+metadata: {name: research-paper, version: 0.1.0, owner: po-mrmaliang}
+backend: orca
+validators:
+  # Replace with the pinned MrMaLiang manifest when its Phase 2 lands.
+  manifest: ../tests/fixtures/mrmaliang/validators.json
+roles:
+  researcher:
+    kind: worker
+    template: templates/roles/researcher.md
+    agent: {primary: claude, fallback: codex, model_class: strong}
+  writer:
+    kind: worker
+    template: templates/roles/writer.md
+    agent: {primary: claude, fallback: codex, model_class: strong}
+artifacts:
+  sources:
+    paths: ["sources/**"]
+    contract:
+      validators:
+        - {name: mrmaliang.sources.check, gate: deliverable}
+  manuscript:
+    paths: [manuscript.md, refs.bib, package.zip]
+    contract:
+      producers: [mrmaliang.manuscript.render, mrmaliang.manuscript.package]
+      validators:
+        - {name: mrmaliang.citations.validate, gate: deliverable}
+        - {name: mrmaliang.readiness.validate, gate: advisory, after: [mrmaliang.citations.validate]}
+jobs:
+  gather:
+    role: researcher
+    brief: briefs/gather.md
+    inputs: {brief: "input:brief.md"}
+    outputs: [sources]
+    limits: {wall_seconds: 1800}
+  draft:
+    role: writer
+    brief: briefs/draft.md
+    inputs: {sources: "artifact:sources"}
+    outputs: [manuscript]
+    depends_on: [gather]
+    limits: {wall_seconds: 2400}

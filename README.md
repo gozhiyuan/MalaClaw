@@ -33,3 +33,11 @@ Lifecycle guarantees:
 Tests set `MALACLAW_FORBID_REAL_CLAUDE=1`, which refuses the real `claude` executable.
 
 Development: `uv run pytest -q` (fake Claude CLI; no live calls).
+
+Install `malaclaw[config]` for offline Application validation and planning. Use a manifest path relative to the YAML file or `package:resource` for an installed package. The plan shows Orca commands and validator commands with placeholders for task IDs, rendered briefs, and staged files.
+
+```bash
+uv run --extra config malaclaw config validate examples/research-paper.yaml
+uv run --extra config malaclaw config plan examples/research-paper.yaml
+uv run --extra config pytest -q
+```

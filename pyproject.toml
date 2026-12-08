@@ -5,6 +5,9 @@ description = "Persistent, observable, bounded and resumable execution core for 
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+config = ["PyYAML>=6"]
+
 [project.scripts]
 malaclaw = "malaclaw.cli:main"
 

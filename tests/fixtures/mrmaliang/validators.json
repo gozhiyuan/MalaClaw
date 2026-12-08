@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "validators": [
+    {
+      "name": "mrmaliang.sources.check",
+      "command": ["mrmaliang", "sources", "check"],
+      "input_paths": ["sources"],
+      "report_schema": "report.schema.json",
+      "timeout_seconds": 30,
+      "network": false,
+      "gate": true,
+      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+    },
+    {
+      "name": "mrmaliang.manuscript.render",
+      "command": ["mrmaliang", "manuscript", "render"],
+      "input_paths": ["manuscript.md", "refs.bib"],
+      "report_schema": "report.schema.json",
+      "timeout_seconds": 120,
+      "network": false,
+      "gate": false,
+      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+    },
+    {
+      "name": "mrmaliang.manuscript.package",
+      "command": ["mrmaliang", "manuscript", "package"],
+      "input_paths": ["manuscript.md", "refs.bib"],
+      "report_schema": "report.schema.json",
+      "timeout_seconds": 120,
+      "network": false,
+      "gate": false,
+      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+    },
+    {
+      "name": "mrmaliang.citations.validate",
+      "command": ["mrmaliang", "citations", "validate"],
+      "input_paths": ["manuscript.md", "refs.bib"],
+      "report_schema": "report.schema.json",
+      "timeout_seconds": 60,
+      "network": false,
+      "gate": true,
+      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+    },
+    {
+      "name": "mrmaliang.readiness.validate",
+      "command": ["mrmaliang", "readiness", "validate"],
+      "input_paths": ["manuscript.md", "refs.bib"],
+      "report_schema": "report.schema.json",
+      "timeout_seconds": 60,
+      "network": false,
+      "gate": false,
+      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+    }
+  ]
+}
