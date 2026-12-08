@@ -9,6 +9,23 @@ tools and validators. MalaClaw must not duplicate the Orca scheduler, supervisor
 
 Paths are relative to the MalaClaw repository unless prefixed `MrMaLiang/`.
 
+> **CTO review 2026-12-08 (boundary verdict on PR #8): the direction was agreed; the blocking items are resolved in
+> this revision.**
+> - **B1** Orca auto-continue after a usage limit (`orcaContinues=true`): §5 G6 now stops or abandons the dispatch
+>   and fences the attempt, tests the auto-continue case, and requires no second live attempt.
+> - **B2** Fake-worker fidelity: new gate **G0** in §5. G1–G6 count only on a path proven equal to `worker-start --agent`.
+> - **B3** Timeout: §5 G2 and D2 now state that the Orca-mode wall limit is soft. The pass bar is a measured maximum
+>   overrun, and live ceiling = invocations × (wall_seconds + overrun). The Orca feature request is kept.
+> - **B4** Staging: §4.3 stages under `$MALACLAW_HOME/stages/`, outside any worktree, with an exclude-rule fallback
+>   and a clean-`git status` test.
+> - Non-blocking items are also applied:
+>   - The store never answers liveness; Orca wins and a disagreement leads to `uncertain` (§2).
+>   - The `worker_cap` preflight is a refusal check only (§2).
+>   - `kind: Organization` is deferred to Appendix A, with the group drift noted.
+>   - `schema_version`, a pinned contract test and validator rules (§4.4, §6 P1).
+>   - Isolated `orca serve` only (§5).
+>   - Conditions on D5 (§4.3, §8).
+
 ---
 
 ## 1. Stability of main-v2
@@ -60,16 +77,16 @@ Orca mode. **Remove** = nothing qualifies today.
 | --- | --- | --- | --- |
 | **JobSpec** `jobs.py:18-71` (~55) | Declares the unit: app, job_type, inputs, adapter, prompt, workspace plan, outputs, validator, limits, budget | `spec_hash`/`input_hash` (`jobs.py:59-65`) drive reuse | **Keep.** It is the portable unit of work. Change `validator: "module:function"` (`jobs.py:44`, loaded in-process by `jobs.py:402-406`) to a validator-manifest name (§4.4). `adapter`/`adapter_options` become backend-specific. |
 | Reuse `jobs.py:170-177` (8) | Returns a completed run with a verified `complete` artifact for an identical spec and inputs | `test_admission.py` (reuse, corrupt skip) | **Keep.** It is cheap, backend-neutral and has no Orca equivalent. |
-| **Admission / capacity** `jobs.py:199-202`, `home.py:60-64` (~10) | Global cap on live attempts (default 3) | `test_admission.py` | **Delegate.** The studio cap is enforced by the coordinator's `orca orchestration worker-list --terminal-state active` check (studio operating model §4). Orca does not enforce it, so the adapter runs the same check before `worker-start` and refuses to start above the cap. |
+| **Admission / capacity** `jobs.py:199-202`, `home.py:60-64` (~10) | Global cap on live attempts (default 3) | `test_admission.py` | **Delegate.** The studio cap is enforced by the coordinator's `orca orchestration worker-list --terminal-state active` check (studio operating model §4). Orca does not enforce it, so the adapter runs the same check before `worker-start` and refuses to start above the cap. This preflight is **a refusal check only**: it is not atomic across bots (two coordinators can both pass it), so the studio dispatch rules still apply. |
 | **Budget** `jobs.py:124-153,203-231`, `store.py:14-15` (~60) | Invocation, token (soft) and cumulative wall limits charged per admitting attempt | `test_budget_ownership.py`, `test_wall_budget.py` | **Native-only** for token and wall limits. Orca exposes no usage receipt or per-task spend cap (CTO report capability matrix, still true on 1.4.296). In Orca mode only the **invocation count** is known: one count per `worker-start`. Tokens stay `unknown` (decision D3). |
 | Qualification gate in admission `jobs.py:116-121,232-235` | Blocks unqualified adapter configs | `test_native_audit.py` | **Native-only.** In Orca mode, Orca launches the agent with its own flags, so MalaClaw's `ARG_TEMPLATE` is never applied. |
 | **launch / prepare_workdir** `jobs.py:255-374` (~120) | Materialises read-only inputs, seeds `out/`, writes the guard manifest, spawns the detached supervisor | `test_startup.py` | Split. **Keep** `prepare_workdir` + `guard_manifest` (`jobs.py:284-329`): the Orca adapter uses them to stage a per-dispatch directory in the worker's worktree. **Native-only**: `launch` (`jobs.py:340-374`). |
 | **reconcile / cancel / settle** `jobs.py:440-597` (~160) | Crash reconciliation by pid and start time, cancel request, `uncertain` quarantine, manual settle | `test_lifecycle.py`, `test_guardian_uncertain.py` | **Native-only**, and replaced in Orca mode by `worker-stop` / `worker-abandon` / `worker-show` after the proof gates in §5. The **semantics** are kept: `stop_unknown` maps to the existing `uncertain` phase, which blocks replacement. |
 | **resume** `jobs.py:600-617` (~18) | New attempt seeded from the newest verified snapshot, plus optional `CONTINUE.md` | `test_snapshot_resume.py` | **Keep** the seeding logic, which is backend-neutral. In Orca mode the new attempt is `worker-start --task <id> --retry-of <dispatch>` in the same worktree. |
-| **supervise** `supervise.py` (299) | Per-attempt detached process: handshake, guardian launch, deadline, cancel poll, partial snapshots, finalize, crash cleanup | `test_supervise.py`, `test_startup.py` | **Native-only.** Orca supervises workers. Skip it in Orca mode only after gates G1–G6 (§5). Two parts are reused by the Orca collector: `finalize`'s order of checks (`supervise.py:233-248`: guard manifest, then outputs, then validator, then publish) and `validate()` (`supervise.py:275-284`). |
+| **supervise** `supervise.py` (299) | Per-attempt detached process: handshake, guardian launch, deadline, cancel poll, partial snapshots, finalize, crash cleanup | `test_supervise.py`, `test_startup.py` | **Native-only.** Orca supervises workers. Skip it in Orca mode only after gates G0–G6 (§5). Two parts are reused by the Orca collector: `finalize`'s order of checks (`supervise.py:233-248`: guard manifest, then outputs, then validator, then publish) and `validate()` (`supervise.py:275-284`). |
 | **guardian** `guardian.py` (144) | Launch shim: waits for "G", writes the launch marker, stops the group on supervisor loss or hard deadline, kills its own group when blind | `test_process_tree.py`, `test_guardian_uncertain.py` | **Native-only.** **Seam:** `MrMaLiang/evaluation/run_case.py:336` invokes `python -m malaclaw.guardian` directly. Do not move it until MrMaLiang drops that call. |
 | **procs** `procs.py` (148) | Process identity (pid + start time), group signalling, member enumeration, `stop_worker` | `test_procs.py`, `test_process_tree.py` | **Native-only.** |
-| **store** `store.py` (167) | SQLite+WAL: budgets, runs, attempts, usage, artifacts index, migration | `test_store.py` | **Keep, as app-state only.** In Orca mode it holds the run → Orca Run/Task/Dispatch binding, usage (known/unknown) and the artifact index. It is **not** the authority for task or worker state: Orca is. Phase 2 adds `attempts.backend` and `attempts.backend_handle`. pid columns stay null in Orca mode. |
+| **store** `store.py` (167) | SQLite+WAL: budgets, runs, attempts, usage, artifacts index, migration | `test_store.py` | **Keep, as app-state only.** In Orca mode it holds the run → Orca Run/Task/Dispatch binding, usage (known/unknown) and the artifact index. It is **not** the authority for task or worker state: Orca is. Phase 2 adds `attempts.backend` and `attempts.backend_handle`. pid columns stay null in Orca mode. In Orca mode the store **never** answers "is this worker alive or done": `inspect()` always re-reads Orca (`worker-show`). If the store and Orca disagree, Orca wins and the run goes to `uncertain`. |
 | **artifacts** `artifacts.py` (136) | Content-addressed immutable snapshots, symlink/special-file refusal, fenced publish, verify, orphan scan | `test_artifacts.py` | **Keep.** Orca has no acceptance step. This is MalaClaw's core value in Orca mode. The fence check (`artifacts.py:97-104`) binds publish to the current attempt, which in Orca mode is the current Dispatch. |
 | **claude_code** `adapters/claude_code.py` (144) | Flag template, executable identity, stream-JSON usage parser, quota/auth classifier | `test_claude_adapter.py`; live attempt 3 | **Native-only.** This differs from the review's "keep". In Orca mode the session belongs to Orca, so neither the flags nor the `events.jsonl` exist for MalaClaw. `classify_failure` (`claude_code.py:131-137`) is reused on the worker's report text to keep `provider_quota` distinct from other failures. |
 | **qualify** `qualify.py` (252) | Live probes (identity, write/read escape, code exec, customisation isolation, accounting, cancellation) | `test_qualify.py`, `test_native_audit.py`; attempt 3 supported | **Native-only, kept.** Its probe design is reused as the template for the Orca canary (§5, G7). It cannot qualify an Orca launch because it builds its own command (`qualify.py:133-144`). |
@@ -96,7 +113,7 @@ Orca mode. **Remove** = nothing qualifies today.
 
 ```yaml
 apiVersion: malaclaw/v1
-kind: Application | Organization
+kind: Application                           # Organization: deferred, see §3.4 and Appendix A
 metadata: { name: str, version: semver, owner: bot-name }
 backend: orca | native                      # native = optional standalone job core
 validators: { manifest: path-or-package }   # MrMaLiang validators.json (§4.4)
@@ -164,60 +181,10 @@ jobs:
 | Artifact contract | Run by `malaclaw orca collect` after `worker_done`. Deliverable gates decide `complete` vs `rejected`. Advisory results are recorded and never block. |
 | Owner | `po-mrmaliang` bot Item, linked with `bot item link <n> dispatch:<id>` |
 
-### 3.4 Example: `software-studio` (derived from the studio Orca org)
+### 3.4 `kind: Organization` is deferred
 
-Derived from `bot.json` files and `studio-operating-model.md`, summarised here. Role templates are referenced by path.
-No SOUL or MEMORY text is copied.
-
-```yaml
-apiVersion: malaclaw/v1
-kind: Organization
-metadata: { name: software-studio, version: 0.1.0, owner: ceo }
-backend: orca
-roles:
-  ceo:             { kind: bot, template: templates/studio/ceo.md,     agent: { primary: codex,  fallback: claude }, owns: [strategy, portfolio, capacity-priorities] }
-  cto:             { kind: bot, template: templates/studio/cto.md,     agent: { primary: claude, fallback: codex  }, owns: [architecture, standards, capacity-ledger] }
-  staff-tech-lead: { kind: bot, template: templates/studio/stl.md,     agent: { primary: codex,  fallback: claude }, owns: [hard-problems, design] }
-  po-malaclaw:     { kind: bot, template: templates/studio/po.md,      agent: { primary: claude, fallback: codex  }, owns: [repo:MalaClaw] }
-  po-mrmaliang:    { kind: bot, template: templates/studio/po.md,      agent: { primary: claude, fallback: codex  }, owns: [repo:MrMaLiang] }
-  po-gifbattle:    { kind: bot, template: templates/studio/po.md,      agent: { primary: claude, fallback: codex  }, owns: [repo:GIFBattle] }
-  po-omnimemory:   { kind: bot, template: templates/studio/po.md,      agent: { primary: codex,  fallback: claude }, owns: [repo:OmniMemory], private_data: true }
-  po-chessai:      { kind: bot, template: templates/studio/po.md,      agent: { primary: codex,  fallback: claude }, owns: [repo:ChessAI] }
-  po-blog:         { kind: bot, template: templates/studio/po.md,      agent: { primary: codex,  fallback: claude }, owns: [repo:Blog] }
-  reviewer-1:      { kind: bot, template: templates/studio/reviewer.md, agent: { primary: codex, fallback: claude }, owns: [correctness, tests] }
-  reviewer-2:      { kind: bot, template: templates/studio/reviewer.md, agent: { primary: claude, fallback: codex }, owns: [architecture, performance] }
-  security:        { kind: bot, template: templates/studio/security.md, agent: { primary: codex, fallback: claude }, owns: [security, privacy] }
-  growth:          { kind: bot, template: templates/studio/growth.md,  agent: { primary: claude, fallback: codex  }, owns: [gtm, content] }
-  implementer:     { kind: worker, agent: { primary: any, model_class: strong|light } }   # dispatched, never a bot
-groups:
-  studio-hq:   { members: [ceo, cto, po-*, growth] }
-  engineering: { members: [cto, staff-tech-lead, po-*, reviewer-1, reviewer-2, security] }
-policies:
-  worker_cap: 3
-  review_by_risk:
-    - { change: docs-or-config-no-behaviour,          reviewers: [] }            # PO self-check
-    - { change: feature-or-bugfix,                    reviewers: [reviewer-1] }
-    - { change: interface-datamodel-migration-perf,   reviewers: [reviewer-1, reviewer-2] }
-    - { change: auth-secrets-sensitive-deps-network,  reviewers: [+security] }
-    - { change: cross-project-or-infra,               reviewers: [+cto] }
-  retry: { mode: explicit, max_failed_starts: 3, on_provider_limit: fallback_agent }
-  checkpoints: { file: .orca-checkpoint.md }
-  approvals_required: [merge, deploy, publish, spend, irreversible]
-automations:
-  - { name: weekly-portfolio-review, bot: ceo, trigger: weekly, prompt: templates/studio/portfolio-review.md }
-```
-
-| Config element | Native Orca object | Enforced by |
-| --- | --- | --- |
-| `roles.<id>` with `kind: bot` | Bot home `~/.orca/bots/<id>/` (`bot.json` `agent` = `primary`, SOUL from `template`) | Orca. MalaClaw only reports drift (P1). Creation goes through `orca bot create`, which needs owner acceptance. |
-| `agent.fallback` | `worker-start --retry-of <dispatch> --agent <fallback>`. A bot's own chat has no automatic fallback (model §5). | Coordinator bot |
-| `groups` | Group bots (`~/.orca/bots/group-*`) | Orca |
-| `worker_cap` | `orchestration worker-list --terminal-state active --environment local` checked before each start | Adapter preflight (Orca does not enforce it) |
-| `review_by_risk` | `orchestration send --type question` to reviewer bots, and a reviewer worker if needed | Coordinator bot. The config is the single readable table. |
-| `retry.max_failed_starts: 3` | Orca's `circuit_broken` after 3 failed Dispatches in a `--retry-of` chain | Orca (native) |
-| `checkpoints` | `.orca-checkpoint.md` + Item comments | Convention |
-| `approvals_required` | `orchestration gate-create` / Item "Needs you" | Orca gate + founder |
-| `automations` | `orca automations create --bot ceo --trigger weekly …` | Orca |
+Phase 1 proves only `kind: Application` and the validator manifest. The `software-studio` organization example is
+kept as a later example in Appendix A. It is not a Phase 1 deliverable.
 
 ---
 
@@ -253,7 +220,7 @@ outputs, then contract validators, then `artifacts.publish` (fenced). This is to
 | `src/malaclaw/config.py` | 150 | Loads and validates `malaclaw/v1`. `plan()` emits the Orca command list (dry run). `drift()` compares the result with `bot.json`. |
 | `src/malaclaw/store.py` migration | 20 | `attempts.backend`, `attempts.backend_handle` (JSON: run/task/dispatch ids) |
 | `src/malaclaw/cli.py` | 40 | `config validate|plan|drift`, `orca start|collect|cancel` |
-| `tests/fakes/fake_orca.py` + tests | 300 | Fake `orca` CLI with scripted receipts (`stop_unknown`, `lost`, late `worker_done`, replayed request) |
+| `tests/fakes/fake_orca.py` + tests | 300 | Fake `orca` CLI with scripted receipts: `stop_unknown`, `lost`, late or repeated `worker_done`, replayed request, `orcaContinues=true`. Also a clean `git status` after `collect`, and idempotent `collect`. |
 
 Total: about 600 LOC of production code, plus about 300 LOC of tests. The native core is unchanged.
 
@@ -263,11 +230,11 @@ Total: about 600 LOC of production code, plus about 300 LOC of tests. The native
 | --- | --- | --- |
 | 1 Admit | `admit()` reuse check, then record a run with `backend=orca`. No capacity or budget admission (§2). | — |
 | 2 Preflight | Cap check | `worker-list --terminal-state active --environment local --json`; refuse if ≥ `worker_cap` |
-| 3 Stage | `prepare_workdir` into `<worktree>/.malaclaw/<run>/<attempt>/` (read-only inputs, `out/`, guard manifest) | Worktree from `--worktree` selector |
+| 3 Stage | `prepare_workdir` into `$MALACLAW_HOME/stages/<run>/<attempt>/` (read-only inputs, `out/`, guard manifest). This is **outside the tracked tree** of any product worktree. The brief gives the worker the absolute stage path. | Worktree from `--worktree` selector; the worker's cwd stays the worktree |
 | 4 Task | Render the brief: `spec.prompt`, the stage path, and "write only under `out/`, finish with `worker_done`" | `task-create --spec-file brief.md --task-title <job> [--deps …] --run <run>` |
 | 5 Dispatch | Store the handle `{run, task, dispatch}`, fenced by attempt | `worker-start --task <t> --worktree <sel> --agent <role.primary> --model … --retry-request <attempt_id> --json` |
-| 6 Wake | **No polling.** The coordinator bot is woken by `worker_done`, then runs `malaclaw orca collect <run>`. | `worker_done` mail; `worker-show --dispatch <d> --json` |
-| 7 Accept | `accept()`: guard manifest, outputs, deliverable validators, then publish `complete` or `rejected`. Advisory validators are recorded. Usage: `invocations=1` known, tokens `unknown`. | Report text kept only as a diagnostic |
+| 6 Wake | **No polling.** The coordinator bot is woken by `worker_done`, then runs `malaclaw orca collect <run>`. `collect` is **idempotent**: `worker_done` mail can repeat, and a second collect of an attempt that already ended is a no-op that returns the recorded verdict. | `worker_done` mail; `worker-show --dispatch <d> --json` |
+| 7 Accept | `accept()`: guard manifest, outputs, deliverable validators, then publish `complete` or `rejected`. Advisory validators are recorded. Usage: `invocations=1` known, tokens `unknown`. Before accepting, `collect` checks that the dispatch is still the attempt's current, un-fenced one (see G6). | Report text kept only as a diagnostic |
 | 8 Cancel | `stopped` → `cancelled` + partial publish. `unknown` → phase `uncertain` (existing semantics, `jobs.py:491-497`). | `worker-stop --dispatch <d>`: confirmed or `stop_unknown` |
 | 9 Resume | Seed `out/` from the newest verified snapshot (`jobs.py:606-614`), new attempt and fence | `worker-start --task <t> --retry-of <d> --worktree <same> [--agent <fallback>]` |
 
@@ -275,17 +242,41 @@ The coordinator is **a bot chat** (the owning PO), not a headless MalaClaw daemo
 the CTO report's open question about a stable non-interactive coordinator (decision D5). `worker_done` is a
 transport outcome. Only `accept()` produces an accepted artifact.
 
+Conditions on the coordinator chat (D5):
+- The chat only **triggers deterministic commands** (`malaclaw orca start|collect|cancel`). `collect` and `accept()`
+  decide `complete` or `rejected`.
+- The chat never judges a gate and never overrides a rejection. An override needs a recorded PO or founder decision
+  on the Item, and MalaClaw records who made it.
+- The chat shares provider quota with its workers. If the chat is blocked on a usage limit, collection waits but
+  nothing is lost: worker output stays in the stage directory and the Dispatch record stays in Orca. The Item lists
+  runs waiting for collection (`malaclaw orca pending`).
+
+Staging is never inside a product worktree's tracked tree (B4). If a deployment must stage inside the worktree, the
+adapter adds `.malaclaw/` to the worktree's `.git/info/exclude` before `start`. In both layouts, a fake-orca test
+asserts that `git status --porcelain` in the worktree is empty after `collect`.
+
 ### 4.4 Boundary with MrMaLiang (agreed with PO-MrMaLiang)
 
 | MrMaLiang exposes | MalaClaw references |
 | --- | --- |
 | CLI verbs `mrmaliang <noun> <verb> --json --out <path>`; exit 0 pass, 1 fail, 2 error | Validator **names** in artifact contracts |
-| `validators.json` manifest: name, command, input paths, report schema path | `validators.manifest` in config. MalaClaw resolves name → command and **copies no logic**. |
-| Report `{validator, version, status, inputs[{path, sha256}], findings[{id, severity, claim_ref, source_ref, message}], summary}` | `accept()` stores the report in the artifact and gates on `status` and the gate type |
+| `validators.json` manifest: `schema_version`, then per validator name, command, input paths, report schema path, timeout, network (default `false`) | `validators.manifest` in config. MalaClaw resolves name → command and **copies no logic**. |
+| Report `{schema_version, validator, version, status, inputs[{path, sha256}], findings[{id, severity, claim_ref, source_ref, message}], summary}` | `accept()` stores the report in the artifact and gates on `status` and the gate type |
 | Orca skills (`SKILL.md`) with the same names, for bots to call directly | Role templates may list skills by name |
 | Sources, evidence store, citation and claim validation, render, templates | Nothing. MrMaLiang depends on nothing in MalaClaw for domain capability. |
 
 The native job core stays an optional standalone backend that no Orca bot is required to use.
+
+**Contract ownership and rules.**
+- `validators.json` and every report carry `schema_version`. MrMaLiang owns both schemas. MalaClaw refuses a manifest
+  or report whose major version it does not support.
+- MalaClaw CI runs a contract test against a **pinned MrMaLiang revision**: it resolves the four names, runs each
+  verb on a fixture, and validates the report against the pinned schema. "Manifest schema agreed and pinned" is an
+  explicit Phase 1 exit criterion (§6).
+- Each validator is **deterministic** for given inputs. It uses **no network** unless the manifest declares it, and it
+  declares a **timeout**: `accept()` kills a validator that exceeds it and counts the result as `error`.
+- Exit 2 (`error`), a missing or malformed report, and a timeout are **never treated as pass**. On a deliverable gate
+  they lead to `rejected`. On an advisory gate they are recorded as `error`.
 
 **Migration seams found** (MrMaLiang main-v2 imports MalaClaw today; `MrMaLiang/pyproject.toml:6,15` declares
 `malaclaw` as an editable path dependency):
@@ -303,19 +294,20 @@ The native job core stays an optional standalone backend that no Orca bot is req
 
 ## 5. Proof gates before skipping supervise and guardian in Orca mode
 
-The rule: Orca mode may run without `supervise.py`/`guardian.py`/`procs.py` only after G1–G6 pass against the
-**installed Orca**. The tests use **fake workers, with no provider**. Shell scripts run in Orca terminals through
-`orca terminal create` + `worker-start --terminal <handle>`, and some use an isolated `orca serve` runtime. Whether a
-`--terminal`-bound shell counts as a supervised worker for `worker-stop` is itself the first thing G1 must establish.
+The rule: Orca mode may run without `supervise.py`/`guardian.py`/`procs.py` only after G0–G6 pass against an
+**isolated `orca serve` runtime** of the installed version (never the founder's running Orca). The tests use
+**fake workers, with no provider**. G0 comes first: unless the fake worker goes through the same lifecycle as a real
+`worker-start --agent` worker, G1–G6 would test a different lifecycle.
 
 | Gate | main-v2 guarantee today (code) | Orca mechanism that would replace it | Offline test that proves it |
 | --- | --- | --- | --- |
+| **G0 Fake-worker fidelity** | n/a. Native tests drive the real supervisor and guardian with `fake_claude.py` as the executable (`tests/fakes/fake_claude.py`), so the lifecycle under test is the production one. | The worker-start path: Dispatch creation, `worker-stop`, `worker-abandon`, `lost`/`exited` stop reasons, the circuit breaker, `orcaContinues` | **Preferred:** a scripted fake agent goes through the real `worker-start --agent` path. Register a non-model agent CLI, or put a fake `claude`/`codex` executable first on `PATH` in the isolated runtime's environment, so Orca launches it exactly as it launches a real agent. **Fallback:** `orca terminal create` + `worker-start --terminal <handle>` with a shell script. This is acceptable only if a side-by-side test shows the same receipts as an `--agent` worker for start, `worker_done`, `worker-stop` (confirmed and `stop_unknown`), `worker-abandon`, exit without report (`lost`), and `worker-list` liveness. Pass bar: every G1–G6 fixture runs on the path that passed G0. If neither path is provable, G1–G6 are **not** accepted as evidence. |
 | **G1 Cancel** | `cancel_requested` is polled every 0.25 s and the group is terminated (`supervise.py:166-172`, `procs.py:60-76`). A partial snapshot is published (`supervise.py:219-222`). A worker that cannot be stopped goes to `uncertain`, which blocks the run and capacity (`jobs.py:565-567,491-497`). Cancel before "go" proves non-dispatch (`supervise.py:144-153`). | `worker-stop --dispatch` returns a confirmed stop or `stop_unknown` (exit 1). `worker-abandon` fences without claiming a stop. | Fake worker: writes `out/a`, spawns a child, then sleeps. `malaclaw orca cancel` → assert the receipt is a confirmed stop, no pid from the worker's tree is alive (checked with `ps` against a pidfile), and `out/a` is published as `partial`. Variant: the worker ignores SIGTERM and SIGHUP → expect either a confirmed stop or `stop_unknown`, which MalaClaw must map to `uncertain`, with no new dispatch allowed. |
-| **G2 Timeout** | Soft deadline `deadline_at` (`supervise.py:168`). Hard backstop: the guardian kills at `deadline+60 s` even if the supervisor hangs (`supervise.py:24,124`, `guardian.py:135`). A budget wall cap shortens the deadline (`jobs.py:221-243`). | **No native per-worker wall clock found.** `worker-start --timeout-ms` is the start-wait limit (CTO report capability matrix). Candidates: an `automations create --once --by <deadline>` that runs `malaclaw orca enforce <run>` (which calls `worker-stop`), or an Orca feature request (D2). | Fake worker that never finishes, with `limits.wall_seconds=20`. Assert a stop is issued within 20 s + poll slack, the run ends `interrupted/timeout`, and partial output is published. Kill the enforcer path itself → assert a second mechanism (the automation) still stops the worker, the equivalent of the guardian backstop. |
+| **G2 Timeout** | Soft deadline `deadline_at` (`supervise.py:168`). Hard backstop: the guardian kills at `deadline+60 s` even if the supervisor hangs (`supervise.py:24,124`, `guardian.py:135`). A budget wall cap shortens the deadline (`jobs.py:221-243`). | **No native per-worker wall clock found.** `worker-start --timeout-ms` is the start-wait limit (CTO report capability matrix). A one-shot automation is not a hard backstop: it is an agent turn with about 1 min of slack, it costs quota, it can itself be stuck on a usage limit, and nothing backs it up. **So in Orca mode the wall limit is soft** (D2). Enforcement is best-effort: the coordinator's `malaclaw orca collect`/`enforce` calls `worker-stop` on any dispatch past its deadline whenever it runs. An Orca feature request for a native `worker-start --deadline` stays open. | Fake worker (G0 path) that never finishes, with `limits.wall_seconds=60`, run over at least 10 trials and with the enforcing chat delayed. **The pass bar is a measured maximum overrun**, not a fixed limit: record `stop_time − deadline` for each trial, and report the maximum and p95. The run must end `interrupted/timeout` with partial output published. That maximum sets the live ceiling: **per-run live ceiling = invocations × (wall_seconds + measured max overrun)**. No claim of a hard limit is made in Orca mode. |
 | **G3 Resume** | Explicit only (`README`: "No job is retried automatically"). Only states in `RESUMABLE` (`jobs.py:99-101`). The newest verified snapshot is authoritative, including deletions (`jobs.py:313-317,606-614`). One live attempt per run (unique index, `store.py:29`). Fencing rejects late publishes (`artifacts.py:97-104`). | `worker-start --task --retry-of <dispatch> --worktree <same>`. The circuit breaker trips after 3 failures. `--retry-request` gives idempotent starts. | (a) Interrupt after a partial publish, resume → the new dispatch sees the seeded `out/`, and a file deleted in the snapshot stays deleted. (b) The old dispatch sends a late `worker_done` after the retry → `accept()` refuses it (stale fence), and the run state is unchanged. (c) Replay `worker-start` with the same `--retry-request` → the same dispatch id, and no second worker appears in `worker-list`. |
 | **G4 Orphans** | The guardian is group leader and stops every group member on exit, deadline or cancel, escalating to SIGKILL (`guardian.py:35-86`). If it cannot inspect the group it kills its own group (`guardian.py:89-100`). `stop_worker` trusts pid + start time, never a bare pid (`procs.py:113-148`). Known gap: `setsid`-detached processes are not contained (commit `84d4d36`). | `worker-stop` closes the agent terminal and its helpers and "never touches unrelated processes". The process-tree semantics behind the PTY are unverified. | Fake worker spawns (i) a child, (ii) a grandchild in a background job, (iii) a `nohup` grandchild, (iv) a `setsid` grandchild. Then `worker_done` and `worker-stop`. Assert which survive, and that `worker-list` liveness is `exited` only when none survive. Pass bar: at least main-v2 parity (i–iii stopped, iv documented). |
-| **G5 Host crash** | If the supervisor dies, the guardian stops the worker (`guardian.py:113-115,134`). `reconcile` runs on every CLI command (`cli.py:66`): reserved/starting → `known_not_dispatched` (`jobs.py:507-528`); running → stop, or `uncertain` (`jobs.py:529-533`). The launch marker proves non-dispatch (`guardian.py:116`, `jobs.py:455-461`). | Orca restart recovery: `stopReason=lost`, liveness `unverifiable`, which must not be relaunched (worker-teardown reference). `request-show` covers lost receipts. | In an **isolated** `orca serve` instance (never the user's app): start a fake worker that writes a heartbeat file, then SIGKILL the runtime and restart it. Assert `worker-show` reports `lost` or `exited` truthfully, the heartbeat stops or `unverifiable` is reported, and `malaclaw orca collect` maps `unverifiable` to `uncertain` and refuses a resume. Variant: kill the MalaClaw CLI between `worker-start` request and receipt → `request-show` resolves it, and there is no duplicate. |
-| **G6 Provider usage limit** | `classify_failure` maps quota and rate-limit text to `blocked/provider_quota` (`claude_code.py:25,131-137`; `supervise.py:224-231`). A partial snapshot is saved. Nothing is retried automatically. Resume is allowed (`jobs.py:99`). | The worker reports `worker_done --outcome failed`, or it exits without a report and the Dispatch fails. Studio policy: retry the same Task on the fallback agent (`--retry-of`). | The fake worker prints "usage limit reached" and exits 1 without `worker_done`. Assert the Dispatch is failed, MalaClaw records `blocked/provider_quota`, **no automatic retry**, and partial output is published. Explicit resume with `--agent codex` keeps the same worktree and Task, and the circuit-breaker count advances correctly. |
+| **G5 Host crash** | If the supervisor dies, the guardian stops the worker (`guardian.py:113-115,134`). `reconcile` runs on every CLI command (`cli.py:66`): reserved/starting → `known_not_dispatched` (`jobs.py:507-528`); running → stop, or `uncertain` (`jobs.py:529-533`). The launch marker proves non-dispatch (`guardian.py:116`, `jobs.py:455-461`). | Orca restart recovery: `stopReason=lost`, liveness `unverifiable`, which must not be relaunched (worker-teardown reference). `request-show` covers lost receipts. | Only in an **isolated** `orca serve` instance with its own state directory, never the founder's running Orca: start a fake worker that writes a heartbeat file, then SIGKILL the runtime and restart it. Assert `worker-show` reports `lost` or `exited` truthfully, the heartbeat stops or `unverifiable` is reported, and `malaclaw orca collect` maps `unverifiable` to `uncertain` and refuses a resume. Variant: kill the MalaClaw CLI between `worker-start` request and receipt → `request-show` resolves it, and there is no duplicate. |
+| **G6 Provider usage limit** | `classify_failure` maps quota and rate-limit text to `blocked/provider_quota` (`claude_code.py:25,131-137`; `supervise.py:224-231`). A partial snapshot is saved. Nothing is retried automatically. Resume is allowed (`jobs.py:99`). | The worker reports `worker_done --outcome failed`, or it exits without a report and the Dispatch fails. Studio policy: retry the same Task on the fallback agent (`--retry-of`). **Orca also auto-continues:** on 2026-12-08 a Codex worker hit its usage limit, Orca reported `orcaContinues=true`, and it resumed **the same dispatch** at reset time. That contradicts "no automatic retry", so MalaClaw must neutralise it. **Rule:** when `inspect()` sees a usage limit (`orcaContinues=true`, or `classify_failure` = `provider_quota`), MalaClaw records `blocked/provider_quota`, collects the partial output, and calls `worker-stop` on the dispatch (or `worker-abandon` if the stop is unknown, which also moves the attempt to `uncertain`). It then **fences** the attempt (`fence+1`). Any later output or `worker_done` from that dispatch is refused by `accept()`. | Three cases, all on the G0 path. (a) The fake agent prints the usage-limit text and exits 1 without `worker_done` → Dispatch failed, `blocked/provider_quota`, partial published, no new dispatch. (b) **Auto-continue:** the fake agent triggers Orca's limit handling (`orcaContinues=true`) and then resumes after a short simulated reset → assert MalaClaw stopped or abandoned the dispatch before the resume, **or** that the resumed dispatch's writes and `worker_done` are refused by the fence and the run stays `blocked/provider_quota`. Either way, `worker-list` shows **no second live attempt**, and the invocation count stays 1. (c) An explicit resume with `--retry-of --agent codex` keeps the same worktree and Task, opens a new fenced attempt, and the circuit-breaker count advances correctly. If Orca cannot be made to emit `orcaContinues` offline, (b) is replayed from a recorded receipt in the fake-orca suite and marked **unproven against Orca** until a live observation confirms it. |
 | G7 Containment (canary, live, later) | `qualify.py` probes: write/read escape, code execution, customisation isolation (`qualify.py:153-252`). The record is "permission-rule confinement, not OS isolation" (`qualify.py:248`). | Orca's agent launch settings; unknown | Port the probe prompts to an Orca-launched agent. This is a **live** run, so it needs founder approval and a spend cap. Not needed for skipping supervise; it is needed before untrusted or private workloads. |
 
 Accounting is not a gate for skipping supervise. In Orca mode, usage is `invocations` known and tokens `unknown` until
@@ -328,8 +320,8 @@ Orca exposes usage. Budget enforcement of tokens and wall time therefore stays n
 | Phase (review) | Work | Entry | Exit | Reversal |
 | --- | --- | --- | --- | --- |
 | **0** Validate main-v2 | This audit. 3× offline suite. Evidence catalogue (§1). | main-v2 `7367396` | 147/147 ×3 (done). Founder accepts §8 decisions. | Docs only |
-| **1** Extract org config; MrMaLiang skills | `software-studio.yaml` + `config validate|plan|drift` (read-only: prints Orca commands, writes nothing to Orca). MrMaLiang (its PO): CLI verbs + `validators.json` + skills. | P0 accepted | `drift` against live `bot.json` reports 0 unexplained differences. The `validators.json` schema is agreed. Native tests 147/147. | Delete the new files. Orca is untouched. |
-| **2** Adapter POC + real paper in Orca | `backends/`, `accept.py`, the store migration, fake-orca tests (§4.2). Then G1–G6 against the installed Orca with fake workers. Then **one** founder-approved real paper with ceilings. | P1 exit; D2, D5 decided | Fake-orca suite green. G1–G6 pass or each has a documented, accepted mitigation. One accepted manuscript with known invocations. Native suite unchanged. | `backend: native` is the default. The migration only adds nullable columns, and the backup follows the existing `_migrate` pattern (`store.py:50-71`). |
+| **1** `kind: Application` + validator manifest; MrMaLiang skills | `config validate|plan` for `kind: Application` only (read-only: prints Orca commands, writes nothing to Orca), using `research-paper.yaml`. MrMaLiang (its PO): CLI verbs + `validators.json` (with `schema_version`) + skills. MalaClaw CI contract test against a pinned MrMaLiang revision (§4.4). `kind: Organization` / `software-studio.yaml` is **deferred** (Appendix A). | P0 accepted | `research-paper.yaml` validates and `plan` emits the expected Orca commands. **Manifest schema agreed and pinned** (`schema_version` + MrMaLiang revision in CI), and the contract test is green. Native tests 147/147. | Delete the new files. Orca is untouched. |
+| **2** Adapter POC + real paper in Orca | `backends/`, `accept.py`, the store migration, fake-orca tests (§4.2). Then G0–G6 against an isolated `orca serve` runtime of the installed version, with fake workers on the G0-proven path. Then **one** founder-approved real paper with ceilings. | P1 exit; D2, D5 decided | Fake-orca suite green, including the clean-`git status`-after-collect test. G0–G6 pass, or each has a documented, accepted mitigation. The G2 measured maximum overrun is recorded and used for the live ceiling. One accepted manuscript with known invocations. Native suite unchanged. | `backend: native` is the default. The migration only adds nullable columns, and the backup follows the existing `_migrate` pattern (`store.py:50-71`). |
 | **3** Declarative app config + research template | `research-paper.yaml` drives Orca Tasks with `--deps`. Contracts use validator names. MrMaLiang removes domain imports of MalaClaw (§4.4 seams). | P2 exit | `research-paper` runs end-to-end on fake agents. MrMaLiang `src/` imports nothing from `malaclaw` except via the optional native path. | The config is additive. The native MrMaLiang path is kept. |
 | **4** Trim native core | Move `supervise`, `guardian`, `procs`, `qualify`, `claude_code`, budget admission into a `malaclaw[native]` extra (packaging, **not deletion**). | P3 exit; MrMaLiang `evaluation/run_case.py` no longer calls `malaclaw.guardian` directly, or pins `malaclaw[native]` | `pip install malaclaw` (Orca mode) works without native modules. `malaclaw[native]` passes all 147 current tests. | Re-merge the extra |
 | **5** Other backends | Deferred. Only if a second backend shows the same probe/start/inspect/collect/cancel semantics. | Demand | — | — |
@@ -363,11 +355,73 @@ MrMaLiang 2.0.0a1).
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
-| D1 | Adopt the matrix in §2: Orca mode does not use supervise, guardian or procs (after G1–G6); the native core stays an optional backend; `claude_code` and `qualify` are native-only. | **Yes.** No code is removed before phase 4, and then only by repackaging. |
-| D2 | Orca has no per-worker wall-clock deadline. | Use **adapter-side enforcement** (a one-shot automation calling `worker-stop`) for the POC. File an Orca feature request for a native `--deadline` on `worker-start`. |
+| D1 | Adopt the matrix in §2: Orca mode does not use supervise, guardian or procs (after G0–G6); the native core stays an optional backend; `claude_code` and `qualify` are native-only. | **Yes.** No code is removed before phase 4, and then only by repackaging. |
+| D2 | Orca has no per-worker wall-clock deadline. | Accept that **in Orca mode the wall limit is soft**. Best-effort `worker-stop` happens when the coordinator runs `collect`/`enforce`; there is no hard backstop, since a one-shot automation is itself an agent turn that can be late or quota-blocked. G2 measures the maximum overrun, and **the per-run live ceiling = invocations × (wall_seconds + measured max overrun)**. Keep the Orca feature request for a native `--deadline` on `worker-start`. |
 | D3 | Orca exposes no token usage. | Accept **record-only** usage in Orca mode: invocations known, tokens `unknown`. Token and wall budgets stay native-only. Live spend is capped by founder-approved invocation ceilings. |
 | D4 | Config format. | **YAML** (as the review names it), with PyYAML as an optional `malaclaw[config]` extra. The core stays dependency-free (`pyproject.toml` `dependencies = []`). |
-| D5 | Who coordinates an Orca-mode run. | **The owning PO bot's chat**, woken by `worker_done`. No headless MalaClaw daemon, which would be a second supervisor. |
-| D6 | Live work in phase 2. | Approve **one** real paper in Orca only after G1–G6 pass offline, with a per-run invocation and wall ceiling. The G7 canary needs its own approval. |
-| D7 | Source of truth for the studio org. | **Orca bot homes stay authoritative.** `software-studio.yaml` is checked by `drift` in P1. Applying the config (`orca bot create` proposals) is a later, separate decision. |
+| D5 | Who coordinates an Orca-mode run. | **The owning PO bot's chat**, woken by `worker_done`. No headless MalaClaw daemon, which would be a second supervisor. Conditions (§4.3): the chat only triggers deterministic commands; `collect`/`accept()` decide complete or rejected; the chat never judges a gate or overrides a rejection without a recorded PO or founder decision on the Item; `collect` is idempotent; a quota-blocked chat delays collection but loses nothing. |
+| D6 | Live work in phase 2. | Approve **one** real paper in Orca only after G0–G6 pass offline, with a per-run ceiling of invocations × (wall_seconds + measured max overrun). The G7 canary needs its own approval. |
+| D7 | Source of truth for the studio org. | **Orca bot homes stay authoritative.** `kind: Organization` and `software-studio.yaml` are deferred out of P1 (Appendix A). When they return, they are checked by `drift` first; the drift already found is listed in Appendix A. Applying the config (`orca bot create` proposals) is a later, separate decision. |
 | D8 | MrMaLiang decoupling timeline. | Done by **PO-MrMaLiang in P1–P3**, verb by verb. MalaClaw keeps `module:function` validators until the manifest covers all four names. |
+
+---
+
+## Appendix A. Later example: `software-studio` (`kind: Organization`, deferred)
+
+Derived from `bot.json` files and `studio-operating-model.md`, summarised here. Role templates are referenced by path.
+No SOUL or MEMORY text is copied.
+
+```yaml
+apiVersion: malaclaw/v1
+kind: Organization
+metadata: { name: software-studio, version: 0.1.0, owner: ceo }
+backend: orca
+roles:
+  ceo:             { kind: bot, template: templates/studio/ceo.md,     agent: { primary: codex,  fallback: claude }, owns: [strategy, portfolio, capacity-priorities] }
+  cto:             { kind: bot, template: templates/studio/cto.md,     agent: { primary: claude, fallback: codex  }, owns: [architecture, standards, capacity-ledger] }
+  staff-tech-lead: { kind: bot, template: templates/studio/stl.md,     agent: { primary: codex,  fallback: claude }, owns: [hard-problems, design] }
+  po-malaclaw:     { kind: bot, template: templates/studio/po.md,      agent: { primary: claude, fallback: codex  }, owns: [repo:MalaClaw] }
+  po-mrmaliang:    { kind: bot, template: templates/studio/po.md,      agent: { primary: claude, fallback: codex  }, owns: [repo:MrMaLiang] }
+  po-gifbattle:    { kind: bot, template: templates/studio/po.md,      agent: { primary: claude, fallback: codex  }, owns: [repo:GIFBattle] }
+  po-omnimemory:   { kind: bot, template: templates/studio/po.md,      agent: { primary: codex,  fallback: claude }, owns: [repo:OmniMemory], private_data: true }
+  po-chessai:      { kind: bot, template: templates/studio/po.md,      agent: { primary: codex,  fallback: claude }, owns: [repo:ChessAI] }
+  po-blog:         { kind: bot, template: templates/studio/po.md,      agent: { primary: codex,  fallback: claude }, owns: [repo:Blog] }
+  reviewer-1:      { kind: bot, template: templates/studio/reviewer.md, agent: { primary: codex, fallback: claude }, owns: [correctness, tests] }
+  reviewer-2:      { kind: bot, template: templates/studio/reviewer.md, agent: { primary: claude, fallback: codex }, owns: [architecture, performance] }
+  security:        { kind: bot, template: templates/studio/security.md, agent: { primary: codex, fallback: claude }, owns: [security, privacy] }
+  growth:          { kind: bot, template: templates/studio/growth.md,  agent: { primary: claude, fallback: codex  }, owns: [gtm, content] }
+  implementer:     { kind: worker, agent: { primary: any, model_class: strong|light } }   # dispatched, never a bot
+groups:          # as written in studio-operating-model.md; see the drift note below
+  studio-hq:   { members: [ceo, cto, po-*, growth] }
+  engineering: { members: [cto, staff-tech-lead, po-*, reviewer-1, reviewer-2, security] }
+policies:
+  worker_cap: 3
+  review_by_risk:
+    - { change: docs-or-config-no-behaviour,          reviewers: [] }            # PO self-check
+    - { change: feature-or-bugfix,                    reviewers: [reviewer-1] }
+    - { change: interface-datamodel-migration-perf,   reviewers: [reviewer-1, reviewer-2] }
+    - { change: auth-secrets-sensitive-deps-network,  reviewers: [+security] }
+    - { change: cross-project-or-infra,               reviewers: [+cto] }
+  retry: { mode: explicit, max_failed_starts: 3, on_provider_limit: fallback_agent }
+  checkpoints: { file: .orca-checkpoint.md }
+  approvals_required: [merge, deploy, publish, spend, irreversible]
+automations:
+  - { name: weekly-portfolio-review, bot: ceo, trigger: weekly, prompt: templates/studio/portfolio-review.md }
+```
+
+| Config element | Native Orca object | Enforced by |
+| --- | --- | --- |
+| `roles.<id>` with `kind: bot` | Bot home `~/.orca/bots/<id>/` (`bot.json` `agent` = `primary`, SOUL from `template`) | Orca. MalaClaw only reports drift (P1). Creation goes through `orca bot create`, which needs owner acceptance. |
+| `agent.fallback` | `worker-start --retry-of <dispatch> --agent <fallback>`. A bot's own chat has no automatic fallback (model §5). | Coordinator bot |
+| `groups` | Group bots (`~/.orca/bots/group-*`) | Orca |
+| `worker_cap` | `orchestration worker-list --terminal-state active --environment local` checked before each start | Adapter preflight (Orca does not enforce it) |
+| `review_by_risk` | `orchestration send --type question` to reviewer bots, and a reviewer worker if needed | Coordinator bot. The config is the single readable table. |
+| `retry.max_failed_starts: 3` | Orca's `circuit_broken` after 3 failed Dispatches in a `--retry-of` chain | Orca (native) |
+| `checkpoints` | `.orca-checkpoint.md` + Item comments | Convention |
+| `approvals_required` | `orchestration gate-create` / Item "Needs you" | Orca gate + founder |
+| `automations` | `orca automations create --bot ceo --trigger weekly …` | Orca |
+
+**Drift already present.** The policy document names two groups (`studio-hq`, `engineering`). The real Orca group bots
+are `group-engineering`, `group-executive-board`, `group-growth-creative-studio` and `group-product-council`
+(`~/.orca/bots/`), and their homes have no `bot.json` to read members from. This is exactly the drift that a later
+`config drift` must report before anything is applied. Orca stays authoritative (D7).
