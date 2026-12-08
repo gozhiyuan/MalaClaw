@@ -60,8 +60,10 @@ def main(argv: list[str] | None = None) -> int:
     b = bsub.add_parser("create"); b.add_argument("--tokens", type=int); b.add_argument("--invocations", type=int)
     b.add_argument("--wall", type=int)
     config_commands = sub.add_parser("config").add_subparsers(dest="config_cmd", required=True)
-    for command in ("validate", "plan"):
-        config_commands.add_parser(command).add_argument("file", type=Path)
+    config_commands.add_parser("validate").add_argument("file", type=Path)
+    planner = config_commands.add_parser("plan")
+    planner.add_argument("file", type=Path)
+    planner.add_argument("--trust-manifest", action="store_true", help="print shell commands from the manifest")
     args = ap.parse_args(argv)
 
     if args.cmd == "config":
@@ -70,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             application = config.load(args.file)
             if args.config_cmd == "plan":
-                print("\n".join(config.plan(application)))
+                print("\n".join(config.plan(application, trust_manifest=args.trust_manifest)))
             else:
                 print(f"Valid Application: {application.name}")
         except config.ConfigError as exc:

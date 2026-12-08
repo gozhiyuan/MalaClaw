@@ -3,8 +3,13 @@ kind: Application
 metadata: {name: research-paper, version: 0.1.0, owner: po-mrmaliang}
 backend: orca
 validators:
-  # Replace with the pinned MrMaLiang manifest when its Phase 2 lands.
-  manifest: ../tests/fixtures/mrmaliang/validators.json
+  # Provisional fixture derived from PR #15 at this revision. Replace at Phase 1 exit.
+  directory: ../tests/fixtures/mrmaliang
+  revision: 4c557eafad1c85edec46263870d7e54700feb273
+  sha256:
+    validators.json: e292c5b84372e522aa3778f806777a34101a97cefe8204af32c86ff038ca6886
+    schemas/validators-manifest.schema.json: 05481ed4fbe01fff5d37383f1b7209700b4a6c030b378668eaa5777f71bcc41e
+    schemas/validator-report.schema.json: f209b082915765991e989e8019f65c218bc3886a4eed025f81a4456e9eb5d191
 roles:
   researcher:
     kind: worker
@@ -16,17 +21,32 @@ roles:
     agent: {primary: claude, fallback: codex, model_class: strong}
 artifacts:
   sources:
-    paths: ["sources/**"]
+    paths: ["bundle/**"]
     contract:
       validators:
-        - {name: mrmaliang.sources.check, gate: deliverable}
+        - name: mrmaliang.validate-bundle
+          gate: deliverable
+          inputs: {bundle: {artifact: sources, path: bundle}}
   manuscript:
-    paths: [manuscript.md, refs.bib, package.zip]
+    paths: ["project/**", project/package.zip]
     contract:
-      producers: [mrmaliang.manuscript.render, mrmaliang.manuscript.package]
+      producers:
+        - name: mrmaliang.render
+          inputs:
+            manuscript: {artifact: manuscript, path: project/manuscript.md}
+            assets: {artifact: manuscript, path: project/assets}
+        - name: mrmaliang.package
+          inputs: {project: {artifact: manuscript, path: project}}
       validators:
-        - {name: mrmaliang.citations.validate, gate: deliverable}
-        - {name: mrmaliang.readiness.validate, gate: advisory, after: [mrmaliang.citations.validate]}
+        - name: mrmaliang.validate-manuscript
+          gate: deliverable
+          inputs:
+            manuscript: {artifact: manuscript, path: project/manuscript.md}
+            bundle: {artifact: sources, path: bundle}
+        - name: mrmaliang.validate-readiness
+          gate: advisory
+          after: [mrmaliang.validate-manuscript]
+          inputs: {project: {artifact: manuscript, path: project}}
 jobs:
   gather:
     role: researcher

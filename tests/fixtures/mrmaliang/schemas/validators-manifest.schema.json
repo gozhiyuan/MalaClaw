@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gozhiyuan/MrMaLiang/schemas/validators-manifest.schema.json",
+  "title": "MrMaLiang validators manifest",
+  "description": "Schema for validators.json at the MrMaLiang repo root. Consumers reference validators by name only. See docs/validator-contract.md.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "validators",
+    "exit_codes"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "MAJOR.MINOR of this manifest format.",
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9][0-9]*)$"
+    },
+    "validators": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    },
+    "exit_codes": {
+      "type": "object",
+      "const": {
+        "0": "pass",
+        "1": "fail",
+        "2": "invalid",
+        "3": "blocked",
+        "4": "error"
+      }
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "name",
+        "command",
+        "inputs",
+        "report_schema",
+        "gate",
+        "timeout_seconds",
+        "network",
+        "implemented",
+        "required_tools"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^mrmaliang\\.[a-z][a-z0-9-]*$"
+        },
+        "description": {
+          "type": "string"
+        },
+        "command": {
+          "description": "Planned argv. Placeholders are {<input name>}, {out_dir} and {report}.",
+          "type": "array",
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "const": "mrmaliang"
+            }
+          ],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
+              "kind": {
+                "enum": [
+                  "file",
+                  "directory"
+                ]
+              },
+              "description": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "report_schema": {
+          "const": "schemas/validator-report.schema.json"
+        },
+        "gate": {
+          "description": "true: may be used as a deliverable gate. false: a producer; its success is never a validation pass.",
+          "type": "boolean"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "network": {
+          "type": "boolean",
+          "default": false
+        },
+        "implemented": {
+          "description": "false until the mrmaliang CLI ships this verb; consumers must not call an unimplemented entry.",
+          "type": "boolean"
+        },
+        "required_tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

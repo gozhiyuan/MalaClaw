@@ -102,8 +102,10 @@ Orca mode. **Remove** = nothing qualifies today.
 
 ### 3.1 Principles
 
-- A config is **data that compiles to Orca commands**. MalaClaw never schedules, waits or polls. `depends_on` becomes
-  `task-create --deps`, and Orca and the coordinator bot run the graph.
+- A config is **data that compiles to Orca commands**. MalaClaw never schedules, waits or polls. `task-create --deps`
+  records `depends_on` for informational purposes. The coordinator issues a dependent job's `worker-start` only after
+  `accept(upstream) = complete` for every direct dependency. An `artifact:<id>` input must have a `depends_on` path to
+  a job in the Application that lists that artifact in its outputs.
 - MalaClaw holds only role templates (referenced by path), artifact contracts that reference **MrMaLiang validators by
   name**, org config, and the thin adapter. It copies no domain logic, and no SOUL or MEMORY content.
 - Orca remains the source of truth for live bots. The org config is **checked against** `~/.orca/bots/*/bot.json`
@@ -116,7 +118,10 @@ apiVersion: malaclaw/v1
 kind: Application                           # Organization: deferred, see §3.4 and Appendix A
 metadata: { name: str, version: semver, owner: bot-name }
 backend: orca | native                      # native = optional standalone job core
-validators: { manifest: path-or-package }   # MrMaLiang validators.json (§4.4)
+validators:
+  directory: path                          # directory containing MrMaLiang's manifest and schemas (§4.4)
+  revision: commit-sha                     # full MrMaLiang commit SHA
+  sha256: { <contract-file>: digest }      # validators.json and both schema files
 roles:                                      # -> Orca bots (Organization) or worker profiles (Application)
   <role-id>:
     kind: bot | worker
@@ -133,51 +138,35 @@ artifacts:
   <artifact-id>:
     paths: [glob]                           # relative to the job's out/
     contract:
-      producers:  [ mrmaliang.<noun>.<verb> ]   # manifest entries that produce outputs (render, package); never a pass
-      validators: [ { name: mrmaliang.<noun>.<verb>, gate: deliverable|advisory, after: [name] } ]   # deliverable only if the manifest marks it gate: true
+      producers:  [ { name: mrmaliang.<verb>, inputs: { <input-name>: { artifact: artifact-id, path: relative-path } } } ]
+      validators: [ { name: mrmaliang.<verb>, inputs: { <input-name>: { artifact: artifact-id, path: relative-path } }, gate: deliverable|advisory, after: [name] } ]
 jobs:                                       # Application only -> Orca Tasks
   <job-id>:
     role: role-id
     brief: path                             # prompt template
-    inputs: { <name>: path | artifact:<artifact-id> }
+    inputs: { <name>: path | input:<relative-path> | artifact:<artifact-id> }
     outputs: [artifact-id]
-    depends_on: [job-id]                    # -> --deps; data only, no engine
+    depends_on: [job-id]                    # -> informational --deps and coordinator acceptance check
     limits: { wall_seconds: int }           # enforced per §5 G2
 automations: [ { name, bot: role-id, trigger: cron|preset, prompt: path } ]
 ```
 
+`input:<relative-path>` names a file supplied under the run's input directory. The path must be nonempty and may not
+contain `..` segments. `artifact:<artifact-id>` names an accepted output from an upstream job. A bare local path is
+resolved relative to the YAML file if it is relative.
+
+Phase 1 validates a closed Application schema. `groups`, `policies`, `automations`, and role `owns` are deferred.
+
 ### 3.3 Example: `research-paper`
 
-The validator names and exit codes follow the MrMaLiang contract in `MrMaLiang/investigation/ORCA-SKILLS-MIGRATION-PROPOSAL.md` §4 (commit `d3d4306`) (worktree `/Users/zhiyuanparis/orca/workspaces/MrMaLiang/mrmaliang-main-v2-audit`); manifest `validators.json` at the MrMaLiang repo root.
-
-```yaml
-apiVersion: malaclaw/v1
-kind: Application
-metadata: { name: research-paper, version: 0.1.0, owner: po-mrmaliang }
-backend: orca
-validators: { manifest: mrmaliang:validators.json }
-roles:
-  researcher: { kind: worker, template: templates/roles/researcher.md, agent: { primary: claude, fallback: codex, model_class: strong } }
-  writer:     { kind: worker, template: templates/roles/writer.md,     agent: { primary: claude, fallback: codex, model_class: strong } }
-artifacts:
-  sources:    { paths: ["sources/**"], contract: { validators: [ { name: mrmaliang.sources.check, gate: deliverable } ] } }
-  manuscript:
-    paths: ["manuscript.md", "refs.bib"]
-    contract:
-      validators:
-      producers: [ mrmaliang.manuscript.render ]           # delivery-first: produces the manuscript; never a gate
-      validators:                                          # run on the produced manuscript; gate: true entries only
-        - { name: mrmaliang.citations.validate,  gate: deliverable }
-        - { name: mrmaliang.readiness.validate,  gate: advisory, after: [mrmaliang.citations.validate] }
-jobs:
-  gather: { role: researcher, brief: briefs/gather.md, inputs: { brief: input:brief.md }, outputs: [sources], limits: { wall_seconds: 1800 } }
-  draft:  { role: writer, brief: briefs/draft.md, inputs: { sources: artifact:sources }, outputs: [manuscript], depends_on: [gather], limits: { wall_seconds: 2400 } }
-```
+The [research-paper Application](../../examples/research-paper.yaml) uses `mrmaliang.render` and `mrmaliang.package`
+as producers, `mrmaliang.validate-manuscript` as its citation gate, and `mrmaliang.validate-readiness` as an advisory
+check. It uses provisional contract files until the accepted MrMaLiang revision can be pinned.
 
 | Config element | Native Orca object |
 | --- | --- |
 | Application instance | `orchestration run-create --objective "research-paper <run_id>"` (one Orca Run) |
-| `jobs.gather`, `jobs.draft` | `task-create --spec-file <rendered brief> --deps '["<gather task>"]'` |
+| `jobs.gather`, `jobs.draft` | `task-create --spec-file <rendered brief> --deps '["<gather task>"]'`. The coordinator starts draft after `accept(gather) = complete`. |
 | `roles.*.agent` | `worker-start --task … --agent claude --model <strong>`. Fallback: `--retry-of <dispatch> --agent codex` |
 | Artifact contract | Run by `malaclaw orca collect` after `worker_done`: producers first (`render`; a failed producer means the artifact is not accepted, but a successful one is **never** read as a pass), then validators on the produced files. Deliverable gates decide `complete` vs `rejected`. Advisory results are recorded and never block. |
 | Owner | `po-mrmaliang` bot Item, linked with `bot item link <n> dispatch:<id>` |
@@ -233,7 +222,7 @@ Total: about 600 LOC of production code, plus about 300 LOC of tests. The native
 | 2 Preflight | Cap check | `worker-list --terminal-state active --environment local --json`; refuse if ≥ `worker_cap` |
 | 3 Stage | `prepare_workdir` into `$MALACLAW_HOME/stages/<run>/<attempt>/` (read-only inputs, `out/`, guard manifest). This is **outside the tracked tree** of any product worktree. The brief gives the worker the absolute stage path. | Worktree from `--worktree` selector; the worker's cwd stays the worktree |
 | 4 Task | Render the brief: `spec.prompt`, the stage path, and "write only under `out/`, finish with `worker_done`" | `task-create --spec-file brief.md --task-title <job> [--deps …] --run <run>` |
-| 5 Dispatch | Store the handle `{run, task, dispatch}`, fenced by attempt | `worker-start --task <t> --worktree <sel> --agent <role.primary> --model … --retry-request <attempt_id> --json` |
+| 5 Dispatch | After all direct dependencies are accepted as `complete`, store the handle `{run, task, dispatch}`, fenced by attempt | `worker-start --task <t> --worktree <sel> --agent <role.primary> --model … --retry-request <attempt_id> --json` |
 | 6 Wake | **No polling.** The coordinator bot is woken by `worker_done`, then runs `malaclaw orca collect <run>`. `collect` is **idempotent**: `worker_done` mail can repeat, and a second collect of an attempt that already ended is a no-op that returns the recorded verdict. | `worker_done` mail; `worker-show --dispatch <d> --json` |
 | 7 Accept | `accept()`: guard manifest, outputs, deliverable validators, then publish `complete` or `rejected`. Advisory validators are recorded. Usage: `invocations=1` known, tokens `unknown`. Before accepting, `collect` checks that the dispatch is still the attempt's current, un-fenced one (see G6). | Report text kept only as a diagnostic |
 | 8 Cancel | `stopped` → `cancelled` + partial publish. `unknown` → phase `uncertain` (existing semantics, `jobs.py:491-497`). | `worker-stop --dispatch <d>`: confirmed or `stop_unknown` |
@@ -260,8 +249,8 @@ asserts that `git status --porcelain` in the worktree is empty after `collect`.
 
 | MrMaLiang exposes | MalaClaw references |
 | --- | --- |
-| CLI verbs `mrmaliang <noun> <verb> --json --out <path>`; exit **0** pass, **1** gate failed (including missing evidence), **2** invalid input or schema, **3** blocked (required check or tool unavailable), **4** operational error. The JSON report is written **on failure too**. | Validator **names** in artifact contracts |
-| `validators.json` manifest: `schema_version`, then per entry name, command, input paths, report schema path, `timeout_seconds`, `network` (default `false`), and **`gate: true|false`**. Only `gate: true` entries may serve as deliverable gates. `render` and `package` are **producers**, not gates. | `validators.manifest` in config. MalaClaw resolves name → command and **copies no logic**. |
+| CLI verbs `mrmaliang <verb>` take named path arguments. The JSON report is written on success and failure. The manifest's `exit_codes` table defines the mapping from codes 0–4 to report statuses. | Qualified validator names in artifact contracts, with concrete artifact paths bound to named inputs. |
+| `validators.json` declares `schema_version`, `exit_codes` and entries with `mrmaliang.<verb>` name, argv template, structured inputs, report schema, required tools, timeout, network permission, gate status, and implementation status. Only `gate: true` entries may serve as deliverable gates. | `validators.directory`, upstream commit, and SHA-256 digests for the manifest and both schemas. MalaClaw reads the files directly and fills the argv placeholders for implemented commands. |
 | One JSON report per run, written on failure too, conforming to the **single versioned JSON Schema MrMaLiang owns** (their proposal §4). The fields are listed here for reference only, not redefined: `schema_version`, `validator`, `version`, `operation`, `status`, `tools` (Pandoc, Matplotlib, pypdf versions), `inputs[{path, sha256}]`, `findings[{id, severity, claim_ref, source_ref, message}]`, `check_ids`, `outputs[{path, sha256}]`. Its `status` is one of `pass`, `fail`, `invalid`, `blocked`, `error`, one per exit code 0–4. | `accept()` validates the report against the pinned MrMaLiang schema, stores it with the artifact, and gates on exit code, `status` and gate type. **MalaClaw defines no report fields of its own.** |
 | Orca skills (`SKILL.md`) with the same names, for bots to call directly | Role templates may list skills by name |
 | Sources, evidence store, citation and claim validation, render, templates | Nothing. MrMaLiang depends on nothing in MalaClaw for domain capability. |
@@ -269,8 +258,8 @@ asserts that `git status --porcelain` in the worktree is empty after `collect`.
 The native job core stays an optional standalone backend that no Orca bot is required to use.
 
 **Contract ownership and rules.**
-- `validators.json` and every report carry `schema_version`. MrMaLiang owns both schemas. MalaClaw refuses a manifest
-  or report whose major version it does not support.
+- `validators.json` and every report carry `schema_version` in `MAJOR.MINOR` format. MrMaLiang owns both schemas.
+  MalaClaw accepts extra fields within a supported major version and rejects an unknown major version.
 - The pinned CI contract test and the Phase 1 exit "manifest schema agreed and pinned" are defined in MrMaLiang's
   proposal §4 (path above). MalaClaw adopts them as written and does not restate them (§6 P1 refers to them).
 - Validators are **deterministic** for given input digests, tool pins and schema version, and make **no model calls**.

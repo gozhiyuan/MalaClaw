@@ -1,0 +1,46 @@
+name: Offline test suite
+
+on:
+  pull_request:
+  push:
+    branches: [main-v2]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.12"
+            suite: core
+            extra: ""
+          - python: "3.12"
+            suite: config
+            extra: --extra config
+          - python: "3.14"
+            suite: config
+            extra: --extra config
+    name: Offline / Python ${{ matrix.python }} / ${{ matrix.suite }}
+    env:
+      CONFIG_EXTRA: ${{ matrix.extra }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked $CONFIG_EXTRA
+      - run: uv run --offline --locked $CONFIG_EXTRA pytest -q
+      - name: Check the CLI without PyYAML
+        if: matrix.suite == 'core'
+        shell: bash
+        run: |
+          status=0
+          output=$(uv run --offline --locked malaclaw config validate examples/research-paper.yaml 2>&1) || status=$?
+          printf '%s\n' "$output"
+          [[ "$status" -eq 2 && "$output" == *"Install 'malaclaw[config]'."* ]]

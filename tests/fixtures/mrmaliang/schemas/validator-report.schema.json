@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gozhiyuan/MrMaLiang/schemas/validator-report.schema.json",
+  "title": "MrMaLiang validator report",
+  "description": "The one JSON report every mrmaliang CLI verb writes, on success and on failure. Owned by MrMaLiang; consumed by MalaClaw and Orca skills. See docs/validator-contract.md.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "validator",
+    "version",
+    "operation",
+    "status",
+    "tools",
+    "inputs",
+    "findings",
+    "check_ids",
+    "outputs"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "MAJOR.MINOR of this report schema. A consumer rejects a report whose major it does not know.",
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9][0-9]*)$"
+    },
+    "validator": {
+      "description": "The program that wrote the report.",
+      "const": "mrmaliang"
+    },
+    "version": {
+      "description": "Version of the validator program (the mrmaliang package version).",
+      "type": "string",
+      "minLength": 1
+    },
+    "operation": {
+      "description": "Name of the manifest entry that ran.",
+      "type": "string",
+      "pattern": "^mrmaliang\\.[a-z][a-z0-9-]*$"
+    },
+    "status": {
+      "description": "One to one with the process exit code: pass 0, fail 1, invalid 2, blocked 3, error 4.",
+      "enum": [
+        "pass",
+        "fail",
+        "invalid",
+        "blocked",
+        "error"
+      ]
+    },
+    "tools": {
+      "description": "Versions of the external tools the run used or probed; null when the tool is absent.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/tool_version"
+      }
+    },
+    "inputs": {
+      "description": "Every input file read, with its digest. Directories are listed file by file.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/digest"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "check_ids": {
+      "description": "Identifiers of the checks that ran, so a pass says what it covered.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "outputs": {
+      "description": "Every file written besides the report itself, with its digest.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/digest"
+      }
+    },
+    "delivery": {
+      "description": "Producers only: whether every planned output was written. A partial delivery is not a validation result.",
+      "enum": [
+        "complete",
+        "partial"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "description": "A pass carries no error-severity finding.",
+      "if": {
+        "properties": {
+          "status": {
+            "const": "pass"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "items": {
+              "properties": {
+                "severity": {
+                  "not": {
+                    "const": "error"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Every non-pass status explains itself with at least one error-severity finding.",
+      "if": {
+        "properties": {
+          "status": {
+            "not": {
+              "const": "pass"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "contains": {
+              "properties": {
+                "severity": {
+                  "const": "error"
+                }
+              },
+              "required": [
+                "severity"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "tool_version": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "digest": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "severity",
+        "claim_ref",
+        "source_ref",
+        "message"
+      ],
+      "properties": {
+        "id": {
+          "description": "Stable check identifier that produced the finding; appears in check_ids.",
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "enum": [
+            "error",
+            "warning",
+            "info"
+          ]
+        },
+        "claim_ref": {
+          "description": "The claim or manuscript location concerned, or null.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_ref": {
+          "description": "The source key and locator concerned, or null.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

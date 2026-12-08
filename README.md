@@ -34,7 +34,9 @@ Tests set `MALACLAW_FORBID_REAL_CLAUDE=1`, which refuses the real `claude` execu
 
 Development: `uv run pytest -q` (fake Claude CLI; no live calls).
 
-Install `malaclaw[config]` for offline Application validation and planning. Use a manifest path relative to the YAML file or `package:resource` for an installed package. The plan shows Orca commands and validator commands with placeholders for task IDs, rendered briefs, and staged files.
+Install `malaclaw[config]` for offline Application validation and planning. The `validators` block points to a MrMaLiang contract directory relative to the YAML file and records the upstream commit and SHA-256 digests of the manifest and both schemas. Templates and briefs are relative to the YAML file. An `input:<relative-path>` reference names a file supplied at run time, and `artifact:<id>` stages an accepted upstream output. Each path under `artifacts.<id>.paths` is an output of a job that lists that artifact in `outputs`. Producer and validator inputs bind manifest placeholder names to a declared artifact and a concrete path relative to its job output.
+
+The plan shows Orca commands with placeholders and describes the planned validator steps. Pass `--trust-manifest` to print argv for implemented entries from a manifest you trust. The plan refuses command lines for unimplemented entries.
 
 ```bash
 uv run --extra config malaclaw config validate examples/research-paper.yaml

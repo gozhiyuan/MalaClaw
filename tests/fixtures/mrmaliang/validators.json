@@ -1,55 +1,273 @@
 {
-  "schema_version": "1.0.0",
+  "$schema": "schemas/validators-manifest.schema.json",
+  "schema_version": "1.0",
   "validators": [
     {
-      "name": "mrmaliang.sources.check",
-      "command": ["mrmaliang", "sources", "check"],
-      "input_paths": ["sources"],
-      "report_schema": "report.schema.json",
-      "timeout_seconds": 30,
-      "network": false,
+      "name": "mrmaliang.validate-bundle",
+      "description": "Source bundle is frozen and well formed: every source has a digest, text and a usable locator scheme.",
+      "command": [
+        "mrmaliang",
+        "validate-bundle",
+        "--bundle",
+        "{bundle}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "bundle",
+          "kind": "directory",
+          "description": "Prepared source bundle"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
       "gate": true,
-      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
-    },
-    {
-      "name": "mrmaliang.manuscript.render",
-      "command": ["mrmaliang", "manuscript", "render"],
-      "input_paths": ["manuscript.md", "refs.bib"],
-      "report_schema": "report.schema.json",
       "timeout_seconds": 120,
       "network": false,
-      "gate": false,
-      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+      "implemented": false,
+      "required_tools": []
     },
     {
-      "name": "mrmaliang.manuscript.package",
-      "command": ["mrmaliang", "manuscript", "package"],
-      "input_paths": ["manuscript.md", "refs.bib"],
-      "report_schema": "report.schema.json",
-      "timeout_seconds": 120,
-      "network": false,
-      "gate": false,
-      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
-    },
-    {
-      "name": "mrmaliang.citations.validate",
-      "command": ["mrmaliang", "citations", "validate"],
-      "input_paths": ["manuscript.md", "refs.bib"],
-      "report_schema": "report.schema.json",
-      "timeout_seconds": 60,
-      "network": false,
+      "name": "mrmaliang.validate-manuscript",
+      "description": "Manuscript structure, citations and locators resolve against the bundle.",
+      "command": [
+        "mrmaliang",
+        "validate-manuscript",
+        "--manuscript",
+        "{manuscript}",
+        "--bundle",
+        "{bundle}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "manuscript",
+          "kind": "file",
+          "description": "Manuscript Markdown"
+        },
+        {
+          "name": "bundle",
+          "kind": "directory",
+          "description": "Prepared source bundle"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
       "gate": true,
-      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+      "timeout_seconds": 300,
+      "network": false,
+      "implemented": false,
+      "required_tools": []
     },
     {
-      "name": "mrmaliang.readiness.validate",
-      "command": ["mrmaliang", "readiness", "validate"],
-      "input_paths": ["manuscript.md", "refs.bib"],
-      "report_schema": "report.schema.json",
+      "name": "mrmaliang.validate-claims",
+      "description": "Every substantive claim has a supported verdict with a locator that resolves in the bundle.",
+      "command": [
+        "mrmaliang",
+        "validate-claims",
+        "--manuscript",
+        "{manuscript}",
+        "--claims",
+        "{claims}",
+        "--bundle",
+        "{bundle}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "manuscript",
+          "kind": "file",
+          "description": "Manuscript Markdown"
+        },
+        {
+          "name": "claims",
+          "kind": "file",
+          "description": "Claim and review ledger"
+        },
+        {
+          "name": "bundle",
+          "kind": "directory",
+          "description": "Prepared source bundle"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": true,
+      "timeout_seconds": 300,
+      "network": false,
+      "implemented": false,
+      "required_tools": []
+    },
+    {
+      "name": "mrmaliang.validate-assets",
+      "description": "Figures and tables are referenced, built from declared data and match their digests.",
+      "command": [
+        "mrmaliang",
+        "validate-assets",
+        "--manuscript",
+        "{manuscript}",
+        "--assets",
+        "{assets}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "manuscript",
+          "kind": "file",
+          "description": "Manuscript Markdown"
+        },
+        {
+          "name": "assets",
+          "kind": "directory",
+          "description": "Figure, table and data directory"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": true,
+      "timeout_seconds": 300,
+      "network": false,
+      "implemented": false,
+      "required_tools": []
+    },
+    {
+      "name": "mrmaliang.validate-readiness",
+      "description": "Readiness assessment over the whole project: every required gate passed on the current digests.",
+      "command": [
+        "mrmaliang",
+        "validate-readiness",
+        "--project",
+        "{project}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "project",
+          "kind": "directory",
+          "description": "Project directory with manuscript, bundle, ledgers and gate reports"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": true,
+      "timeout_seconds": 600,
+      "network": false,
+      "implemented": false,
+      "required_tools": []
+    },
+    {
+      "name": "mrmaliang.prepare-sources",
+      "description": "Producer: extract text and digests from local source files into a frozen bundle.",
+      "command": [
+        "mrmaliang",
+        "prepare-sources",
+        "--sources",
+        "{sources}",
+        "--out",
+        "{out_dir}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "sources",
+          "kind": "directory",
+          "description": "Local PDFs, text files or repository checkout"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": false,
+      "timeout_seconds": 600,
+      "network": false,
+      "implemented": false,
+      "required_tools": []
+    },
+    {
+      "name": "mrmaliang.render",
+      "description": "Producer: render the manuscript with Pandoc. Success is not a validation pass.",
+      "command": [
+        "mrmaliang",
+        "render",
+        "--manuscript",
+        "{manuscript}",
+        "--assets",
+        "{assets}",
+        "--out",
+        "{out_dir}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "manuscript",
+          "kind": "file",
+          "description": "Manuscript Markdown"
+        },
+        {
+          "name": "assets",
+          "kind": "directory",
+          "description": "Figure, table and data directory"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": false,
+      "timeout_seconds": 600,
+      "network": false,
+      "implemented": false,
+      "required_tools": [
+        "pandoc"
+      ]
+    },
+    {
+      "name": "mrmaliang.package",
+      "description": "Producer: assemble a rebuildable package with a manifest of digests.",
+      "command": [
+        "mrmaliang",
+        "package",
+        "--project",
+        "{project}",
+        "--out",
+        "{out_dir}",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [
+        {
+          "name": "project",
+          "kind": "directory",
+          "description": "Project directory"
+        }
+      ],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": false,
+      "timeout_seconds": 900,
+      "network": false,
+      "implemented": false,
+      "required_tools": []
+    },
+    {
+      "name": "mrmaliang.doctor",
+      "description": "Producer: probe the environment and record tool versions. Reports blocked when a required tool is missing.",
+      "command": [
+        "mrmaliang",
+        "doctor",
+        "--report",
+        "{report}"
+      ],
+      "inputs": [],
+      "report_schema": "schemas/validator-report.schema.json",
+      "gate": false,
       "timeout_seconds": 60,
       "network": false,
-      "gate": false,
-      "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+      "implemented": false,
+      "required_tools": []
     }
-  ]
+  ],
+  "exit_codes": {
+    "0": "pass",
+    "1": "fail",
+    "2": "invalid",
+    "3": "blocked",
+    "4": "error"
+  }
 }
