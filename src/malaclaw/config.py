@@ -66,7 +66,7 @@ def _fields(value, field, *allowed, deferred=()):
     mapping = _mapping(value, field)
     for key in mapping:
         if key in deferred:
-            raise ConfigError(f"{field}.{key} is not supported in Phase 1")
+            raise ConfigError(f"{field}.{key} is not supported yet")
         if key not in allowed:
             raise ConfigError(f"{field}.{key} is an unknown key")
     return mapping
@@ -475,8 +475,8 @@ def plan(application: Application, *, trust_manifest: bool = False) -> list[str]
     for name, job in application.jobs.items():
         lines.append("")
         if job.get("depends_on"):
-            conditions = " and ".join(f"accept({dep}) = complete" for dep in job["depends_on"])
-            lines.append(f"# after {conditions}: the coordinator may start {name}.")
+            conditions = " and ".join(f"{dep} is complete and its outputs are accepted" for dep in job["depends_on"])
+            lines.append(f"# Once {conditions}, the coordinator may start {name}.")
         lines.append("# Preflight: orca orchestration worker-list --terminal-state active --environment local --json")
         lines.append("# The coordinator starts the worker only when active workers are below <worker_cap>.")
         role = application.roles[job["role"]]
@@ -510,7 +510,7 @@ def plan(application: Application, *, trust_manifest: bool = False) -> list[str]
             fallback = [*orca, "worker-start", "--task", f"<task:{name}>", "--worktree", "<worktree>",
                         "--retry-of", "<dispatch>", "--agent", agent["fallback"], "--json"]
             lines.append(f"# Explicit fallback: {shlex.join(fallback)}")
-        lines.append("# On worker_done: malaclaw orca collect <run> checks the dispatch and calls accept().")
+        lines.append("# After worker_done, check the dispatch, run the validators and accept the outputs.")
         lines.append("# Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.")
         for artifact in job.get("outputs", []):
             for contract in application.contracts[artifact]:

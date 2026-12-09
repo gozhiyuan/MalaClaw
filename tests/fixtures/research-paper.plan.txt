@@ -18,11 +18,11 @@ orca orchestration task-create --run '<run>' --task-title draft --spec-file '<re
 orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --model '<strong>' --json
 # If the start receipt is lost, use its Orca request ID: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --model '<strong>' --retry-request '<orca_request_id>' --json
 # Explicit fallback: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
-# On worker_done: malaclaw orca collect <run> checks the dispatch and calls accept().
+# After worker_done, check the dispatch, run the validators and accept the outputs.
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
 # After gather worker_done: sources, deliverable (mrmaliang.validate-bundle) [refused: not implemented]
 
-# after accept(gather) = complete: the coordinator may start draft.
+# Once gather is complete and its outputs are accepted, the coordinator may start draft.
 # Preflight: orca orchestration worker-list --terminal-state active --environment local --json
 # The coordinator starts the worker only when active workers are below <worker_cap>.
 # Stage draft outside the worktree at $MALACLAW_HOME/stages/<run>/<attempt_id>/.
@@ -34,7 +34,7 @@ orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' -
 orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --model '<strong>' --json
 # If the start receipt is lost, use its Orca request ID: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --model '<strong>' --retry-request '<orca_request_id>' --json
 # Explicit fallback: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
-# On worker_done: malaclaw orca collect <run> checks the dispatch and calls accept().
+# After worker_done, check the dispatch, run the validators and accept the outputs.
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
 # After draft worker_done: manuscript, producer (mrmaliang.render) [refused: not implemented]
 # After draft worker_done: manuscript, producer (mrmaliang.package) [refused: not implemented]

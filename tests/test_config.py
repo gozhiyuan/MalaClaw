@@ -154,9 +154,9 @@ def test_trust_manifest_still_refuses_unimplemented_entries(capsys):
     assert not any(line.startswith("mrmaliang ") for line in output.splitlines())
 
 
-def test_config_rejects_organization(application_files):
+def test_config_rejects_unsupported_kind(application_files):
     application, _, write = application_files
-    application["kind"] = "Organization"
+    application["kind"] = "Unsupported"
     with pytest.raises(config.ConfigError, match="kind: Application"):
         config.load(write())
 
@@ -228,7 +228,7 @@ def test_pins_each_contract_file(application_files, filename):
 def test_duplicate_yaml_keys_fail(application_files):
     _, _, write = application_files
     path = write()
-    path.write_text(path.read_text() + "kind: Organization\n")
+    path.write_text(path.read_text() + "kind: Application\n")
     with pytest.raises(config.ConfigError, match="duplicate YAML key"):
         config.load(path)
 
@@ -297,11 +297,11 @@ def test_unknown_keys_fail_at_all_schema_levels(application_files, location, typ
 
 
 @pytest.mark.parametrize("key", ["groups", "policies", "automations", "owns"])
-def test_deferred_fields_report_phase_one(application_files, key):
+def test_deferred_fields_are_not_supported_yet(application_files, key):
     application, _, write = application_files
     mapping = application["roles"]["researcher"] if key == "owns" else application
     mapping[key] = None
-    with pytest.raises(config.ConfigError, match=rf"\.{key} is not supported in Phase 1"):
+    with pytest.raises(config.ConfigError, match=rf"\.{key} is not supported yet"):
         config.load(write())
 
 
