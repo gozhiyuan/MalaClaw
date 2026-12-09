@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MrMaLiang validators manifest",
+  "description": "Schema for validators.json. Paths inside the manifest ($schema, report_schema) are relative to the manifest file. Within a major version, objects are open: consumers ignore fields they do not know. See docs/validator-contract.md.",
+  "type": "object",
+  "required": ["schema_version", "exit_codes", "validators"],
+  "properties": {
+    "$schema": {
+      "description": "Path of this schema, relative to the manifest file.",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "MAJOR.MINOR of this manifest format.",
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9][0-9]*)$"
+    },
+    "exit_codes": {
+      "description": "The one exit-code table for every entry. Any other code, or a report status that disagrees with it, is error.",
+      "type": "object",
+      "const": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"}
+    },
+    "validators": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/entry"}
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": [
+        "name",
+        "command",
+        "inputs",
+        "required_tools",
+        "report_schema",
+        "gate",
+        "timeout_seconds",
+        "network",
+        "implemented"
+      ],
+      "properties": {
+        "name": {
+          "description": "Stable within a major version; a rename is a major bump.",
+          "type": "string",
+          "pattern": "^mrmaliang\\.[a-z][a-z0-9-]*$"
+        },
+        "description": {"type": "string"},
+        "command": {
+          "description": "argv template. command[0] is the executable, command[1] the verb (the name without its mrmaliang. prefix). Placeholders are {<input name>}, {out_dir} and {report}.",
+          "type": "array",
+          "minItems": 2,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "kind"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$", "not": {"enum": ["out_dir", "report"]}},
+              "kind": {"enum": ["file", "directory"]},
+              "description": {"type": "string"}
+            }
+          }
+        },
+        "required_tools": {
+          "description": "Tools this verb needs. The report's tools map lists at least these.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "uniqueItems": true
+        },
+        "report_schema": {
+          "description": "Path of the report schema, relative to the manifest file.",
+          "const": "schemas/validator-report.schema.json"
+        },
+        "gate": {
+          "description": "true: may be used as a deliverable gate. false: a producer; its success is never a validation pass.",
+          "type": "boolean"
+        },
+        "timeout_seconds": {"type": "integer", "minimum": 1},
+        "network": {"type": "boolean", "default": false},
+        "implemented": {
+          "description": "false until the mrmaliang CLI ships this verb; consumers must not plan or run an unimplemented entry.",
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

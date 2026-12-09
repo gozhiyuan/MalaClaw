@@ -1,4 +1,4 @@
-"""`malaclaw` command line. Every command reconciles stale attempts first."""
+"""`malaclaw` command line. Native commands reconcile stale attempts first."""
 
 from __future__ import annotations
 
@@ -59,7 +59,26 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("budget"); bsub = p.add_subparsers(dest="bcmd", required=True)
     b = bsub.add_parser("create"); b.add_argument("--tokens", type=int); b.add_argument("--invocations", type=int)
     b.add_argument("--wall", type=int)
+    config_commands = sub.add_parser("config").add_subparsers(dest="config_cmd", required=True)
+    config_commands.add_parser("validate").add_argument("file", type=Path)
+    planner = config_commands.add_parser("plan")
+    planner.add_argument("file", type=Path)
+    planner.add_argument("--trust-manifest", action="store_true", help="print shell commands from the manifest")
     args = ap.parse_args(argv)
+
+    if args.cmd == "config":
+        from . import config
+
+        try:
+            application = config.load(args.file)
+            if args.config_cmd == "plan":
+                print("\n".join(config.plan(application, trust_manifest=args.trust_manifest)))
+            else:
+                print(f"Valid Application: {application.name}")
+        except config.ConfigError as exc:
+            print(f"{args.file}: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     home = get_home().ensure()
     store = Store(home)
