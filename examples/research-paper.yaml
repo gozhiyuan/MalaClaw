@@ -1,0 +1,67 @@
+apiVersion: malaclaw/v1
+kind: Application
+metadata: {name: research-paper, version: 0.1.0, owner: example-team}
+backend: orca
+validators:
+  # Contract pinned to MrMaLiang main-v2.
+  directory: ../tests/fixtures/mrmaliang
+  revision: b8394a1e581dce5aab2858d4d58cc56922ff6d8c
+  sha256:
+    validators.json: 3dd5d4f5bca6b80729d89347b61aa64a2572d8e8b4cf855513817c6eb3d77edf
+    schemas/validators-manifest.schema.json: 4fd38b53ec20c42600a8d3416e3b6ecc63f0db1762c5118d56b769c6fa16b0e0
+    schemas/validator-report.schema.json: 0f906319ca695f52b0d3fe1bbc6daedf2e44b2cd499c4ddf68321347f98bb3fe
+    examples/blocked.json: 43b998cabb96b6ec54e71786e73ec9e91c17d3f16519eefbaafc6560b270c55e
+    examples/fail.json: c728f4b51828600d05caad8bcfe86f396cf70674c3edcd2a7de582e0dd292fb6
+    examples/pass.json: 7685ed967a1790999bd6bb2528cb43128c4c03301e3afc2ab7b5e51811c2d36e
+    examples/producer-partial.json: 7218e34bba495a2e37a5068ac7d50cddf265e5a863b79278a9575b10f5df5472
+roles:
+  researcher:
+    kind: worker
+    template: templates/roles/researcher.md
+    agent: {primary: claude, fallback: codex, model_class: strong}
+  writer:
+    kind: worker
+    template: templates/roles/writer.md
+    agent: {primary: claude, fallback: codex, model_class: strong}
+artifacts:
+  sources:
+    paths: ["bundle/**"]
+    contract:
+      validators:
+        - name: mrmaliang.validate-bundle
+          gate: deliverable
+          inputs: {bundle: {artifact: sources, path: bundle}}
+  manuscript:
+    paths: ["project/**", project/package.zip]
+    contract:
+      producers:
+        - name: mrmaliang.render
+          inputs:
+            manuscript: {artifact: manuscript, path: project/manuscript.md}
+            assets: {artifact: manuscript, path: project/assets}
+        - name: mrmaliang.package
+          inputs: {project: {artifact: manuscript, path: project}}
+      validators:
+        - name: mrmaliang.validate-manuscript
+          gate: deliverable
+          inputs:
+            manuscript: {artifact: manuscript, path: project/manuscript.md}
+            bundle: {artifact: sources, path: bundle}
+        - name: mrmaliang.validate-readiness
+          gate: advisory
+          after: [mrmaliang.validate-manuscript]
+          inputs: {project: {artifact: manuscript, path: project}}
+jobs:
+  gather:
+    role: researcher
+    brief: briefs/gather.md
+    inputs: {brief: "input:brief.md"}
+    outputs: [sources]
+    limits: {wall_seconds: 1800}
+  draft:
+    role: writer
+    brief: briefs/draft.md
+    inputs: {sources: "artifact:sources"}
+    outputs: [manuscript]
+    depends_on: [gather]
+    limits: {wall_seconds: 2400}

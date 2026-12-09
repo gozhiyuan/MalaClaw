@@ -1,0 +1,1 @@
+These seven contract files are byte-for-byte copies of `src/mrmaliang/contract/` pinned to MrMaLiang `main-v2`. The commit and SHA-256 digests are recorded in [`examples/research-paper.yaml`](../../../examples/research-paper.yaml).

@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "validator": "mrmaliang",
+  "version": "2.0.0a1",
+  "operation": "mrmaliang.render",
+  "status": "pass",
+  "tools": {
+    "pandoc": "3.1.11",
+    "matplotlib": "3.9.2"
+  },
+  "inputs": [
+    {
+      "name": "manuscript",
+      "path": ".",
+      "sha256": "8f10a68d54a88afcb6369c01da9ddfb6881d754e5ece210541f8656783692941"
+    }
+  ],
+  "findings": [
+    {
+      "id": "render.pdf",
+      "severity": "warning",
+      "claim_ref": null,
+      "source_ref": null,
+      "message": "No PDF engine found; wrote HTML only. The PDF was not produced."
+    }
+  ],
+  "check_ids": [
+    "render.html",
+    "render.pdf"
+  ],
+  "outputs": [
+    {
+      "name": "out_dir",
+      "path": "manuscript.html",
+      "sha256": "887270d0cbc560af35f1326d55e9dbdc35ea2301c2cd26633fb6d4932deee268"
+    }
+  ],
+  "delivery": "partial"
+}

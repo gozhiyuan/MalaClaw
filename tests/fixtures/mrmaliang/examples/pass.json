@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "validator": "mrmaliang",
+  "version": "2.0.0a1",
+  "operation": "mrmaliang.validate-claims",
+  "status": "pass",
+  "tools": {
+    "pypdf": "5.1.0"
+  },
+  "inputs": [
+    {
+      "name": "manuscript",
+      "path": ".",
+      "sha256": "8f10a68d54a88afcb6369c01da9ddfb6881d754e5ece210541f8656783692941"
+    },
+    {
+      "name": "claims",
+      "path": ".",
+      "sha256": "a61808fe40feb8b3433778bbc2ececcaa47c8c47fc1657f054c239efd3f0e984"
+    },
+    {
+      "name": "bundle",
+      "path": "sources/smith2021.txt",
+      "sha256": "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d"
+    }
+  ],
+  "findings": [
+    {
+      "id": "claims.locator-page-text",
+      "severity": "info",
+      "claim_ref": "C3",
+      "source_ref": "smith2021, p. 4",
+      "message": "Locator page has extractable text."
+    }
+  ],
+  "check_ids": [
+    "claims.coverage",
+    "claims.supported-verdict",
+    "claims.locator-page-text"
+  ],
+  "outputs": []
+}

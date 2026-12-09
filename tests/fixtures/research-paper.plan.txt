@@ -1,0 +1,42 @@
+# Dry run. Angle brackets mark values supplied when a run is staged.
+# Admit or reuse the Application run. Task --deps are informational only.
+# Cancel by dispatch with orca orchestration worker-stop --dispatch <dispatch>.
+# Resume from the newest verified snapshot in the same worktree with an explicit retry.
+# Validator commands are omitted. Use --trust-manifest to display them.
+orca orchestration run-create --objective 'research-paper <run_id>' --json
+orca orchestration task-create --run '<run>' --task-title gather --spec-file '<rendered brief: briefs/gather.md>' --json
+orca orchestration task-create --run '<run>' --task-title draft --spec-file '<rendered brief: briefs/draft.md>' --deps '["<task:gather>"]' --json
+
+# Preflight: orca orchestration worker-list --terminal-state active --environment local --json
+# The coordinator starts the worker only when active workers are below <worker_cap>.
+# Stage gather outside the worktree at $MALACLAW_HOME/stages/<run>/<attempt_id>/.
+# Render briefs/gather.md with role template templates/roles/researcher.md, the stage path, and out/.
+# Record the guard manifest before dispatch. Give the worker the absolute stage path.
+# Stage read-only input brief from <run inputs>/brief.md.
+# Expected output paths for sources relative to out/: 'bundle/**'
+# limits.wall_seconds=1800 is a soft deadline checked by the coordinator.
+orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --model '<strong>' --json
+# If the start receipt is lost, use its Orca request ID: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --agent claude --model '<strong>' --retry-request '<orca_request_id>' --json
+# Explicit fallback: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
+# After worker_done, check the dispatch, run the validators and accept the outputs.
+# Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
+# After gather worker_done: sources, deliverable (mrmaliang.validate-bundle) [refused: not implemented]
+
+# Once gather is complete and its outputs are accepted, the coordinator may start draft.
+# Preflight: orca orchestration worker-list --terminal-state active --environment local --json
+# The coordinator starts the worker only when active workers are below <worker_cap>.
+# Stage draft outside the worktree at $MALACLAW_HOME/stages/<run>/<attempt_id>/.
+# Render briefs/draft.md with role template templates/roles/writer.md, the stage path, and out/.
+# Record the guard manifest before dispatch. Give the worker the absolute stage path.
+# Stage read-only input sources from <accepted artifact:sources>.
+# Expected output paths for manuscript relative to out/: 'project/**' project/package.zip
+# limits.wall_seconds=2400 is a soft deadline checked by the coordinator.
+orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --model '<strong>' --json
+# If the start receipt is lost, use its Orca request ID: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --agent claude --model '<strong>' --retry-request '<orca_request_id>' --json
+# Explicit fallback: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
+# After worker_done, check the dispatch, run the validators and accept the outputs.
+# Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
+# After draft worker_done: manuscript, producer (mrmaliang.render) [refused: not implemented]
+# After draft worker_done: manuscript, producer (mrmaliang.package) [refused: not implemented]
+# After draft worker_done: manuscript, deliverable (mrmaliang.validate-manuscript) [refused: not implemented]
+# After draft worker_done: manuscript, advisory (mrmaliang.validate-readiness) [refused: not implemented]
