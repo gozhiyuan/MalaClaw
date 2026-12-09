@@ -99,6 +99,26 @@ def test_config_cli_is_read_only_and_plans_in_dependency_order(tmp_path, monkeyp
     assert list(tmp_path.iterdir()) == []
 
 
+def test_plan_distinguishes_lost_receipt_replay_from_fallback():
+    application = config.load(EXAMPLE)
+    lines = config.plan(application)
+    starts = [index for index, line in enumerate(lines) if line.startswith("orca orchestration worker-start ")]
+
+    for job, index in zip(application.jobs, starts, strict=True):
+        primary = shlex.split(lines[index])
+        assert primary[primary.index("--task") + 1] == f"<task:{job}>"
+        assert "--retry-request" not in primary
+
+        recovery = lines[index + 1].removeprefix("# If the start receipt is lost, use its Orca request ID: ")
+        assert recovery == shlex.join([*primary[:-1], "--retry-request", "<orca_request_id>", primary[-1]])
+
+        fallback = shlex.split(lines[index + 2].removeprefix("# Explicit fallback: "))
+        assert fallback[:3] == primary[:3]
+        assert fallback[fallback.index("--task") + 1] == f"<task:{job}>"
+        assert fallback[fallback.index("--retry-of") + 1] == "<dispatch>"
+        assert "--retry-request" not in fallback
+
+
 def test_manifest_commands_require_explicit_trust(application_files, capsys):
     _, manifest, write = application_files
     argv = ["trusted validator", "validate-bundle", "one argument", "apostrophe's", "$literal", "   ", '"' + "[" * 70,
