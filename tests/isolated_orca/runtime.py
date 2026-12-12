@@ -137,7 +137,26 @@ def owns(root: Path, pid: int) -> bool:
     if pid in _ancestors():
         return False
     text = _env_of(pid)
-    return bool(text) and any(m in text for m in _markers(root))
+    return bool(text) and any(m in text for m in _markers(root)) or _is_our_sleeper(root, pid, text)
+
+
+def _cwd_of(pid: int) -> str | None:
+    out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+    return next((ln[1:] for ln in out.splitlines() if ln.startswith("n")), None)
+
+
+def _is_our_sleeper(root: Path, pid: int, text: str | None = None) -> bool:
+    """A fake agent's detached sleeper. macOS hides the environment of /bin/sh, so ownership is proven by the
+    fake's own $0 marker together with a working directory inside this runtime's folder."""
+    cmd = text if text is not None else _env_of(pid)
+    if not cmd or not cmd.rstrip().endswith(SLEEPER_MARK):
+        cmd = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "command="], capture_output=True,
+                             text=True).stdout
+    if not cmd.strip().endswith(SLEEPER_MARK):
+        return False
+    cwd = _cwd_of(pid)
+    bases = (str(root), str(root).replace("/private/var/", "/var/", 1))
+    return bool(cwd) and any(cwd == b or cwd.startswith(b + "/") for b in bases)
 
 
 def runtime_pid(root: Path) -> int | None:
@@ -155,7 +174,9 @@ def owned_processes(root: Path) -> list[int]:
     pids = []
     for line in out.splitlines():
         head, _, rest = line.strip().partition(" ")
-        if head.isdigit() and int(head) not in mine and any(m in rest for m in marks):
+        if head.isdigit() and int(head) not in mine and (
+                any(m in rest for m in marks) or (rest.rstrip().endswith(SLEEPER_MARK)
+                                                   and _is_our_sleeper(root, int(head)))):
             pids.append(int(head))
     return pids
 
