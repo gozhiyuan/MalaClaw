@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Fake `orca orchestration` CLI for offline tests. MALACLAW-FAKE-ORCA
+
+State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to FAKE_ORCA_LOG (JSON lines).
+`state["script"]` scripts behaviour:
+  start: ok | drop (dispatch created, no output) | refuse | hang (dispatch created, then sleep)
+         | error_after_dispatch (dispatch created, then an error reply)
+  request_ids: include requestId in start replies
+  page_size: worker-list page size;  list: ok | error | incomplete;  list_error_after: error from page N
+  hide: dispatch ids hidden from worker-list; hide_from: hide dispatches from this index on;  active_extra: synthetic active workers from other runs
+  stop: ok | unknown;  worker: {files, state, failure} applied to the stage at start
+  show: {dispatch_id: receipt path} served verbatim by worker-show (recorded receipts)
+The helper functions at the bottom let tests read and change the state.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+
+def _load(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"seq": 0, "tasks": {}, "dispatches": [], "requests": {}, "script": {}}
+
+
+def _save(path: Path, state: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    os.replace(tmp, path)
+
+
+def _opt(args, name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def _ok(result):
+    print(json.dumps({"ok": True, "result": result}))
+    return 0
+
+
+def _err(code, message, rc=1):
+    print(json.dumps({"ok": False, "error": {"code": code, "message": message}}))
+    return rc
+
+
+def _new_id(state, prefix):
+    state["seq"] += 1
+    return f"{prefix}_{state['seq']:06d}"
+
+
+def _concise(d):
+    return {k: d.get(k) for k in ("dispatchId", "taskId", "runId", "state", "liveness", "terminalState")}
+
+
+def _run_worker(state, d, script):
+    """Simulate the worker: write files into the stage named in the Task brief, then report."""
+    brief = state["tasks"][d["taskId"]]["brief"]
+    m = re.search(r"^MALACLAW-STAGE: (.+)$", brief, re.M)
+    worker = script.get("worker", {})
+    if m:
+        for rel, text in worker.get("files", {}).items():
+            p = Path(m.group(1)) / "out" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+    d.update(state=worker.get("state", "ready"), lastFailure=worker.get("failure"))
+
+
+def main(argv: list[str]) -> int:
+    state_path = Path(os.environ["FAKE_ORCA_STATE"])
+    with open(os.environ["FAKE_ORCA_LOG"], "a") as log:
+        log.write(json.dumps(argv) + "\n")
+    if argv[:1] != ["orchestration"] or len(argv) < 2:
+        return _err("usage", "fake orca supports orchestration commands only", 2)
+    cmd, args = argv[1], argv[2:]
+    state = _load(state_path)
+    script = state.get("script", {})
+    if cmd == "task-create":
+        tid = _new_id(state, "task")
+        state["tasks"][tid] = {"run": _opt(args, "--run"), "title": _opt(args, "--task-title"),
+                               "brief": Path(_opt(args, "--spec-file")).read_text()}
+        _save(state_path, state)
+        return _ok({"task": {"id": tid, "status": "pending"}})
+    if cmd == "worker-start":
+        rid = _opt(args, "--retry-request")
+        if rid:
+            if rid not in state["requests"]:
+                return _err("request_not_found", f"request {rid} was not found")
+            d = next(x for x in state["dispatches"] if x["dispatchId"] == state["requests"][rid])
+            return _ok({"dispatchId": d["dispatchId"], "taskId": d["taskId"], "requestId": rid, "replayed": True})
+        mode = script.get("start", "ok")
+        if mode == "refuse":
+            return _err("worker_cap_reached", "the worker cap is reached")
+        task = _opt(args, "--task")
+        d = {"dispatchId": _new_id(state, "ctx"), "taskId": task, "runId": state["tasks"][task]["run"],
+             "state": "ready", "liveness": "live", "terminalState": "active",
+             "retryOfDispatchId": _opt(args, "--retry-of"), "agent": _opt(args, "--agent")}
+        rid = _new_id(state, "req")
+        state["requests"][rid] = d["dispatchId"]
+        state["dispatches"].append(d)
+        _run_worker(state, d, script)
+        _save(state_path, state)
+        if mode == "drop":
+            return 0
+        if mode == "error_after_dispatch":  # e.g. the start-wait limit expired after the dispatch existed
+            return _err("start_wait_timeout", "the worker did not become ready in time")
+        if mode == "hang":
+            time.sleep(600)
+            return 0
+        reply = {"dispatchId": d["dispatchId"], "taskId": task}
+        if script.get("request_ids"):
+            reply["requestId"] = rid
+        return _ok(reply)
+    if cmd == "worker-list":
+        if script.get("list") == "error":
+            return _err("runtime_unavailable", "inventory unavailable")
+        hide_from = script.get("hide_from", 1 << 30)  # dispatches created at or after this index are not visible
+        rows = [d for i, d in reversed(list(enumerate(state["dispatches"])))
+                if d["dispatchId"] not in script.get("hide", []) and i < hide_from]
+        if _opt(args, "--run"):
+            rows = [d for d in rows if d["runId"] == _opt(args, "--run")]
+        if _opt(args, "--terminal-state"):
+            rows = [d for d in rows if d["terminalState"] == _opt(args, "--terminal-state")]
+            rows += [{"dispatchId": f"ctx_other{i}", "taskId": "task_other", "runId": "run_other",
+                      "terminalState": "active"} for i in range(script.get("active_extra", 0))]
+        size = int(script.get("page_size", 100))
+        page = int(_opt(args, "--cursor", "page:0").split(":")[1])
+        if page >= script.get("list_error_after", 1 << 30):
+            return _err("cursor_expired", "the cursor expired")
+        chunk = rows[page * size:(page + 1) * size]
+        result = {"workers": [_concise(d) for d in chunk], "scope": {"source": "flag"}}
+        if script.get("list") == "incomplete" and page > 0:
+            del result["workers"]
+        if (page + 1) * size < len(rows):
+            result["nextCursor"] = f"page:{page + 1}"
+        return _ok(result)
+    dispatch = _opt(args, "--dispatch")
+    d = next((x for x in state["dispatches"] if x["dispatchId"] == dispatch), None)
+    if d is None:
+        return _err("dispatch_not_found", f"Worker Dispatch {dispatch} was not found.")
+    if cmd == "worker-show":
+        receipt = script.get("show", {}).get(dispatch)
+        if receipt:
+            print(Path(receipt).read_text())
+            return 0
+        if "--full" in args:
+            return _ok({"dispatch": {"id": d["dispatchId"], "taskId": d["taskId"], "runId": d["runId"],
+                                     "retryOfDispatchId": d["retryOfDispatchId"], "lastFailure": d.get("lastFailure")},
+                        "worker": {"dispatchId": d["dispatchId"], "state": d["state"]}})
+        return _ok({**_concise(d), "lastFailure": d.get("lastFailure")})
+    if cmd == "worker-stop":
+        if script.get("stop") == "unknown":
+            return _err("stop_unknown", "the agent exit was not proven")
+        if d["state"] not in ("succeeded", "failed"):
+            d["state"] = "cancelled"
+        d.update(liveness="exited", terminalState="released")
+        _save(state_path, state)
+        return _ok({"dispatchId": dispatch, "processAction": "closed_agent_terminal"})
+    if cmd == "worker-abandon":
+        d["state"] = "abandoned"
+        _save(state_path, state)
+        return _ok({"dispatchId": dispatch, "fenced": True})
+    return _err("unknown_command", f"fake orca does not support {cmd}", 2)
+
+
+# -- test helpers -------------------------------------------------------------------------------------
+
+def state(path: Path) -> dict:
+    return _load(path)
+
+
+def update(path: Path, fn) -> dict:
+    s = _load(path)
+    fn(s)
+    _save(path, s)
+    return s
+
+
+def report(path: Path, dispatch: str, state_: str = "succeeded", files: dict | None = None, **fields) -> None:
+    """The worker writes `files` into its stage and reports (worker_done)."""
+    def go(s):
+        d = next(x for x in s["dispatches"] if x["dispatchId"] == dispatch)
+        brief = s["tasks"][d["taskId"]]["brief"]
+        stage = Path(re.search(r"^MALACLAW-STAGE: (.+)$", brief, re.M).group(1))
+        for rel, text in (files or {}).items():
+            (stage / "out" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (stage / "out" / rel).write_text(text)
+        d.update(state=state_, liveness="exited", **fields)
+    update(path, go)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

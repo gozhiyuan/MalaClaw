@@ -22,6 +22,7 @@ REPORT_SCHEMA = "schemas/validator-report.schema.json"
 CONTRACT_FILES = (
     MANIFEST_FILE, MANIFEST_SCHEMA, REPORT_SCHEMA,
     "examples/blocked.json", "examples/fail.json", "examples/pass.json", "examples/producer-partial.json",
+    "examples/directory-digest.json", "docs/validator-contract.md",
 )
 
 
@@ -205,7 +206,8 @@ def _load_contract(settings, base):
         source = _read_bounded(directory / filename, label, MAX_MANIFEST_BYTES)
         if hashlib.sha256(source).hexdigest() != expected:
             raise ConfigError(f"SHA-256 mismatch for {label}")
-        documents[filename] = _parse_json(source, label)
+        if filename.endswith(".json"):
+            documents[filename] = _parse_json(source, label)
 
     manifest = documents[MANIFEST_FILE]
     version = manifest.get("schema_version")

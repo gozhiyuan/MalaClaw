@@ -20,7 +20,7 @@ orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' -
 # Explicit fallback: orca orchestration worker-start --task '<task:gather>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
 # After worker_done, check the dispatch, run the validators and accept the outputs.
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
-# After gather worker_done: sources, deliverable (mrmaliang.validate-bundle) [refused: not implemented]
+# After gather worker_done: sources, deliverable (mrmaliang.validate-bundle)
 
 # Once gather is complete and its outputs are accepted, the coordinator may start draft.
 # Preflight: orca orchestration worker-list --terminal-state active --environment local --json
@@ -38,5 +38,5 @@ orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
 # After draft worker_done: manuscript, producer (mrmaliang.render) [refused: not implemented]
 # After draft worker_done: manuscript, producer (mrmaliang.package) [refused: not implemented]
-# After draft worker_done: manuscript, deliverable (mrmaliang.validate-manuscript) [refused: not implemented]
-# After draft worker_done: manuscript, advisory (mrmaliang.validate-readiness) [refused: not implemented]
+# After draft worker_done: manuscript, deliverable (mrmaliang.validate-manuscript)
+# After draft worker_done: manuscript, advisory (mrmaliang.validate-readiness)

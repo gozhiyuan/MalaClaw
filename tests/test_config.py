@@ -150,8 +150,10 @@ def test_manifest_commands_require_explicit_trust(application_files, capsys):
 def test_trust_manifest_still_refuses_unimplemented_entries(capsys):
     assert cli.main(["config", "plan", "--trust-manifest", str(EXAMPLE)]) == 0
     output = capsys.readouterr().out
-    assert output.count("[refused: not implemented]") == 5
-    assert not any(line.startswith("mrmaliang ") for line in output.splitlines())
+    assert output.count("[refused: not implemented]") == 2
+    assert "producer (mrmaliang.render) [refused: not implemented]" in output
+    assert "producer (mrmaliang.package) [refused: not implemented]" in output
+    assert not any(line.startswith(("mrmaliang render ", "mrmaliang package ")) for line in output.splitlines())
 
 
 def test_config_rejects_unsupported_kind(application_files):
