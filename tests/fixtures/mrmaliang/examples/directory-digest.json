@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.1",
+  "validator": "mrmaliang",
+  "version": "2.0.0a1",
+  "operation": "mrmaliang.package",
+  "status": "pass",
+  "tools": {
+    "pandoc": "3.14"
+  },
+  "inputs": [
+    {
+      "name": "project",
+      "path": "manuscript.md",
+      "sha256": "8f10a68d54a88afcb6369c01da9ddfb6881d754e5ece210541f8656783692941"
+    }
+  ],
+  "directory_digests": [
+    {
+      "name": "out_dir",
+      "path": ".",
+      "sha256": "daffccf09a826af4845ad3bbb84afbaf1574cfb5970ea5d87d59820768f002f9"
+    }
+  ],
+  "findings": [
+    {
+      "id": "package.pdf",
+      "severity": "warning",
+      "claim_ref": null,
+      "source_ref": null,
+      "message": "PDF unavailable. The package contains the build report and review summary."
+    }
+  ],
+  "check_ids": [
+    "package.pdf"
+  ],
+  "outputs": [
+    {
+      "name": "out_dir",
+      "path": "build-report.json",
+      "sha256": "5867cced57b2e4540fa413248195e700fcc046749df69462719e1768f21b721f"
+    },
+    {
+      "name": "out_dir",
+      "path": "review/summary.json",
+      "sha256": "2a453ccf841cdbeb505ebafb420d9cb35bf0db1b5f7320ed15b0900dc256d41a"
+    }
+  ],
+  "delivery": "partial"
+}
