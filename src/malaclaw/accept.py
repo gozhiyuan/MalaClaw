@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -231,22 +233,32 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
 # -- acceptance ---------------------------------------------------------------------------------------
 
 def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path, spec: JobSpec,
-           contract: Contract) -> Verdict:
+           contract: Contract, guard: dict | None = None) -> Verdict:
     """Decide and publish (fenced). Raises artifacts.StaleFence if the attempt is no longer current;
-    nothing is published then. Ending the attempt is the caller's job."""
+    nothing is published then. Ending the attempt is the caller's job.
+
+    `guard` is the baseline guard manifest recorded at staging; pass it from storage the worker cannot
+    write. Validators and the publish run on a private snapshot of out/, never on the live stage."""
     _require_current(store, run_id, attempt_id, fence)
-    out = workdir / "out"
-    before = json.loads((workdir / GUARD_FILE).read_text())
-    if guard_manifest(workdir, spec) != before:
-        return _publish(store, home, run_id, attempt_id, fence, workdir, "workspace_violation", [],
-                        ["files outside out/ changed"])
-    missing = [o for o in spec.outputs if not (out / o).exists()]
-    if missing:
-        return _publish(store, home, run_id, attempt_id, fence, workdir, "invalid_output", [],
-                        [f"missing output: {m}" for m in missing])
-    outcome, results = evaluate(contract, out, workdir / "reports", workdir / "produced")
-    problems = [f"{r.name}: {p}" for r in results for p in r.problems]
-    return _publish(store, home, run_id, attempt_id, fence, workdir, outcome, results, problems)
+    before = guard if guard is not None else json.loads((workdir / GUARD_FILE).read_text())
+    private = home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
+    try:
+        if (workdir / "out").exists():
+            shutil.copytree(workdir / "out", private / "out", symlinks=True)
+        else:
+            (private / "out").mkdir(parents=True)
+        if guard_manifest(workdir, spec) != before:
+            return _publish(store, home, run_id, attempt_id, fence, private, "workspace_violation", [],
+                            ["files outside out/ changed"])
+        missing = [o for o in spec.outputs if not (private / "out" / o).exists()]
+        if missing:
+            return _publish(store, home, run_id, attempt_id, fence, private, "invalid_output", [],
+                            [f"missing output: {m}" for m in missing])
+        outcome, results = evaluate(contract, private / "out", private / "reports", private / "produced")
+        problems = [f"{r.name}: {p}" for r in results for p in r.problems]
+        return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems)
+    finally:  # reports stay available as the published `validation` artifact
+        shutil.rmtree(private, ignore_errors=True)
 
 
 def _require_current(store, run_id: str, attempt_id: str, fence: int) -> None:

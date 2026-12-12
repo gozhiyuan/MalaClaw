@@ -367,3 +367,15 @@ def test_store_migration_adds_backend_columns_once(tmp_path, monkeypatch):
     assert len(list(root.glob("malaclaw.db.bak-*"))) == 1
     Store(get_home())
     assert len(list(root.glob("malaclaw.db.bak-*"))) == 1
+
+
+def test_collect_checks_the_stored_guard_baseline_not_the_stage_copy(env):
+    res = env.start()
+    stage = Path(env.handle(res["run"])["stage"])
+    (stage / "input.txt").chmod(0o644)
+    (stage / "input.txt").write_text("tampered by the worker")
+    spec = JobSpec.from_json(env.store.get_run(res["run"])["spec_json"])
+    (stage / "guard.json").write_text(json.dumps(jobs.guard_manifest(stage, spec)))
+    fake_orca.report(env.state_path, res["dispatch"])
+    assert env.collect(res["run"])["result"] == "workspace_violation"
+    assert artifacts.latest(env.store, res["run"], ("complete",)) is None

@@ -19,7 +19,7 @@ from .. import artifacts, procs
 from ..accept import Contract, accept
 from ..adapters.claude_code import QUOTA_RE
 from ..home import Home
-from ..jobs import (UNKNOWN_ROWS, AlreadyActive, JobSpec, NotResumable, is_resumable, prepare_workdir)
+from ..jobs import (GUARD_FILE, UNKNOWN_ROWS, AlreadyActive, JobSpec, NotResumable, is_resumable, prepare_workdir)
 from ..store import Store, new_id
 from .base import CancelResult, Handle, Observation
 
@@ -353,9 +353,12 @@ class OrcaBackend:
         c = h.job["contract"]
         try:
             v = accept(self.store, self.home, run_id, a["id"], a["fence"], Path(h.stage), spec,
-                       Contract.load(c["validators"], c["checks"], Path("/")))
+                       Contract.load(c["validators"], c["checks"], Path("/")), guard=h.job["guard"])
         except artifacts.StaleFence as e:
             return {"result": "refused", "why": str(e)}
+        except artifacts.UnsafeArtifact as e:
+            self._finish(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to publish ({e})."))
+            return {"result": "unsafe_output"}
         self._finish(h, v.outcome, v.run_status)
         return {"result": v.outcome, "problems": v.problems, "sha": v.sha}
 
@@ -489,8 +492,9 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
         backend._finish(h, "preparation_failed", ("failed", "preparation_failed", f"The stage could not be "
                         f"prepared ({e}); nothing ran."), dispatched=False)
         return {"run": run_id, "attempt": attempt_id, "result": "preparation_failed"}
+    h.job["guard"] = json.loads((stage / GUARD_FILE).read_text())  # baseline kept where the worker cannot write
     with store.tx() as c:
-        store.set_attempt(c, attempt_id, workdir=str(stage))
+        store.set_attempt(c, attempt_id, workdir=str(stage), backend_handle=h.to_json())
     h = backend.start(run_id, attempt_id, spec, stage)
     a = store.get_attempt(attempt_id)
     return {"run": run_id, "attempt": attempt_id, "result": a["phase"], "dispatch": h.dispatch_id}

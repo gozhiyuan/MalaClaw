@@ -182,3 +182,23 @@ def test_accept_refuses_a_stale_fence(home, store, tmp_path, fake_bin):
     with pytest.raises(artifacts.StaleFence):
         accept(store, home, "run-1", "att-1", 1, wd, spec, contract(GATE))
     assert artifacts.latest(store, "run-1", ("complete", "rejected", "validation")) is None
+
+
+def test_rewritten_guard_file_cannot_hide_a_violation(home, store, tmp_path, fake_bin):
+    spec, wd = _staged(home, store, tmp_path)
+    baseline = json.loads((wd / "guard.json").read_text())
+    (wd / "input.txt").chmod(0o644)
+    (wd / "input.txt").write_text("tampered")
+    from malaclaw.jobs import guard_manifest
+    (wd / "guard.json").write_text(json.dumps(guard_manifest(wd, spec)))  # the worker forges the baseline
+    v = accept(store, home, "run-1", "att-1", 1, wd, spec, contract(GATE), guard=baseline)
+    assert v.outcome == "workspace_violation"
+
+
+def test_validators_and_publish_use_a_private_snapshot(home, store, tmp_path, fake_bin):
+    spec, wd = _staged(home, store, tmp_path)
+    v = accept(store, home, "run-1", "att-1", 1, wd, spec, contract(GATE))
+    call = json.loads((tmp_path / "mrmaliang-calls.jsonl").read_text().splitlines()[-1])
+    bundle = Path(call[call.index("--bundle") + 1])
+    assert v.outcome == "completed" and not bundle.is_relative_to(wd.resolve())
+    assert not bundle.exists()  # the snapshot is removed after acceptance
