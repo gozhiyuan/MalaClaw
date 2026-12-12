@@ -645,3 +645,19 @@ def test_clearing_a_tree_removes_directories_that_cannot_be_listed(tmp_path):
             if p.exists():
                 p.chmod(0o700)
     assert not tree.exists()
+
+
+def test_collect_publishes_and_cleans_up_0700_producer_output(env):
+    job = env.job()
+    job["contract"]["checks"].insert(0, {"name": "mrmaliang.prepare-sources", "mode": "producer",
+                                         "inputs": {"sources": "bundle"}})
+    res = start_job(env.store, env.home, job, env.tmp)
+    run, stage = res["run"], Path(env.handle(res["run"])["stage"])
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    (stage / "out" / "bundle").chmod(0o700)
+    assert env.collect(run)["result"] == "completed"
+    validation = artifacts.latest(env.store, run, ("validation",))
+    folder = artifacts.artifact_path(env.home, validation) / "outputs" / "mrmaliang.prepare-sources"
+    assert folder.stat().st_mode & 0o777 == 0o700 and (folder / "result.txt").exists()
+    assert artifacts.verify(env.home, validation)
+    assert not any(p.name.startswith("accept-") for p in env.home.tmp.iterdir())

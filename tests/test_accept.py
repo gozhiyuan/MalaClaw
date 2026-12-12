@@ -26,7 +26,9 @@ def contract(*checks: tuple[str, str]) -> Contract:
     inputs = {"mrmaliang.validate-bundle": {"bundle": "bundle"},
               "mrmaliang.validate-readiness": {"project": "."},
               "mrmaliang.validate-manuscript": {"manuscript": "m.md", "bundle": "bundle"},
-              "mrmaliang.prepare-sources": {"sources": "bundle"}}
+              "mrmaliang.prepare-sources": {"sources": "bundle"},
+              "mrmaliang.render": {"manuscript": "m.md", "assets": "assets"},
+              "mrmaliang.package": {"project": "."}}
     return Contract.load(pinned_validators(), [
         {"name": n, "mode": m, "inputs": inputs[n]} for n, m in checks], Path("/"))
 
@@ -107,18 +109,14 @@ def test_deliverable_blocked_blocks(out, monkeypatch):
 
 
 def test_producer_without_gate_is_never_complete(out, monkeypatch):
-    # Producers are not implemented at the pinned commit; pretend a later pin ships one.
-    c = contract(("mrmaliang.prepare-sources", "producer"))
-    c.entries["mrmaliang.prepare-sources"] = {**c.entries["mrmaliang.prepare-sources"], "implemented": True}
-    monkeypatch.setenv("FAKE_MRMALIANG", "{}")
-    result, results = evaluate(c, out, out.parent / "reports", out.parent / "produced")
+    result, results = run(out, monkeypatch, {}, ("mrmaliang.prepare-sources", "producer"))
     assert (results[0].status, results[0].verdict) == ("pass", "accept")
     assert result == "no_gate"
     assert run(out, monkeypatch, {}, ("mrmaliang.validate-readiness", "advisory"))[0] == "no_gate"
 
 
 def test_unimplemented_entry_is_refused_without_running(out, monkeypatch, tmp_path):
-    assert run(out, monkeypatch, {}, ("mrmaliang.prepare-sources", "producer"), GATE)[0] == "error"
+    assert run(out, monkeypatch, {}, ("mrmaliang.package", "producer"), GATE)[0] == "error"
     c = contract(GATE)
     c.entries["mrmaliang.validate-bundle"] = {**c.entries["mrmaliang.validate-bundle"], "implemented": False}
     log = tmp_path / "mrmaliang-calls.jsonl"
@@ -239,3 +237,121 @@ def test_validator_background_children_do_not_outlive_it(out, monkeypatch, tmp_p
             return
         time.sleep(0.05)
     pytest.fail(f"background child {pid} survived its validator")
+
+
+# -- producers: fresh output folders, exit 4, the Tectonic cache and the 0700 publish mode -------------
+
+PREPARE = ("mrmaliang.prepare-sources", "producer")
+RENDER = ("mrmaliang.render", "producer")
+
+
+def _calls(tmp_path, verb):
+    log = tmp_path / "mrmaliang-calls.jsonl"
+    lines = log.read_text().splitlines() if log.exists() else []
+    return [c for c in map(json.loads, lines) if c[0] == verb]
+
+
+def test_exit_4_output_is_never_read_and_a_retry_gets_a_new_folder(out, monkeypatch, tmp_path):
+    plan = {"prepare-sources": {"exit": 4, "leave_output": True}}  # output exists and looks complete
+    for _ in range(2):
+        result, results = run(out, monkeypatch, plan, PREPARE, GATE)
+        assert result == "error" and results[0].status == "error" and len(results) == 1
+        assert not (out.parent / "reports" / "outputs").exists()
+    first, second = (Path(c[c.index("--out") + 1]) for c in _calls(tmp_path, "prepare-sources"))
+    assert first != second and (first / "result.txt").exists() and (second / "result.txt").exists()
+    assert first.parent == second.parent == (out.parent / "produced").resolve()
+
+
+def test_a_non_empty_output_folder_is_refused_before_running(out, monkeypatch, tmp_path):
+    from malaclaw import accept as accept_mod
+
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "old.txt").write_text("earlier run")
+    monkeypatch.setattr(accept_mod, "_fresh_out_dir", lambda scratch, name: used)
+    result, results = run(out, monkeypatch, {}, PREPARE, GATE)
+    assert result == "error" and "refused before running" in results[0].problems[0]
+    assert results[0].exit_code is None and _calls(tmp_path, "prepare-sources") == []
+    assert (used / "old.txt").read_text() == "earlier run"
+
+
+@pytest.mark.parametrize("layout, problem", [
+    ("absent", None), ("empty", None), ("non_empty", "not empty"), ("file", "not a directory"),
+    ("report_inside", "inside the output folder"), ("out_inside_input", "overlaps input"),
+    ("input_inside_out", "overlaps input"), ("report_is_input", "is an input"),
+])
+def test_producer_paths_are_checked(tmp_path, layout, problem):
+    from malaclaw.accept import producer_paths_problem
+
+    out_dir, report, inp = tmp_path / "o", tmp_path / "r.json", tmp_path / "in"
+    inp.mkdir()
+    if layout in ("empty", "non_empty", "report_inside", "input_inside_out"):
+        out_dir.mkdir()
+    if layout == "non_empty":
+        (out_dir / "x").write_text("x")
+    if layout == "file":
+        out_dir.write_text("x")
+    if layout == "report_inside":
+        report = out_dir / "r.json"
+    if layout == "out_inside_input":
+        out_dir = inp / "o"
+    if layout == "input_inside_out":
+        inp = out_dir / "in"
+    if layout == "report_is_input":
+        report = inp
+    found = producer_paths_problem(out_dir, report, [inp])
+    assert (found is None) if problem is None else (problem in found), found
+
+
+@pytest.fixture
+def render_out(out):
+    (out / "m.md").write_text("# Draft")
+    (out / "assets").mkdir()
+    return out
+
+
+def test_render_with_an_empty_cache_is_blocked_once(render_out, monkeypatch, tmp_path):
+    cache = tmp_path / "tectonic-cache"
+    cache.mkdir()
+    monkeypatch.setenv("MALACLAW_TECTONIC_CACHE", str(cache))
+    result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
+    assert result == "blocked" and (results[0].exit_code, results[0].status) == (3, "blocked")
+    assert len(_calls(tmp_path, "render")) == 1  # mapped to blocked, never retried
+
+
+def test_render_without_a_configured_cache_is_blocked_without_running(render_out, monkeypatch, tmp_path):
+    monkeypatch.delenv("MALACLAW_TECTONIC_CACHE", raising=False)
+    result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
+    assert result == "blocked" and "MALACLAW_TECTONIC_CACHE" in results[0].problems[0]
+    monkeypatch.setenv("MALACLAW_TECTONIC_CACHE", str(tmp_path / "missing"))
+    assert run(render_out, monkeypatch, {}, RENDER, GATE)[0] == "blocked"
+    assert _calls(tmp_path, "render") == []
+
+
+def test_render_gets_the_configured_cache(render_out, monkeypatch, tmp_path):
+    cache = tmp_path / "tectonic-cache"
+    cache.mkdir()
+    (cache / "bundle.tar").write_text("synthetic cache")
+    monkeypatch.setenv("MALACLAW_TECTONIC_CACHE", str(cache))
+    result, _ = run(render_out, monkeypatch, {}, RENDER, GATE)
+    assert result == "completed"
+    assert (render_out.parent / "reports" / "outputs" / "mrmaliang.render" / "cache.txt").read_text() == str(cache)
+
+
+def test_accept_publishes_a_0700_producer_folder_and_cleans_up(home, store, tmp_path, fake_bin):
+    spec, wd = _staged(home, store, tmp_path)
+    (wd / "out" / "private").mkdir(mode=0o700)  # a 0700 folder the worker itself published
+    (wd / "out" / "private" / "r.txt").write_text("rendered")
+    v = accept(store, home, "run-1", "att-1", 1, wd, spec, contract(PREPARE, GATE))
+    assert (v.outcome, v.kind) == ("completed", "complete")
+    call = _calls(tmp_path, "prepare-sources")[0]
+    produced = Path(call[call.index("--out") + 1])
+    validation = artifacts.latest(store, "run-1", ("validation",))
+    folder = artifacts.artifact_path(home, validation) / "outputs" / "mrmaliang.prepare-sources"
+    assert folder.stat().st_mode & 0o777 == 0o700
+    assert (folder / "result.txt").read_text() == "prepare-sources output\n"
+    complete = artifacts.artifact_path(home, v.sha)
+    assert (complete / "private" / "r.txt").read_text() == "rendered"
+    assert artifacts.verify(home, validation) and artifacts.verify(home, v.sha)
+    assert not produced.exists()  # the 0700 folder went with the private snapshot
+    assert not any(p.name.startswith("accept-") for p in home.tmp.iterdir())

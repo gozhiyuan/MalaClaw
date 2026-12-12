@@ -74,6 +74,14 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   attempt's fence. Validator exit codes map 0 pass, 1 fail, 2 invalid, 3 blocked, 4 error; anything else,
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
   never block. Output is `complete` only after a deliverable gate passed.
+- Each producer run gets a new output folder. MalaClaw refuses to start it unless the folder is absent or
+  empty and the report path is outside it. Only a `pass` is read: its folder (mode 0700, as the producer
+  publishes it) goes into the validation artifact under `outputs/<name>/`. Output left by any other result,
+  exit 4 above all, is never read, and a retry uses a new folder. `render` needs a pre-provisioned Tectonic
+  cache named by `MALACLAW_TECTONIC_CACHE`, passed on as `TECTONIC_CACHE_DIR`. Without one the check is
+  blocked. An empty cache makes render report `blocked` (exit 3), and MalaClaw never downloads one or retries.
+  The manifest's `network: false` is a guard on the tools MrMaLiang launches, not a sandbox. MalaClaw does
+  not enforce egress.
 
 - A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
   re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.

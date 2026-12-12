@@ -3,6 +3,12 @@
 Order: guard manifest -> required outputs -> contract validators -> fenced publish. Validators come from a
 pinned MrMaLiang manifest and run by name as subprocesses; the exit code and the JSON report decide the
 result. Nothing nonzero is ever a pass, and output is `complete` only after a deliverable gate passed.
+
+Producers that write files get a fresh output folder per invocation, which must be absent or empty, with
+the report outside it. Their output is read only after a `pass`; anything else, exit 4 above all, leaves it
+unread, and a retry gets a new folder. A passing producer's folder is published inside the validation
+artifact under `outputs/<name>/`. `render` needs a pre-provisioned Tectonic cache named by
+`MALACLAW_TECTONIC_CACHE`; acceptance never downloads one.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from . import artifacts, procs
 from .jobs import GUARD_FILE, JobSpec, guard_manifest
 
 STATUS_VERDICT = {"pass": "accept", "fail": "rejected", "invalid": "rejected", "blocked": "blocked", "error": "error"}
+TECTONIC_CACHE_ENV = "MALACLAW_TECTONIC_CACHE"
 RUN_STATUS = {
     "completed": ("completed", None, None),
     "rejected": ("failed", "invalid_output", "A deliverable gate rejected the output; it is kept as rejected."),
@@ -48,10 +55,12 @@ class Contract:
     exit_codes: dict[str, str]    # "0".."4" -> status
     report_schema: dict
     checks: list[Check]
+    tectonic_cache: str | None = None   # pre-provisioned cache handed to `render` as TECTONIC_CACHE_DIR
 
     @classmethod
     def load(cls, validators: dict, checks: list[dict], base: Path) -> "Contract":
-        """`validators` is the pinned block of an Application (directory, revision, sha256)."""
+        """`validators` is the pinned block of an Application (directory, revision, sha256). The Tectonic
+        cache comes from $MALACLAW_TECTONIC_CACHE of the accepting process."""
         from . import config
 
         entries, exit_codes = config._load_contract(validators, base)
@@ -72,7 +81,7 @@ class Contract:
             expected = {i["name"] for i in entry["inputs"]}
             if set(check.inputs) != expected:
                 raise config.ConfigError(f"{check.name}: inputs must bind exactly {sorted(expected)}")
-        return cls(entries, exit_codes, schema, parsed)
+        return cls(entries, exit_codes, schema, parsed, os.environ.get(TECTONIC_CACHE_ENV) or None)
 
 
 def _check(raw) -> Check:
@@ -200,6 +209,42 @@ def _wait_unreaped(pid: int, timeout: float) -> bool:
     return False
 
 
+def producer_paths_problem(out_dir: Path, report: Path, inputs: list[Path]) -> str | None:
+    """Why a producer may not start with these paths, or None. `out_dir` must be absent or an empty
+    directory that neither holds nor sits inside an input; `report` must be outside `out_dir` and must not
+    be, or lie inside, an input."""
+    out_dir, report = out_dir.resolve(), report.resolve()
+    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+        return f"output folder {out_dir} is not a directory"
+    if out_dir.is_dir() and any(out_dir.iterdir()):
+        return f"output folder {out_dir} is not empty"
+    if report.is_relative_to(out_dir):
+        return f"report {report} is inside the output folder"
+    for inp in (i.resolve() for i in inputs):
+        if out_dir.is_relative_to(inp) or inp.is_relative_to(out_dir):
+            return f"output folder {out_dir} overlaps input {inp}"
+        if report.is_relative_to(inp):
+            return f"report {report} is an input or inside one"
+    return None
+
+
+def _fresh_out_dir(scratch: Path, name: str) -> Path:
+    """A new output path per invocation, so a retry never reuses an earlier run's folder."""
+    scratch.mkdir(parents=True, exist_ok=True)
+    return scratch / f"{name}.{uuid.uuid4().hex}"
+
+
+def _tectonic_cache(contract: Contract) -> tuple[str | None, str | None]:
+    """(cache path, problem). The cache is supplied by the runner, never fetched here."""
+    cache = contract.tectonic_cache
+    if not cache:
+        return None, f"no Tectonic cache configured; set {TECTONIC_CACHE_ENV} to a pre-provisioned cache"
+    path = Path(cache)
+    if not path.is_absolute() or not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+        return None, f"Tectonic cache {cache} is not an absolute, writable directory"
+    return str(path), None
+
+
 def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, scratch: Path) -> CheckResult:
     res = CheckResult(check.name, check.mode, "error")
     entry = contract.entries.get(check.name)
@@ -208,20 +253,34 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
         return res
     report = reports / f"{check.name}.json"
     report.unlink(missing_ok=True)
+    produced = _fresh_out_dir(scratch, check.name) if "{out_dir}" in entry["command"] else None
     try:
-        values = {"{report}": str(report.resolve()), "{out_dir}": str((scratch / check.name).resolve())}
-        values.update({f"{{{k}}}": str(_inside(out_dir, v)) for k, v in check.inputs.items()})
+        inputs = {f"{{{k}}}": _inside(out_dir, v) for k, v in check.inputs.items()}
     except ValueError as e:
         res.problems.append(str(e))
         return res
+    values = {"{report}": str(report.resolve()), **{k: str(v) for k, v in inputs.items()}}
+    if produced is not None:
+        values["{out_dir}"] = str(produced.resolve())
+        problem = producer_paths_problem(produced, report, list(inputs.values()))
+        if problem:
+            res.problems.append(f"refused before running: {problem}")
+            return res
     argv = [values.get(a, a) for a in entry["command"]]
     if any(re.fullmatch(r"\{[a-z_]+\}", a) for a in argv):
         res.problems.append(f"unbound placeholder in {argv}")
         return res
-    (scratch / check.name).mkdir(parents=True, exist_ok=True)
+    env = None
+    if entry["command"][1] == "render":
+        cache, problem = _tectonic_cache(contract)
+        if problem:
+            res.verdict = "blocked"
+            res.problems.append(problem)
+            return res
+        env = {**os.environ, "TECTONIC_CACHE_DIR": cache}
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+                             start_new_session=True, env=env)
     except OSError as e:
         res.problems.append(f"could not run: {e}")
         return res
@@ -257,7 +316,23 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
                             f"exit {res.exit_code} ({expected})")
     else:
         res.verdict = STATUS_VERDICT[expected]
+    # Only a pass is read. An exit 4 output is never trusted, even if it exists and looks complete.
+    if produced is not None and res.verdict == "accept":
+        _collect_output(produced, reports / "outputs" / check.name, res)
     return res
+
+
+def _collect_output(produced: Path, dest: Path, res: CheckResult) -> None:
+    """Copy a passing producer's folder (mode 0700 as published) into the reports tree."""
+    try:
+        if produced.is_symlink() or not produced.is_dir():
+            raise artifacts.UnsafeArtifact("reported pass but published no output folder")
+        artifacts.manifest_for(produced)  # regular files and directories only
+        shutil.copytree(produced, dest, symlinks=True)
+    except (OSError, shutil.Error, artifacts.UnsafeArtifact) as e:
+        shutil.rmtree(dest, ignore_errors=True)
+        res.verdict = "error"
+        res.problems.append(f"output folder unusable: {e}")
 
 
 def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) -> tuple[str, list[CheckResult]]:

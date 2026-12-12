@@ -36,7 +36,7 @@ orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --
 # Explicit fallback: orca orchestration worker-start --task '<task:draft>' --worktree '<worktree>' --retry-of '<dispatch>' --agent codex --json
 # After worker_done, check the dispatch, run the validators and accept the outputs.
 # Inspect the receipt with orca orchestration worker-show --dispatch <dispatch> --json.
-# After draft worker_done: manuscript, producer (mrmaliang.render) [refused: not implemented]
+# After draft worker_done: manuscript, producer (mrmaliang.render)
 # After draft worker_done: manuscript, producer (mrmaliang.package) [refused: not implemented]
 # After draft worker_done: manuscript, deliverable (mrmaliang.validate-manuscript)
 # After draft worker_done: manuscript, advisory (mrmaliang.validate-readiness)
