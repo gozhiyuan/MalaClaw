@@ -596,3 +596,52 @@ def test_unknown_check_key_is_an_invalid_job_before_orca_is_called(env, capsys):
     err = capsys.readouterr().err
     assert err.startswith("invalid job: ConfigError:") and "exactly the keys" in err
     assert not Path(os.environ["FAKE_ORCA_LOG"]).exists()  # orca was never called
+
+
+def test_resume_after_a_start_that_failed_to_list_links_to_the_last_dispatch(env):
+    run, first = _failed_first_attempt(env)
+    second = env.resume(run, agent="codex")["dispatch"]
+    fake_orca.report(env.state_path, second, state_="failed", lastFailure="tests failed again")
+    assert env.collect(run) == {"result": "failed"}
+
+    real_start, real_inventory = OrcaBackend.start, OrcaBackend.inventory
+
+    def start_with_a_failing_list(self, *a, **kw):
+        self.fail_listing = True
+        return real_start(self, *a, **kw)
+
+    def inventory(self, run_):
+        if getattr(self, "fail_listing", False):
+            raise orca_backend.OrcaError("worker-list: temporarily unavailable")
+        return real_inventory(self, run_)
+
+    with pytest.MonkeyPatch.context() as patch:  # scoped: the fixture's PATH and guards stay in place
+        patch.setattr(OrcaBackend, "start", start_with_a_failing_list)
+        patch.setattr(OrcaBackend, "inventory", inventory)
+        assert env.resume(run, agent="claude")["result"] == "ended"
+    assert env.attempt(run)["outcome"] == "spawn_refused"
+    assert set(env.handle(run)["known_dispatches"]) >= {first, second}
+    assert len(env.calls("worker-start")) == 2
+
+    res = env.resume(run, agent="claude")  # not "several unconfirmed dispatches"
+    assert res["result"] == "running"
+    start = env.calls("worker-start")[-1]
+    assert start[start.index("--retry-of") + 1] == second
+
+
+def test_clearing_a_tree_removes_directories_that_cannot_be_listed(tmp_path):
+    tree = tmp_path / "stage"
+    locked = tree / "out" / "locked"
+    (locked / "inner").mkdir(parents=True)
+    (locked / "inner" / "a.txt").write_text("x")
+    (locked / "inner").chmod(0o555)
+    (locked / "b.txt").write_text("y")
+    locked.chmod(0o000)
+    (tree / "out").chmod(0o555)
+    try:
+        orca_backend._clear(tree)
+    finally:  # let pytest clean up whatever is left if the assertion below fails
+        for p in (tree / "out", locked, locked / "inner"):
+            if p.exists():
+                p.chmod(0o700)
+    assert not tree.exists()

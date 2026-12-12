@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -53,14 +54,26 @@ def _option(name: str, value) -> str:
 def _clear(path: Path) -> None:
     """Remove a directory tree, including the read-only inputs prepare_workdir left in it.
 
-    Only directory modes change (so their entries can be unlinked). Files are unlinked, never chmodded: a hard
-    link to a file outside the tree must not have its mode widened."""
+    Only directory modes change (so their entries can be listed and unlinked). Files are unlinked, never
+    chmodded: a hard link to a file outside the tree must not have its mode widened."""
     if path.is_symlink() or not path.is_dir():
         path.unlink(missing_ok=True)
         return
+
+    def fix(func, failed, _exc):  # a directory that could not be listed or emptied: open it up and retry
+        failed = Path(failed)
+        if not failed.exists() and not failed.is_symlink():
+            return  # already removed by an earlier retry
+        os.chmod(failed.parent, 0o700)  # the parent is a real directory rmtree descended into
+        if stat.S_ISDIR(failed.lstat().st_mode):
+            os.chmod(failed, 0o700)
+            shutil.rmtree(failed, onexc=fix)
+        else:
+            func(failed)
+
     for dirpath, _dirs, _files in os.walk(path):  # never yields a symlinked directory as dirpath
         os.chmod(dirpath, 0o700)
-    shutil.rmtree(path)
+    shutil.rmtree(path, onexc=fix)
 
 
 class OrcaError(Exception):
@@ -279,7 +292,7 @@ class OrcaBackend:
             self._finish(h, "spawn_refused", ("failed", "spawn_refused", f"Orca refused the task ({e}). Nothing "
                          f"was dispatched; fix the cause, then {resume_hint(h.run_id)}."), dispatched=False)
             return h
-        h.known_dispatches = sorted(known | ({h.predecessor} if h.predecessor else set()))
+        h.known_dispatches = sorted(known | set(h.known_dispatches) | ({h.predecessor} if h.predecessor else set()))
         args = ["worker-start", "--task", h.task_id, "--worktree", opts["worktree"], "--agent", opts["agent"]]
         args += (["--model", opts["model"]] if opts.get("model") else []) + ["--run", opts["run"]]
         args += ["--retry-of", h.predecessor] if h.predecessor else []
@@ -497,7 +510,7 @@ class OrcaBackend:
                                "stage; stop them in Orca first")
         if prev.dispatch_id:
             return prev.dispatch_id
-        new = {w["dispatchId"] for w in rows} - set(prev.known_dispatches)
+        new = {w["dispatchId"] for w in rows} - self._accounted(prev)
         if len(new) > 1:
             raise NotResumable(f"the Task has several unconfirmed dispatches ({', '.join(sorted(new))}); "
                                "settle them in Orca first")
@@ -506,6 +519,15 @@ class OrcaBackend:
         if prev_dispatch == "known_not_dispatched":
             return prev.predecessor  # nothing was sent (None: a fresh first start of the Task)
         raise NotResumable(UNSEEN_START)
+
+    def _accounted(self, prev: Handle) -> set[str]:
+        """Every dispatch an earlier attempt of the run confirmed, knew of, or linked to."""
+        seen = set(prev.known_dispatches) | {d for d in (prev.dispatch_id, prev.predecessor) if d}
+        for a in self.store.attempts_for(prev.run_id):
+            if a["backend"] == "orca" and a["backend_handle"]:
+                h = Handle.from_json(a["backend_handle"])
+                seen |= set(h.known_dispatches) | {d for d in (h.dispatch_id, h.predecessor) if d}
+        return seen
 
     def pending(self) -> list[dict]:
         with self.store.read() as c:
@@ -523,6 +545,7 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
     and re-seeded from the newest verified snapshot, and that is the directory collect accepts."""
     backend = OrcaBackend(store, home, cli)
     predecessor = task_id = stage = prev_id = None
+    known: list[str] = []
     if resume_run:
         run = store.get_run(resume_run)
         if run is None:
@@ -540,6 +563,7 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
         prev_id, ph = prev[-1]["id"], Handle.from_json(prev[-1]["backend_handle"])
         job, task_id = ph.job, ph.task_id
         predecessor = backend.predecessor_for_resume(ph, prev[-1]["dispatch"])
+        known = sorted(backend._accounted(ph))  # kept even if the next start fails before listing
         stage = Path(ph.stage) if task_id else None
         if fallback_agent:
             job["orca"]["agent"] = _option("agent", fallback_agent)
@@ -583,7 +607,8 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
         seq = c.execute("SELECT COUNT(*) FROM attempts WHERE run_id=?", (run_id,)).fetchone()[0] + 1
         attempt_id = new_id("att")
         stage = stage or home.root / "stages" / run_id / attempt_id
-        h = Handle(run_id, attempt_id, task_id=task_id, predecessor=predecessor, stage=str(stage), job=job)
+        h = Handle(run_id, attempt_id, task_id=task_id, predecessor=predecessor, stage=str(stage), job=job,
+                   known_dispatches=known)
         c.execute("INSERT INTO attempts(id, run_id, seq, fence, phase, dispatch, deadline_at, adapter_id,"
                   " reserved_at, updated_at, backend, backend_handle, sup_pid, sup_start)"
                   " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
