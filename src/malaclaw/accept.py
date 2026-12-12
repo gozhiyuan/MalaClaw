@@ -6,13 +6,16 @@ result. Nothing nonzero is ever a pass, and output is `complete` only after a de
 
 Producers that write files get a fresh output folder per invocation, which must be absent or empty, with
 the report outside it. Their output is read only after a `pass`; anything else, exit 4 above all, leaves it
-unread, and a retry gets a new folder. A passing producer's folder is published inside the validation
-artifact under `outputs/<name>/`. `render` needs a pre-provisioned Tectonic cache named by
+unread, and a retry gets a new folder. A passing producer's folder must match the report's `outputs` (and
+its `out_dir` digest, when given) byte for byte; it is then published inside the validation artifact under
+`outputs/<name>/`. A producer `pass` with `delivery: partial` keeps those outputs, but the run is not
+complete. When `render` would use Tectonic, it needs the pre-provisioned cache named by
 `MALACLAW_TECTONIC_CACHE`; acceptance never downloads one.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +38,8 @@ RUN_STATUS = {
     "blocked": ("blocked", "validator_blocked", "A required validator check or tool is unavailable. This is an "
                 "environment problem, not a verdict on the output. Fix it, then resume."),
     "error": ("failed", "validator_error", "A validator failed operationally; the output was not accepted."),
+    "partial_delivery": ("failed", "partial_delivery", "A producer delivered only part of its outputs. They are "
+                         "kept in the validation artifact under outputs/<name>/; the run is not complete."),
     "no_gate": ("failed", "no_gate", "No deliverable gate validator passed, so the output cannot be complete."),
     "invalid_output": ("failed", "invalid_output", "Required outputs are missing; the candidate is preserved."),
     "workspace_violation": ("failed", "workspace_violation", "Files outside out/ were modified; output was "
@@ -107,6 +112,7 @@ class CheckResult:
     status: str | None = None
     exit_code: int | None = None
     problems: list[str] = field(default_factory=list)
+    delivery: str | None = None   # producers only: complete | partial, as reported
 
 
 @dataclass
@@ -117,6 +123,11 @@ class Verdict:
     sha: str | None = None
     results: list[CheckResult] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+
+    @property
+    def delivery(self) -> dict[str, str | None]:
+        """Each producer's reported delivery (complete | partial), by check name."""
+        return {r.name: r.delivery for r in self.results if r.mode == "producer"}
 
 
 # -- report schema (the JSON Schema subset the pinned MrMaLiang schemas use) ----------------------------
@@ -234,15 +245,37 @@ def _fresh_out_dir(scratch: Path, name: str) -> Path:
     return scratch / f"{name}.{uuid.uuid4().hex}"
 
 
-def _tectonic_cache(contract: Contract) -> tuple[str | None, str | None]:
-    """(cache path, problem). The cache is supplied by the runner, never fetched here."""
+PDF_ENGINES = ("xelatex", "tectonic")  # MrMaLiang's probe order
+
+
+def render_engine(env: dict) -> str | None:
+    """The PDF engine MrMaLiang's render will select, mirroring its probe: the engine frozen in
+    $MRMALIANG_HOME/tools.json when MRMALIANG_HOME is set, else the first of xelatex, tectonic on PATH.
+    None means no engine (an HTML-only, partial render); "unknown" means the record is unreadable."""
+    if "MRMALIANG_HOME" in env:
+        try:
+            rec = json.loads((Path(env["MRMALIANG_HOME"]).absolute() / "tools.json").read_text())["pdf_engine"]
+            return None if rec is None else str(rec["name"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return "unknown"
+    return next((n for n in PDF_ENGINES if shutil.which(n, path=env.get("PATH", os.defpath))), None)
+
+
+def _render_env(contract: Contract, scratch: Path) -> tuple[dict | None, str | None]:
+    """(environment, blocking problem). TECTONIC_CACHE_DIR is always set explicitly, so Tectonic never
+    falls back to a platform cache: the configured cache, or a path that does not exist. Only when render
+    will select Tectonic is a usable configured cache required; XeLaTeX and the HTML-only path need none."""
     cache = contract.tectonic_cache
+    env = {**os.environ, "TECTONIC_CACHE_DIR": cache or str((scratch / ".no-tectonic-cache").resolve())}
+    if render_engine(env) != "tectonic":
+        return env, None
     if not cache:
-        return None, f"no Tectonic cache configured; set {TECTONIC_CACHE_ENV} to a pre-provisioned cache"
+        return None, f"render selects Tectonic, but no cache is configured; set {TECTONIC_CACHE_ENV} to a " \
+                     "pre-provisioned Tectonic cache"
     path = Path(cache)
     if not path.is_absolute() or not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
         return None, f"Tectonic cache {cache} is not an absolute, writable directory"
-    return str(path), None
+    return env, None
 
 
 def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, scratch: Path) -> CheckResult:
@@ -272,12 +305,11 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
         return res
     env = None
     if entry["command"][1] == "render":
-        cache, problem = _tectonic_cache(contract)
+        env, problem = _render_env(contract, scratch)
         if problem:
             res.verdict = "blocked"
             res.problems.append(problem)
             return res
-        env = {**os.environ, "TECTONIC_CACHE_DIR": cache}
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, env=env)
@@ -316,23 +348,64 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
                             f"exit {res.exit_code} ({expected})")
     else:
         res.verdict = STATUS_VERDICT[expected]
-    # Only a pass is read. An exit 4 output is never trusted, even if it exists and looks complete.
-    if produced is not None and res.verdict == "accept":
-        _collect_output(produced, reports / "outputs" / check.name, res)
+    if produced is not None:
+        res.delivery = data.get("delivery")
+        # Only a pass is read. An exit 4 output is never trusted, even if it exists and looks complete.
+        if res.verdict == "accept":
+            _collect_output(produced, reports / "outputs" / check.name, data, res)
     return res
 
 
-def _collect_output(produced: Path, dest: Path, res: CheckResult) -> None:
-    """Copy a passing producer's folder (mode 0700 as published) into the reports tree."""
+def directory_digest(files: dict[str, str]) -> str:
+    """The contract's aggregate digest of {relative path: sha256}: for each path in UTF-8 byte order, its
+    length as 8-byte big-endian, its bytes and its raw SHA-256, all hashed with SHA-256."""
+    h = hashlib.sha256()
+    for path in sorted(files, key=lambda p: p.encode()):
+        raw = path.encode()
+        h.update(len(raw).to_bytes(8, "big") + raw + bytes.fromhex(files[path]))
+    return h.hexdigest()
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """{relative path: sha256} of every file under root; anything but files and directories is unsafe."""
+    artifacts.manifest_for(root)  # refuses symlinks, FIFOs and devices
+    return {p.relative_to(root).as_posix(): artifacts._file_sha(p) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def output_problems(data: dict, files: dict[str, str]) -> list[str]:
+    """Where the published folder differs from the report's `outputs` and `out_dir` digest."""
+    problems, listed = [], {}
+    for o in data.get("outputs", []):
+        if o["name"] != "out_dir" or o["path"] == "." or o["path"] in listed:
+            problems.append(f"report lists an unexpected output {o['name']}:{o['path']}")
+        listed[o["path"]] = o["sha256"]
+    problems += [f"unlisted file in output: {p}" for p in sorted(set(files) - set(listed))]
+    problems += [f"listed output missing: {p}" for p in sorted(set(listed) - set(files))]
+    problems += [f"output changed: {p}" for p in sorted(set(files) & set(listed)) if files[p] != listed[p]]
+    for d in data.get("directory_digests", []):
+        if d["name"] == "out_dir" and d["sha256"] != directory_digest(files):
+            problems.append("out_dir digest does not match the output folder")
+    return problems
+
+
+def _collect_output(produced: Path, dest: Path, data: dict, res: CheckResult) -> None:
+    """Verify a passing producer's folder (mode 0700 as published) against its report, then copy it into the
+    reports tree and verify the copy. Any mismatch is an error and nothing is kept."""
     try:
         if produced.is_symlink() or not produced.is_dir():
             raise artifacts.UnsafeArtifact("reported pass but published no output folder")
-        artifacts.manifest_for(produced)  # regular files and directories only
-        shutil.copytree(produced, dest, symlinks=True)
+        files = _tree(produced)
+        problems = output_problems(data, files)
+        if not problems:
+            shutil.copytree(produced, dest, symlinks=True)
+            if _tree(dest) != files:
+                problems.append("output changed while being copied")
     except (OSError, shutil.Error, artifacts.UnsafeArtifact) as e:
+        problems = [str(e)]
+    if problems:
         shutil.rmtree(dest, ignore_errors=True)
         res.verdict = "error"
-        res.problems.append(f"output folder unusable: {e}")
+        res.problems += [f"output folder rejected: {p}" for p in problems]
 
 
 def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) -> tuple[str, list[CheckResult]]:
@@ -340,7 +413,7 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
     advisory gates are recorded and never block. Returns (outcome, results)."""
     reports.mkdir(parents=True, exist_ok=True)
     results: list[CheckResult] = []
-    gate_passed = False
+    gate_passed = partial = False
     for check in contract.checks:
         r = run_check(contract, check, out_dir, reports, scratch)
         results.append(r)
@@ -348,8 +421,12 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
             continue
         if r.verdict != "accept":
             return r.verdict, results
+        # Every producer in the contract is required in full; a partial delivery can never complete.
+        partial = partial or (check.mode == "producer" and r.delivery != "complete")
         gate_passed = gate_passed or check.mode == "deliverable"
-    return ("completed" if gate_passed else "no_gate"), results
+    if not gate_passed:
+        return "no_gate", results
+    return ("partial_delivery" if partial else "completed"), results
 
 
 # -- acceptance ---------------------------------------------------------------------------------------
@@ -407,10 +484,12 @@ def _require_current(store, run_id: str, attempt_id: str, fence: int) -> None:
 
 def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str, results, problems) -> Verdict:
     out, reports = workdir / "out", workdir / "reports"
-    kind = "complete" if outcome == "completed" else "rejected"
+    kind = {"completed": "complete", "partial_delivery": "partial"}.get(outcome, "rejected")
     reports.mkdir(exist_ok=True)
+    delivery = {r.name: r.delivery for r in results if r.mode == "producer"}
     (reports / "verdict.json").write_text(json.dumps(
-        {"outcome": outcome, "results": [asdict(r) for r in results], "problems": problems}, indent=1))
+        {"outcome": outcome, "delivery": delivery, "results": [asdict(r) for r in results],
+         "problems": problems}, indent=1))
     artifacts.publish(store, home, run_id, attempt_id, reports, "validation", fence=fence)
     has_files = out.exists() and any(p.is_file() for p in out.rglob("*"))
     sha = artifacts.publish(store, home, run_id, attempt_id, out, kind, fence=fence) if has_files else None

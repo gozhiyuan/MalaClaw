@@ -661,3 +661,21 @@ def test_collect_publishes_and_cleans_up_0700_producer_output(env):
     assert folder.stat().st_mode & 0o777 == 0o700 and (folder / "result.txt").exists()
     assert artifacts.verify(env.home, validation)
     assert not any(p.name.startswith("accept-") for p in env.home.tmp.iterdir())
+
+
+def test_collect_records_a_partial_render_on_the_attempt(env, monkeypatch, fake_bin, tmp_path):
+    engines = tmp_path / "no-engines"
+    engines.mkdir()
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{engines}")
+    job = env.job()
+    job["contract"]["checks"].insert(0, {"name": "mrmaliang.render", "mode": "producer",
+                                         "inputs": {"manuscript": "bundle/s.txt", "assets": "bundle"}})
+    res = start_job(env.store, env.home, job, env.tmp)
+    run = res["run"]
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    got = env.collect(run)
+    assert got["result"] == "partial_delivery" and got["delivery"] == {"mrmaliang.render": "partial"}
+    assert env.attempt(run)["outcome"] == "partial_delivery"
+    r = env.store.get_run(run)
+    assert (r["exec_status"], r["reason"], r["artifact_status"]) == ("failed", "partial_delivery", "partial")
+    assert artifacts.latest(env.store, run, ("complete",)) is None

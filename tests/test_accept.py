@@ -1,7 +1,10 @@
 """Shared acceptance: exit-code mapping, report validation and the fenced publish order."""
 
+import hashlib
 import json
+import os
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -310,32 +313,137 @@ def render_out(out):
     return out
 
 
-def test_render_with_an_empty_cache_is_blocked_once(render_out, monkeypatch, tmp_path):
+@pytest.fixture
+def engines(fake_bin, tmp_path, monkeypatch):
+    """Put only the named PDF engines (empty stand-ins) on PATH next to the fakes."""
+    def use(*names):
+        d = tmp_path / "engines"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        for n in names:
+            (d / n).write_text("#!/bin/sh\nexit 0\n")
+            (d / n).chmod(0o755)
+        monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{d}")
+        monkeypatch.delenv("MRMALIANG_HOME", raising=False)
+        monkeypatch.delenv("MALACLAW_TECTONIC_CACHE", raising=False)
+    return use
+
+
+def _cache(tmp_path, monkeypatch, populated=True, create=True):
     cache = tmp_path / "tectonic-cache"
-    cache.mkdir()
+    if create:
+        cache.mkdir()
+    if populated:
+        (cache / "bundle.tar").write_text("synthetic cache")
     monkeypatch.setenv("MALACLAW_TECTONIC_CACHE", str(cache))
+    return cache
+
+
+def _render_output(out):
+    return out.parent / "reports" / "outputs" / "mrmaliang.render"
+
+
+def test_render_with_xelatex_needs_no_cache(render_out, monkeypatch, tmp_path, engines):
+    engines("xelatex", "tectonic")  # xelatex comes first, as in MrMaLiang's probe
+    result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
+    assert result == "completed" and results[0].delivery == "complete"
+    used = Path((_render_output(render_out) / "cache.txt").read_text())
+    assert used.name == ".no-tectonic-cache" and not used.exists()  # never a platform cache
+
+
+def test_render_without_a_pdf_engine_is_html_only_and_partial(render_out, monkeypatch, engines):
+    engines()
+    result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
+    assert result == "partial_delivery" and (results[0].status, results[0].delivery) == ("pass", "partial")
+    assert results[1].verdict == "accept"  # the gate passed, yet the run is not complete
+    assert sorted(p.name for p in _render_output(render_out).iterdir()) == ["cache.txt", "manuscript.html"]
+
+
+@pytest.mark.parametrize("cache", ["unset", "missing", "file"])
+def test_render_with_tectonic_and_no_usable_cache_is_blocked_without_running(
+        render_out, monkeypatch, tmp_path, engines, cache):
+    engines("tectonic")
+    if cache != "unset":
+        path = _cache(tmp_path, monkeypatch, populated=False, create=False)
+        if cache == "file":
+            path.write_text("not a directory")
+    result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
+    assert result == "blocked" and "Tectonic" in results[0].problems[0]
+    assert _calls(tmp_path, "render") == []
+
+
+def test_render_with_tectonic_and_an_empty_cache_is_blocked_once(render_out, monkeypatch, tmp_path, engines):
+    engines("tectonic")
+    _cache(tmp_path, monkeypatch, populated=False)
     result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
     assert result == "blocked" and (results[0].exit_code, results[0].status) == (3, "blocked")
     assert len(_calls(tmp_path, "render")) == 1  # mapped to blocked, never retried
 
 
-def test_render_without_a_configured_cache_is_blocked_without_running(render_out, monkeypatch, tmp_path):
-    monkeypatch.delenv("MALACLAW_TECTONIC_CACHE", raising=False)
+def test_render_with_tectonic_gets_the_configured_cache(render_out, monkeypatch, tmp_path, engines):
+    engines("tectonic")
+    cache = _cache(tmp_path, monkeypatch)
     result, results = run(render_out, monkeypatch, {}, RENDER, GATE)
-    assert result == "blocked" and "MALACLAW_TECTONIC_CACHE" in results[0].problems[0]
-    monkeypatch.setenv("MALACLAW_TECTONIC_CACHE", str(tmp_path / "missing"))
-    assert run(render_out, monkeypatch, {}, RENDER, GATE)[0] == "blocked"
-    assert _calls(tmp_path, "render") == []
+    assert result == "completed" and results[0].delivery == "complete"
+    assert (_render_output(render_out) / "cache.txt").read_text() == str(cache)
 
 
-def test_render_gets_the_configured_cache(render_out, monkeypatch, tmp_path):
-    cache = tmp_path / "tectonic-cache"
-    cache.mkdir()
-    (cache / "bundle.tar").write_text("synthetic cache")
-    monkeypatch.setenv("MALACLAW_TECTONIC_CACHE", str(cache))
-    result, _ = run(render_out, monkeypatch, {}, RENDER, GATE)
-    assert result == "completed"
-    assert (render_out.parent / "reports" / "outputs" / "mrmaliang.render" / "cache.txt").read_text() == str(cache)
+@pytest.mark.parametrize("record, engine", [
+    ({"pdf_engine": {"name": "tectonic", "path": "/x", "sha256": "0" * 64, "version": "0.17"}}, "tectonic"),
+    ({"pdf_engine": None}, None), ({}, "unknown"), ("not json", "unknown"),
+])
+def test_render_engine_follows_a_frozen_tool_record(tmp_path, record, engine):
+    from malaclaw.accept import render_engine
+
+    (tmp_path / "tools.json").write_text(record if isinstance(record, str) else json.dumps(record))
+    assert render_engine({"MRMALIANG_HOME": str(tmp_path), "PATH": ""}) == engine
+
+
+def test_partial_render_with_a_passing_gate_does_not_complete(home, store, tmp_path, monkeypatch, engines):
+    engines()
+    spec, wd = _staged(home, store, tmp_path)
+    v = accept(store, home, "run-1", "att-1", 1, wd, spec, contract(RENDER, GATE))
+    assert (v.outcome, v.kind) == ("partial_delivery", "partial")
+    assert v.run_status[:2] == ("failed", "partial_delivery") and v.delivery == {"mrmaliang.render": "partial"}
+    assert artifacts.latest(store, "run-1", ("complete",)) is None
+    assert store.get_run("run-1")["artifact_status"] == "partial"
+    reports = artifacts.artifact_path(home, artifacts.latest(store, "run-1", ("validation",)))
+    assert json.loads((reports / "verdict.json").read_text())["delivery"] == {"mrmaliang.render": "partial"}
+    assert (reports / "outputs" / "mrmaliang.render" / "manuscript.html").exists()  # kept for inspection
+
+
+# -- producer output must match its report byte for byte -----------------------------------------------
+
+@pytest.mark.parametrize("plan, problem", [
+    ({"extra_file": "extra.txt"}, "unlisted file in output: extra.txt"),
+    ({"drop_file": "result.txt"}, "listed output missing: result.txt"),
+    ({"tamper": "result.txt"}, "output changed: result.txt"),
+    ({"bad_digest": True}, "out_dir digest does not match"),
+])
+def test_producer_output_that_differs_from_its_report_is_rejected(out, monkeypatch, plan, problem):
+    result, results = run(out, monkeypatch, {"prepare-sources": plan}, PREPARE, GATE)
+    assert result == "error" and len(results) == 1
+    assert any(problem in p for p in results[0].problems), results[0].problems
+    assert not (out.parent / "reports" / "outputs").exists()
+
+
+def test_mismatched_output_is_not_published(home, store, tmp_path, monkeypatch, fake_bin):
+    spec, wd = _staged(home, store, tmp_path)
+    monkeypatch.setenv("FAKE_MRMALIANG", json.dumps({"prepare-sources": {"tamper": "result.txt"}}))
+    v = accept(store, home, "run-1", "att-1", 1, wd, spec, contract(PREPARE, GATE))
+    assert v.outcome == "error"
+    reports = artifacts.artifact_path(home, artifacts.latest(store, "run-1", ("validation",)))
+    assert not (reports / "outputs").exists()
+
+
+def test_directory_digest_matches_the_pinned_golden_example():
+    from malaclaw.accept import directory_digest, output_problems
+
+    golden = json.loads((CONTRACT_DIR / "examples" / "directory-digest.json").read_text())
+    files = {o["path"]: o["sha256"] for o in golden["outputs"]}
+    assert directory_digest(files) == golden["directory_digests"][0]["sha256"]
+    assert directory_digest({}) == hashlib.sha256(b"").hexdigest()
+    assert output_problems(golden, files) == []
 
 
 def test_accept_publishes_a_0700_producer_folder_and_cleans_up(home, store, tmp_path, fake_bin):

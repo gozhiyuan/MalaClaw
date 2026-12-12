@@ -75,13 +75,19 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
   never block. Output is `complete` only after a deliverable gate passed.
 - Each producer run gets a new output folder. MalaClaw refuses to start it unless the folder is absent or
-  empty and the report path is outside it. Only a `pass` is read: its folder (mode 0700, as the producer
-  publishes it) goes into the validation artifact under `outputs/<name>/`. Output left by any other result,
-  exit 4 above all, is never read, and a retry uses a new folder. `render` needs a pre-provisioned Tectonic
-  cache named by `MALACLAW_TECTONIC_CACHE`, passed on as `TECTONIC_CACHE_DIR`. Without one the check is
-  blocked. An empty cache makes render report `blocked` (exit 3), and MalaClaw never downloads one or retries.
-  The manifest's `network: false` is a guard on the tools MrMaLiang launches, not a sandbox. MalaClaw does
-  not enforce egress.
+  empty and the report path is outside it. Only a `pass` is read. Its folder (mode 0700, as the producer
+  publishes it) must match the report's `outputs` and `out_dir` digest byte for byte, and any mismatch is
+  `error`. A matching folder goes into the validation artifact under `outputs/<name>/`. Output left by any
+  other result, exit 4 above all, is never read, and a retry uses a new folder.
+- A producer `pass` with `delivery: partial` (for example a render with no PDF engine, which writes HTML
+  only) keeps its outputs, but the run ends `failed/partial_delivery` with a `partial` artifact, even when
+  the gates pass. Each producer's delivery is in `verdict.json` and in the `collect` result.
+- `render` gets `TECTONIC_CACHE_DIR` set explicitly, so Tectonic never falls back to a platform cache. When
+  render would select Tectonic (the engine frozen under `MRMALIANG_HOME`, else the first of `xelatex`,
+  `tectonic` on `PATH`), it needs a pre-provisioned cache named by `MALACLAW_TECTONIC_CACHE`. Without one
+  the check is blocked. An empty cache makes render report `blocked` (exit 3), and MalaClaw never downloads
+  one or retries. XeLaTeX and the HTML-only path need no cache. The manifest's `network: false` is a guard on
+  the tools MrMaLiang launches, not a sandbox. MalaClaw does not enforce egress.
 
 - A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
   re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.

@@ -27,7 +27,7 @@ extra adds PyYAML for `malaclaw config`; without it the config tests are skipped
 
 ```bash
 uv sync                                  # create .venv from uv.lock
-uv run --extra config pytest -q          # full suite, ~90s, 321 tests; fakes only, no live calls
+uv run --extra config pytest -q          # full suite, ~90s, 337 tests; fakes only, no live calls
 uv run pytest -q tests/test_store.py     # one file
 ```
 
@@ -68,7 +68,8 @@ The Orca backend uses the CLI contract instead: validators run by manifest name 
 code plus a JSON report (checked against the pinned report schema) decide the verdict. Only exit 0 with
 `status: pass` passes; anything unknown is `error`; output is `complete` only after a deliverable gate passed.
 Producers get a fresh, empty output folder per run and their output is read only after a pass (never after
-exit 4). `render` gets its Tectonic cache from `MALACLAW_TECTONIC_CACHE`; never download one at accept time.
+exit 4), checked against the report's `outputs` and `out_dir` digest. A partial delivery never completes a run.
+When render selects Tectonic it needs `MALACLAW_TECTONIC_CACHE`; never download a cache at accept time.
 The pin (commit and SHA-256 per file) is in `examples/research-paper.yaml` and checked by
 `tests/test_contract_pin.py`. To move it, copy the files from MrMaLiang read-only and update both.
 

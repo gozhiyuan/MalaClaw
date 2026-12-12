@@ -428,7 +428,8 @@ class OrcaBackend:
             self._finish(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to publish ({e})."))
             return {"result": "unsafe_output"}
         self._finish(h, v.outcome, v.run_status)
-        return {"result": v.outcome, "problems": v.problems, "sha": v.sha}
+        result = {"result": v.outcome, "problems": v.problems, "sha": v.sha}
+        return {**result, "delivery": v.delivery} if v.delivery else result
 
     def _stop_and_end(self, h: Handle, outcome: str, run_status: tuple, bump_fence: bool = False) -> dict:
         stopped = self._stop(h) == "stopped"
