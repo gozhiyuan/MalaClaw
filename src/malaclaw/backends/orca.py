@@ -212,7 +212,7 @@ class OrcaBackend:
 
     def _publish_partial(self, h: Handle) -> None:
         out = Path(h.stage) / "out"
-        if out.exists() and any(p.is_file() for p in out.rglob("*")):
+        if not out.is_symlink() and out.is_dir() and any(p.is_file() for p in out.rglob("*")):
             try:
                 a = self.store.get_attempt(h.attempt_id)
                 artifacts.publish(self.store, self.home, h.run_id, h.attempt_id, out, "partial", fence=a["fence"])

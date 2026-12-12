@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -389,3 +390,16 @@ def test_special_file_in_out_ends_the_attempt_as_unsafe(env):
     assert env.collect(res["run"]) == {"result": "unsafe_output"}
     assert env.attempt(res["run"])["phase"] == "ended"
     assert env.store.get_run(res["run"])["reason"] == "unsafe_output"
+
+
+def test_symlinked_out_root_ends_the_attempt_as_unsafe(env, tmp_path):
+    res = env.start()
+    stage = Path(env.handle(res["run"])["stage"])
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "bundle").mkdir(parents=True)
+    (elsewhere / "bundle" / "s.txt").write_text("not from the worker's stage")
+    shutil.rmtree(stage / "out")
+    (stage / "out").symlink_to(elsewhere)
+    fake_orca.report(env.state_path, res["dispatch"])
+    assert env.collect(res["run"]) == {"result": "unsafe_output"}
+    assert artifacts.latest(env.store, res["run"], ("complete", "rejected")) is None

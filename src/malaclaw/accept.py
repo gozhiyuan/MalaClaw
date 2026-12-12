@@ -243,14 +243,7 @@ def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path,
     before = guard if guard is not None else json.loads((workdir / GUARD_FILE).read_text())
     private = home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
     try:
-        if (workdir / "out").exists():
-            artifacts.manifest_for(workdir / "out")  # refuses symlinks, FIFOs and devices before copying
-            try:
-                shutil.copytree(workdir / "out", private / "out", symlinks=True)
-            except (OSError, shutil.Error) as e:
-                raise artifacts.UnsafeArtifact(f"could not snapshot out/: {e}") from e
-        else:
-            (private / "out").mkdir(parents=True)
+        _snapshot(workdir / "out", private / "out")
         if guard_manifest(workdir, spec) != before:
             return _publish(store, home, run_id, attempt_id, fence, private, "workspace_violation", [],
                             ["files outside out/ changed"])
@@ -263,6 +256,23 @@ def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path,
         return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems)
     finally:  # reports stay available as the published `validation` artifact
         shutil.rmtree(private, ignore_errors=True)
+
+
+def _snapshot(src: Path, dst: Path) -> None:
+    """Copy out/ to a private place. Refuses a symlinked or non-directory root, symlinks, FIFOs and
+    devices, and content that changes during the copy. Every failure is an UnsafeArtifact."""
+    try:
+        if src.is_symlink() or (src.exists() and not src.is_dir()):
+            raise artifacts.UnsafeArtifact("out/ is not a real directory")
+        if not src.exists():
+            dst.mkdir(parents=True)
+            return
+        before = artifacts.manifest_for(src)
+        shutil.copytree(src, dst, symlinks=True)
+        if artifacts.manifest_for(dst) != before:
+            raise artifacts.UnsafeArtifact("out/ changed while being copied")
+    except (OSError, shutil.Error) as e:
+        raise artifacts.UnsafeArtifact(f"could not snapshot out/: {e}") from e
 
 
 def _require_current(store, run_id: str, attempt_id: str, fence: int) -> None:
