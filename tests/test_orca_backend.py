@@ -20,7 +20,7 @@ from malaclaw.accept import Contract, accept
 from malaclaw.backends.orca import OrcaBackend, OrcaCLI, Refused, start_job
 from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
 from malaclaw.store import Store
-from test_accept import GATE, pinned_validators
+from test_accept import GATE, engine_dir, pinned_validators
 
 ORCA_RUN = "run_fake01"
 RECEIPT = Path(__file__).parent / "fixtures" / "orca" / "worker-show-orca-continues.json"
@@ -664,8 +664,7 @@ def test_collect_publishes_and_cleans_up_0700_producer_output(env):
 
 
 def test_collect_records_a_partial_render_on_the_attempt(env, monkeypatch, fake_bin, tmp_path):
-    engines = tmp_path / "no-engines"
-    engines.mkdir()
+    engines = engine_dir(tmp_path / "no-engines")
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{engines}")
     job = env.job()
     job["contract"]["checks"].insert(0, {"name": "mrmaliang.render", "mode": "producer",

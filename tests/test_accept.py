@@ -313,16 +313,23 @@ def render_out(out):
     return out
 
 
+def engine_dir(d: Path, *names: str) -> Path:
+    """A PATH directory with only the named PDF engines (empty stand-ins) and `ps`, which process waiting
+    needs on Python before 3.13 on macOS."""
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    (d / "ps").symlink_to(shutil.which("ps"))
+    for n in names:
+        (d / n).write_text("#!/bin/sh\nexit 0\n")
+        (d / n).chmod(0o755)
+    return d
+
+
 @pytest.fixture
 def engines(fake_bin, tmp_path, monkeypatch):
-    """Put only the named PDF engines (empty stand-ins) on PATH next to the fakes."""
+    """Put only the named PDF engines on PATH next to the fakes."""
     def use(*names):
-        d = tmp_path / "engines"
-        shutil.rmtree(d, ignore_errors=True)
-        d.mkdir()
-        for n in names:
-            (d / n).write_text("#!/bin/sh\nexit 0\n")
-            (d / n).chmod(0o755)
+        d = engine_dir(tmp_path / "engines", *names)
         monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{d}")
         monkeypatch.delenv("MRMALIANG_HOME", raising=False)
         monkeypatch.delenv("MALACLAW_TECTONIC_CACHE", raising=False)
