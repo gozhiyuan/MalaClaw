@@ -156,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
 
             with store.tx() as c:
                 store.set_run(c, att["run_id"], next_action=f"The uncertain Orca attempt was settled. To continue, "
-                              f"{resume_hint(att['run_id'])}.")
+                              f"{resume_hint(att['run_id'])}; it links to the attempt's dispatch with "
+                              "--retry-of, and is refused while Orca lists no dispatch of it.")
         print(f"{args.attempt}: {res}")
         return 0 if res in ("settled", "already_settled") else 3
     if args.cmd == "qualify":

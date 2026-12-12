@@ -34,6 +34,11 @@ PRE_DISPATCH_CODES = {"worker_cap_reached", "invalid_argument", "invalid_argumen
                       "task_not_found", "run_not_found", "agent_not_found", "worktree_not_found"}
 
 
+# A start that reached worker-start but whose dispatch Orca does not list may still be starting.
+UNSEEN_START = ("the previous attempt sent worker-start, but Orca lists no dispatch of it yet, so a worker may "
+                "still appear; a resume waits until that dispatch is visible and then links to it with --retry-of")
+
+
 def resume_hint(run_id: str) -> str:
     return f"`malaclaw orca start --resume {run_id}`"
 
@@ -46,16 +51,16 @@ def _option(name: str, value) -> str:
 
 
 def _clear(path: Path) -> None:
-    """Remove a stage, including the read-only inputs prepare_workdir left in it."""
-    if path.is_symlink():
-        path.unlink()
+    """Remove a directory tree, including the read-only inputs prepare_workdir left in it.
+
+    Only directory modes change (so their entries can be unlinked). Files are unlinked, never chmodded: a hard
+    link to a file outside the tree must not have its mode widened."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
         return
-    for dirpath, _dirs, files in os.walk(path):  # does not descend into symlinked directories
-        os.chmod(dirpath, 0o755)
-        for f in files:
-            if not os.path.islink(os.path.join(dirpath, f)):
-                os.chmod(os.path.join(dirpath, f), 0o644)
-    shutil.rmtree(path, ignore_errors=True)
+    for dirpath, _dirs, _files in os.walk(path):  # never yields a symlinked directory as dirpath
+        os.chmod(dirpath, 0o700)
+    shutil.rmtree(path)
 
 
 class OrcaError(Exception):
@@ -103,10 +108,13 @@ class OrcaCLI:
         found = shutil.which(self.executable)
         if not found:
             raise OrcaError(f"orca executable not found: {self.executable}")
-        if os.environ.get(FORBID_ENV):
+        # Fail closed under pytest too: PYTEST_CURRENT_TEST is set by pytest itself, so undoing a test's
+        # environment patches cannot lift the guard.
+        guard = [v for v in (FORBID_ENV, "PYTEST_CURRENT_TEST") if os.environ.get(v)]
+        if guard:
             with open(os.path.realpath(found), "rb") as f:
                 if FAKE_MARKER not in f.read(4096):
-                    raise RuntimeError(f"refusing to use a real orca executable ({found}) while {FORBID_ENV} "
+                    raise RuntimeError(f"refusing to use a real orca executable ({found}) while {guard[0]} "
                                        "is set (tests must use the fake)")
         return found
 
@@ -229,9 +237,9 @@ class OrcaBackend:
 
     def _uncertain(self, h: Handle, why: str, reason: str = "dispatch_uncertain") -> None:
         nxt = (f"The Orca dispatch of attempt {h.attempt_id} is not confirmed ({why}). Run `malaclaw orca collect "
-               f"{h.run_id}` to reconcile by dispatch. If Orca shows nothing of it running, `malaclaw settle "
-               f"{h.attempt_id} --by NAME`, then {resume_hint(h.run_id)}. No new start or fallback is allowed "
-               "until then.")
+               f"{h.run_id}` to reconcile by dispatch. Once Orca shows its dispatch exited, `malaclaw settle "
+               f"{h.attempt_id} --by NAME`, then {resume_hint(h.run_id)} links to it with --retry-of. While Orca "
+               "lists no dispatch of it, no new start or fallback is allowed, even after settle.")
         with self.store.tx() as c:
             a = c.execute("SELECT fence FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
             self.store.set_attempt(c, h.attempt_id, phase="uncertain", dispatch="uncertain", reason=reason,
@@ -470,13 +478,15 @@ class OrcaBackend:
             "interrupted", "spawn_lost", f"The start command ended before any worker-start; nothing was "
             f"dispatched. To start it, {resume_hint(a['run_id'])}."), dispatched=False)
 
-    def predecessor_for_resume(self, prev: Handle) -> str | None:
+    def predecessor_for_resume(self, prev: Handle, prev_dispatch: str) -> str | None:
         """The dispatch a resume must link to with --retry-of, or None for a fresh first start of the Task.
 
         The Task's stage is shared by its attempts, so a complete inventory must show every earlier dispatch
-        of the Task exited. A fresh start is allowed only when that inventory shows no dispatch at all."""
+        of the Task exited. Without a confirmed dispatch, the previous attempt may only be passed over when it
+        provably never sent worker-start (`prev_dispatch` is known_not_dispatched); one that reached `starting`
+        may have a dispatch Orca does not show yet, so it stays unresumable until that dispatch is visible."""
         if not prev.task_id:
-            return None
+            return None  # task-create never answered, so no worker-start was ever sent
         try:
             rows = [w for w in self.inventory(prev.job["orca"]["run"]) if w.get("taskId") == prev.task_id]
         except OrcaError as e:
@@ -488,12 +498,14 @@ class OrcaBackend:
         if prev.dispatch_id:
             return prev.dispatch_id
         new = {w["dispatchId"] for w in rows} - set(prev.known_dispatches)
-        if not new:
-            return prev.predecessor  # nothing new since the last confirmed dispatch (None: no dispatch at all)
-        if len(new) == 1:  # the settled, unconfirmed start: retry it explicitly
+        if len(new) > 1:
+            raise NotResumable(f"the Task has several unconfirmed dispatches ({', '.join(sorted(new))}); "
+                               "settle them in Orca first")
+        if new:  # the settled, unconfirmed start: retry it explicitly
             return new.pop()
-        raise NotResumable(f"the Task has several unconfirmed dispatches ({', '.join(sorted(new))}); "
-                           "settle them in Orca first")
+        if prev_dispatch == "known_not_dispatched":
+            return prev.predecessor  # nothing was sent (None: a fresh first start of the Task)
+        raise NotResumable(UNSEEN_START)
 
     def pending(self) -> list[dict]:
         with self.store.read() as c:
@@ -510,7 +522,7 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
     A resume keeps the Task, so the Task's brief keeps naming the same stage: the stage directory is reused
     and re-seeded from the newest verified snapshot, and that is the directory collect accepts."""
     backend = OrcaBackend(store, home, cli)
-    predecessor = task_id = stage = None
+    predecessor = task_id = stage = prev_id = None
     if resume_run:
         run = store.get_run(resume_run)
         if run is None:
@@ -525,9 +537,9 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
         prev = [a for a in store.attempts_for(resume_run) if a["backend"] == "orca"]
         if not prev:
             raise NotResumable(f"run {resume_run} has no Orca attempt")
-        ph = Handle.from_json(prev[-1]["backend_handle"])
+        prev_id, ph = prev[-1]["id"], Handle.from_json(prev[-1]["backend_handle"])
         job, task_id = ph.job, ph.task_id
-        predecessor = backend.predecessor_for_resume(ph)
+        predecessor = backend.predecessor_for_resume(ph, prev[-1]["dispatch"])
         stage = Path(ph.stage) if task_id else None
         if fallback_agent:
             job["orca"]["agent"] = _option("agent", fallback_agent)
@@ -584,8 +596,15 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
                         "hash check; inspect it before resuming."), dispatched=False)
         return {"run": run_id, "attempt": attempt_id, "result": "preparation_failed"}
     try:
-        if stage.exists() or stage.is_symlink():
-            _clear(stage)  # the previous attempt of this Task is ended and fenced
+        if stage.exists() or stage.is_symlink():  # the previous attempt of this Task is ended and fenced
+            # Keep what it left: move it aside next to the stage, under $MALACLAW_HOME, and record where.
+            aside = stage.with_name(f"{stage.name}.prev-{prev_id}")
+            if aside.exists() or aside.is_symlink():
+                _clear(aside)
+            stage.rename(aside)
+            h.job["prev_stage"] = str(aside)
+            with store.tx() as c:
+                store.set_attempt(c, prev_id, workdir=str(aside))
         prepare_workdir(home, attempt_id, spec, seed_dir=artifacts.artifact_path(home, seed) if seed else None,
                         workdir=stage)
     except (OSError, ValueError) as e:

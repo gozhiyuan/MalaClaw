@@ -449,21 +449,29 @@ def test_start_error_after_dispatch_goes_to_reconciliation(env):
 
 
 @pytest.mark.parametrize("visible", [False, True])
-def test_settled_uncertain_start_can_be_resumed(env, capsys, visible):
+def test_settled_uncertain_start_resumes_only_by_linking_its_dispatch(env, capsys, visible):
     env.script(start="drop", hide_from=0)
     run = env.start()["run"]
     assert env.collect(run) == {"result": "uncertain"}
     assert cli.main(["settle", env.attempt(run)["id"], "--by", "operator"]) == 0
-    assert f"malaclaw orca start --resume {run}" in env.store.get_run(run)["next_action"]
+    nxt = env.store.get_run(run)["next_action"]
+    assert f"malaclaw orca start --resume {run}" in nxt and "--retry-of" in nxt
     unconfirmed = env.state()["dispatches"][-1]["dispatchId"]
     fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="exited"))  # stopped in Orca
+    stage = Path(env.handle(run)["stage"])
+    (stage / "out" / "from-hidden-worker.txt").write_text("written by the dispatch Orca does not list yet")
     env.script(start="ok", hide_from=1 << 30 if visible else 0)
+    if not visible:  # it reached worker-start and Orca lists nothing: a worker may still appear
+        with pytest.raises(jobs.NotResumable, match="lists no dispatch of it yet"):
+            env.resume(run)
+        assert len(env.calls("worker-start")) == 1  # no fresh start was sent
+        assert (stage / "out" / "from-hidden-worker.txt").exists()  # and its stage was left alone
+        assert len(env.store.attempts_for(run)) == 1
+        env.script(hide_from=1 << 30)  # the dispatch becomes visible
     assert env.resume(run)["result"] == "running"
     start = env.calls("worker-start")[-1]
-    if visible:  # the settled dispatch exists: the new start is an explicit retry of it
-        assert start[start.index("--retry-of") + 1] == unconfirmed
-    else:  # a complete inventory shows no dispatch for the Task: a fresh first start
-        assert "--retry-of" not in start
+    assert start[start.index("--retry-of") + 1] == unconfirmed
+    assert len(env.calls("worker-start")) == 2
 
 
 def test_reservation_left_by_a_crash_after_task_create_is_picked_up(env):
@@ -527,3 +535,64 @@ def test_resume_refuses_while_an_earlier_dispatch_of_the_task_may_run(env):
         env.resume(run, agent="codex")
     assert len(env.calls("worker-start")) == 1
     assert env.store.get_run(run)["reason"] == "worker_failed"
+
+
+def test_real_orca_guard_holds_after_patches_are_undone(tmp_path, monkeypatch):
+    impostor_dir = tmp_path / "impostor bin"
+    impostor_dir.mkdir()
+    ran = tmp_path / "impostor-ran"
+    impostor = impostor_dir / "orca"
+    impostor.write_text(f"#!/bin/sh\ntouch '{ran}'\necho '{{\"ok\":true,\"result\":{{}}}}'\n")  # no fake marker
+    impostor.chmod(0o755)
+    monkeypatch.undo()  # drops every autouse patch; the guards set at configure time remain
+    assert os.environ["MALACLAW_FORBID_REAL_ORCA"] == "1" and os.environ["MALACLAW_FORBID_REAL_CLAUDE"] == "1"
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("MALACLAW_FORBID_REAL_ORCA", "MALACLAW_ORCA"):
+            patch.delenv(name, raising=False)
+        patch.setenv("PATH", str(impostor_dir) + os.pathsep + os.environ["PATH"])
+        for cli_ in (OrcaCLI(), OrcaCLI(str(impostor))):
+            with pytest.raises(RuntimeError, match="refusing to use a real orca executable"):
+                cli_.call("worker-list", "--run", ORCA_RUN)
+    assert not ran.exists()  # the unmarked executable was read, never run
+
+
+def test_resume_moves_the_previous_stage_aside_and_records_it(env):
+    run, _ = _failed_first_attempt(env)
+    first = env.attempt(run)
+    stage = Path(env.handle(run)["stage"])
+    (stage / "out" / "notes.txt").write_text("left by the first worker")
+    env.script(worker={"files": {"bundle/s.txt": "fallback work"}})
+    env.resume(run, agent="codex")
+    aside = stage.with_name(f"{stage.name}.prev-{first['id']}")
+    assert (aside / "out" / "notes.txt").read_text() == "left by the first worker"
+    assert not (stage / "out" / "notes.txt").exists()  # the new attempt starts from the seed only
+    assert aside.is_relative_to(env.home.root / "stages")
+    assert env.store.get_attempt(first["id"])["workdir"] == str(aside)
+    assert env.handle(run)["job"]["prev_stage"] == str(aside)
+
+
+def test_clearing_a_tree_never_changes_the_mode_of_a_hard_linked_file(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not part of the stage")
+    outside.chmod(0o600)
+    tree = tmp_path / "tree"
+    (tree / "inputs").mkdir(parents=True)
+    os.link(outside, tree / "inputs" / "linked.txt")
+    (tree / "inputs" / "input.txt").write_text("read-only input")
+    (tree / "inputs" / "input.txt").chmod(0o444)
+    (tree / "inputs").chmod(0o555)
+    orca_backend._clear(tree)
+    assert not tree.exists()
+    assert outside.read_text() == "not part of the stage"
+    assert outside.stat().st_mode & 0o777 == 0o600 and outside.stat().st_nlink == 1
+
+
+def test_unknown_check_key_is_an_invalid_job_before_orca_is_called(env, capsys):
+    job = env.job()
+    job["contract"]["checks"][0]["gate"] = True  # not a check key
+    path = env.tmp / "job.json"
+    path.write_text(json.dumps(job))
+    assert cli.main(["orca", "start", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("invalid job: ConfigError:") and "exactly the keys" in err
+    assert not Path(os.environ["FAKE_ORCA_LOG"]).exists()  # orca was never called

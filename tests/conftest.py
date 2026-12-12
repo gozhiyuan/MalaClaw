@@ -3,6 +3,14 @@ from pathlib import Path
 
 import pytest
 
+FORBID = ("MALACLAW_FORBID_REAL_CLAUDE", "MALACLAW_FORBID_REAL_ORCA")
+
+
+def pytest_configure(config):
+    """Set the real-binary guards in the process environment, where no monkeypatch undo can remove them."""
+    for name in FORBID:
+        os.environ[name] = "1"
+
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
@@ -56,6 +64,7 @@ def fake_bin(tmp_path, monkeypatch):
     _wrapper(bin_dir, "orca", FAKES / "fake_orca.py")
     _wrapper(bin_dir, "mrmaliang", FAKES / "fake_mrmaliang.py")
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("MALACLAW_ORCA", str(bin_dir / "orca"))  # the fake by absolute path, not by PATH order
     monkeypatch.setenv("FAKE_ORCA_STATE", str(tmp_path / "orca-state.json"))
     monkeypatch.setenv("FAKE_ORCA_LOG", str(tmp_path / "orca-calls.jsonl"))
     monkeypatch.setenv("FAKE_MRMALIANG_LOG", str(tmp_path / "mrmaliang-calls.jsonl"))

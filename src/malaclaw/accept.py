@@ -56,7 +56,9 @@ class Contract:
 
         entries, exit_codes = config._load_contract(validators, base)
         schema = json.loads((base / validators["directory"] / config.REPORT_SCHEMA).read_text())
-        parsed = [Check(**c) for c in checks]
+        parsed = [_check(c) for c in checks] if isinstance(checks, list) else None
+        if parsed is None:
+            raise config.ConfigError("checks must be a list")
         for check in parsed:
             entry = entries.get(check.name)
             if entry is None:
@@ -71,6 +73,21 @@ class Contract:
             if set(check.inputs) != expected:
                 raise config.ConfigError(f"{check.name}: inputs must bind exactly {sorted(expected)}")
         return cls(entries, exit_codes, schema, parsed)
+
+
+def _check(raw) -> Check:
+    """Build a Check from job data, refusing unknown or missing keys and wrong types as a bad contract."""
+    from . import config
+
+    keys = {"name", "mode", "inputs"}
+    if not isinstance(raw, dict) or set(raw) != keys:
+        got = sorted(raw) if isinstance(raw, dict) else type(raw).__name__
+        raise config.ConfigError(f"each check needs exactly the keys {sorted(keys)}, got {got}")
+    inputs = raw["inputs"]
+    if not (isinstance(raw["name"], str) and isinstance(raw["mode"], str) and isinstance(inputs, dict)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in inputs.items())):
+        raise config.ConfigError(f"check {raw['name']!r}: name and mode are strings, inputs maps names to paths")
+    return Check(raw["name"], raw["mode"], dict(inputs))
 
 
 @dataclass

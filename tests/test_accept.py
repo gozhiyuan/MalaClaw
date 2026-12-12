@@ -211,6 +211,10 @@ def test_validators_and_publish_use_a_private_snapshot(home, store, tmp_path, fa
     ({"name": GATE[0], "mode": "deliverable", "inputs": {}}, "inputs must bind"),
     ({"name": GATE[0], "mode": "deliverable", "inputs": {"bundle": "b", "extra": "x"}}, "inputs must bind"),
     ({"name": "mrmaliang.unknown", "mode": "advisory", "inputs": {}}, "missing from the validator manifest"),
+    ({"name": GATE[0], "mode": "deliverable", "inputs": {"bundle": "b"}, "gate": True}, "exactly the keys"),
+    ({"name": GATE[0], "inputs": {"bundle": "b"}}, "exactly the keys"),
+    ({"name": GATE[0], "mode": "deliverable", "inputs": ["bundle"]}, "inputs maps names to paths"),
+    ("mrmaliang.validate-bundle", "exactly the keys"),
 ])
 def test_contract_load_refuses_bad_checks(check, problem):
     from malaclaw.config import ConfigError

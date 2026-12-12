@@ -77,6 +77,14 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 
 - A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
   re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.
+  The previous contents move aside to `<stage>.prev-<attempt>` (recorded as that attempt's workdir) and stay
+  until you delete them.
+- A resume never sends a fresh `worker-start` for an attempt that may have dispatched. Without a confirmed
+  dispatch, it starts the Task afresh only when the previous attempt provably never sent `worker-start`
+  (refused, lost before the start, preparation failed, or cancelled while reserved). An attempt that reached
+  the start and whose dispatch Orca does not list stays unresumable, even after `settle`, until the dispatch is
+  visible; the resume then links to it with `--retry-of`.
+- Tests refuse any `orca` executable without the fake's marker whenever pytest is running.
 - Do not downgrade MalaClaw while Orca attempts are live (`malaclaw orca pending` lists them). Older versions
   do not know `attempts.backend`: their `reconcile` would treat an Orca attempt as a native worker.
 
