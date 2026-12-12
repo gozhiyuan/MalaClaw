@@ -244,7 +244,11 @@ def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path,
     private = home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
     try:
         if (workdir / "out").exists():
-            shutil.copytree(workdir / "out", private / "out", symlinks=True)
+            artifacts.manifest_for(workdir / "out")  # refuses symlinks, FIFOs and devices before copying
+            try:
+                shutil.copytree(workdir / "out", private / "out", symlinks=True)
+            except (OSError, shutil.Error) as e:
+                raise artifacts.UnsafeArtifact(f"could not snapshot out/: {e}") from e
         else:
             (private / "out").mkdir(parents=True)
         if guard_manifest(workdir, spec) != before:

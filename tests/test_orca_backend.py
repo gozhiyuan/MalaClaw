@@ -379,3 +379,13 @@ def test_collect_checks_the_stored_guard_baseline_not_the_stage_copy(env):
     fake_orca.report(env.state_path, res["dispatch"])
     assert env.collect(res["run"])["result"] == "workspace_violation"
     assert artifacts.latest(env.store, res["run"], ("complete",)) is None
+
+
+def test_special_file_in_out_ends_the_attempt_as_unsafe(env):
+    res = env.start()
+    stage = Path(env.handle(res["run"])["stage"])
+    os.mkfifo(stage / "out" / "pipe")
+    fake_orca.report(env.state_path, res["dispatch"])
+    assert env.collect(res["run"]) == {"result": "unsafe_output"}
+    assert env.attempt(res["run"])["phase"] == "ended"
+    assert env.store.get_run(res["run"])["reason"] == "unsafe_output"
