@@ -299,11 +299,11 @@ def guard_manifest(workdir: Path, spec: JobSpec) -> dict[str, str]:
 
 
 def prepare_workdir(home: Home, attempt_id: str, spec: JobSpec, extra_files: dict[str, str] | None = None,
-                    seed_dir: Path | None = None) -> Path:
+                    seed_dir: Path | None = None, workdir: Path | None = None) -> Path:
     import os
     import shutil
 
-    wd = home.attempts / attempt_id
+    wd = workdir or home.attempts / attempt_id
     (wd / "out").mkdir(parents=True)
     if seed_dir is not None:
         shutil.copytree(seed_dir, wd / "out", dirs_exist_ok=True,
@@ -502,7 +502,8 @@ def reconcile(store: Store, home: Home, now=time.time) -> list[str]:
 
     touched: list[str] = []
     with store.read() as c:
-        live = [dict(r) for r in c.execute("SELECT * FROM attempts WHERE phase NOT IN ('ended','uncertain')")]
+        live = [dict(r) for r in c.execute("SELECT * FROM attempts WHERE phase NOT IN ('ended','uncertain') "
+                                           "AND backend IS NOT 'orca'")]  # Orca attempts reconcile by dispatch
     for a in live:
         if a["phase"] == "reserved":
             if now() - a["reserved_at"] < RESERVED_GRACE:

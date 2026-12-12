@@ -1,6 +1,6 @@
 {
   "$schema": "schemas/validators-manifest.schema.json",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "exit_codes": {"0": "pass", "1": "fail", "2": "invalid", "3": "blocked", "4": "error"},
   "validators": [
     {
@@ -13,7 +13,7 @@
       "gate": true,
       "timeout_seconds": 120,
       "network": false,
-      "implemented": false
+      "implemented": true
     },
     {
       "name": "mrmaliang.validate-manuscript",
@@ -28,7 +28,7 @@
       "gate": true,
       "timeout_seconds": 300,
       "network": false,
-      "implemented": false
+      "implemented": true
     },
     {
       "name": "mrmaliang.validate-claims",
@@ -44,7 +44,7 @@
       "gate": true,
       "timeout_seconds": 300,
       "network": false,
-      "implemented": false
+      "implemented": true
     },
     {
       "name": "mrmaliang.validate-assets",
@@ -59,19 +59,19 @@
       "gate": true,
       "timeout_seconds": 300,
       "network": false,
-      "implemented": false
+      "implemented": true
     },
     {
       "name": "mrmaliang.validate-readiness",
       "description": "Readiness assessment over the whole project: every required gate passed on the current digests.",
       "command": ["mrmaliang", "validate-readiness", "--project", "{project}", "--report", "{report}"],
       "inputs": [{"name": "project", "kind": "directory", "description": "Project directory with manuscript, bundle, ledgers and gate reports"}],
-      "required_tools": ["pypdf"],
+      "required_tools": ["pypdf", "pandoc"],
       "report_schema": "schemas/validator-report.schema.json",
       "gate": true,
       "timeout_seconds": 600,
       "network": false,
-      "implemented": false
+      "implemented": true
     },
     {
       "name": "mrmaliang.prepare-sources",
@@ -122,7 +122,7 @@
       "gate": false,
       "timeout_seconds": 60,
       "network": false,
-      "implemented": false
+      "implemented": true
     }
   ]
 }
