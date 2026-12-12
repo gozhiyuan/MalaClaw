@@ -43,3 +43,36 @@ uv run --extra config malaclaw config validate examples/research-paper.yaml
 uv run --extra config malaclaw config plan examples/research-paper.yaml
 uv run --extra config pytest -q
 ```
+
+## Orca backend (optional)
+
+`native` stays the default backend. The optional `orca` backend hands the worker session to Orca and keeps
+staging and acceptance in MalaClaw. A job file holds the `spec` (a `JobSpec`), `orca` options (`run`,
+`worktree`, `agent`, optional `model` and `cap`) and the `contract` (the pinned `validators` block and the
+ordered `checks`, each a manifest name, a mode of `producer`, `deliverable` or `advisory`, and inputs bound to
+paths under `out/`).
+
+```bash
+malaclaw orca start job.json                     # preflight cap, stage, create the Task, start one worker
+malaclaw orca collect RUN [--dispatch D]         # after worker_done: inspect, accept, publish (idempotent)
+malaclaw orca cancel RUN                         # worker-stop; an unconfirmed stop leaves the attempt uncertain
+malaclaw orca pending                            # attempts still waiting for collection
+malaclaw orca start --resume RUN [--fallback-agent codex]   # explicit fallback linked with --retry-of
+malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start by dispatch
+```
+
+- Staging lives in `$MALACLAW_HOME/stages/<run>/<attempt>/`, outside any worktree's tracked tree.
+- The Task ID, the dispatches already known for it and any expected predecessor are stored before a worker
+  is started. A lost start reply makes the attempt `uncertain`. It is resolved only when a complete
+  `worker-list --run` inventory shows exactly one new dispatch for the Task (linked to the predecessor for a
+  fallback). MalaClaw never sends a fresh start to recover.
+- A usage limit (including Orca's own auto-continue) blocks the run as `blocked/provider_quota`, stops the
+  dispatch and fences it, so later output from it is refused.
+- The wall limit is soft: `collect` stops a dispatch past its deadline when it runs. Usage is one known
+  invocation with unknown tokens; budgets stay native-only.
+- `accept()` checks the guard manifest, required outputs and the contract validators, then publishes with the
+  attempt's fence. Validator exit codes map 0 pass, 1 fail, 2 invalid, 3 blocked, 4 error; anything else,
+  a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
+  never block. Output is `complete` only after a deliverable gate passed.
+
+Tests set `MALACLAW_FORBID_REAL_ORCA=1` and run against a fake `orca` CLI.

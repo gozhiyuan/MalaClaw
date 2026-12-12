@@ -45,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="malaclaw")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run"); p.add_argument("--spec", required=True); p.add_argument("--wait", action="store_true")
+    p.add_argument("--backend", choices=("native", "orca"), default="native",
+                   help="orca: --spec is an Orca job file (spec, orca, contract)")
     p = sub.add_parser("status"); p.add_argument("run", nargs="?"); p.add_argument("--json", action="store_true")
     p = sub.add_parser("cancel"); p.add_argument("run")
     p = sub.add_parser("resume"); p.add_argument("run"); p.add_argument("--note"); p.add_argument("--budget")
@@ -64,6 +66,14 @@ def main(argv: list[str] | None = None) -> int:
     planner = config_commands.add_parser("plan")
     planner.add_argument("file", type=Path)
     planner.add_argument("--trust-manifest", action="store_true", help="print shell commands from the manifest")
+    orca_commands = sub.add_parser("orca").add_subparsers(dest="orca_cmd", required=True)
+    p = orca_commands.add_parser("start"); p.add_argument("job", type=Path, nargs="?")
+    p.add_argument("--resume", metavar="RUN"); p.add_argument("--fallback-agent")
+    p = orca_commands.add_parser("collect"); p.add_argument("run"); p.add_argument("--dispatch")
+    orca_commands.add_parser("cancel").add_argument("run")
+    orca_commands.add_parser("pending")
+    p = orca_commands.add_parser("reconcile"); p.add_argument("run")
+    p.add_argument("--request-id", help="an Orca request ID from a supported source; enables replay")
     args = ap.parse_args(argv)
 
     if args.cmd == "config":
@@ -84,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(home)
     jobs.reconcile(store, home)
 
+    if args.cmd == "orca" or (args.cmd == "run" and args.backend == "orca"):
+        return _orca(args, store, home)
     if args.cmd == "run":
         spec = jobs.JobSpec.from_json(Path(args.spec).read_text())
         adm = jobs.submit(spec, home=home, wait=args.wait)
@@ -103,9 +115,18 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(st, indent=1, default=str)) if args.json else _print_status(st)
         return 0
     if args.cmd == "cancel":
+        live = store.live_attempt(args.run)
+        if live and live["backend"] == "orca":
+            from .backends.orca import OrcaBackend
+
+            print(OrcaBackend(store, home).cancel_run(args.run))
+            return 0
         print(jobs.cancel(store, home, args.run))
         return 0
     if args.cmd == "resume":
+        if any(a["backend"] == "orca" for a in store.attempts_for(args.run)):
+            print(f"refused: {args.run} runs on Orca; use `malaclaw orca start --resume {args.run}`", file=sys.stderr)
+            return 3
         try:
             adm = jobs.resume(store, home, args.run, continuation_note=args.note, budget_id=args.budget,
                               wait=args.wait)
@@ -151,6 +172,44 @@ def main(argv: list[str] | None = None) -> int:
         print(store.create_budget(args.tokens, args.invocations, args.wall))
         return 0
     return 2
+
+
+def _orca(args, store, home) -> int:
+    from .backends import orca
+
+    backend = orca.OrcaBackend(store, home)
+    cmd = "start" if args.cmd == "run" else args.orca_cmd
+    if cmd == "start":
+        path = args.spec if args.cmd == "run" else args.job
+        resume = None if args.cmd == "run" else args.resume
+        if bool(path) == bool(resume):
+            print("orca start takes a job file or --resume RUN", file=sys.stderr)
+            return 2
+        try:
+            job = json.loads(Path(path).read_text()) if path else {}
+            res = orca.start_job(store, home, job, Path(path).parent if path else Path.cwd(), resume_run=resume,
+                                 fallback_agent=None if args.cmd == "run" else args.fallback_agent)
+        except (orca.Refused, jobs.AlreadyActive, jobs.NotResumable) as e:
+            print(f"refused: {type(e).__name__}: {e}", file=sys.stderr)
+            return 3
+        print(json.dumps(res))
+        return {"running": 0, "reused": 0, "uncertain": 4}.get(res["result"], 4)
+    if cmd == "collect":
+        res = backend.collect_run(args.run, dispatch=args.dispatch)
+        print(json.dumps(res))
+        return 3 if res["result"] == "refused" else 0
+    if cmd == "cancel":
+        print(backend.cancel_run(args.run))
+        return 0
+    if cmd == "reconcile":
+        live = store.live_attempt(args.run)
+        res = backend.reconcile(live["id"], request_id=args.request_id) if live else "nothing_to_reconcile"
+        print(res)
+        return 0 if res in ("adopted", "running", "nothing_to_reconcile") else 4
+    for row in backend.pending():
+        print(f"{row['run']}  {row['attempt']}  {row['phase']}  dispatch={row['dispatch']}"
+              + ("  overdue" if row["overdue"] else ""))
+    return 0
 
 
 if __name__ == "__main__":

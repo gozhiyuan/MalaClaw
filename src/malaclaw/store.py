@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL RE
   deadline_at REAL, adapter_id TEXT, adapter_config_sha TEXT, session_id TEXT, workdir TEXT,
   reserved_at REAL NOT NULL, started_at REAL, ended_at REAL, outcome TEXT, reason TEXT,
   usage_disposition TEXT, disposition_by TEXT, disposition_at REAL,
-  cancel_requested INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, budget_id TEXT REFERENCES budgets(id));
+  cancel_requested INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, budget_id TEXT REFERENCES budgets(id),
+  backend TEXT, backend_handle TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON attempts(run_id) WHERE phase != 'ended';
 CREATE TABLE IF NOT EXISTS usage(attempt_id TEXT NOT NULL REFERENCES attempts(id), kind TEXT NOT NULL,
@@ -48,24 +49,30 @@ class Store:
         self._migrate()
 
     def _migrate(self) -> None:
-        """v2.0 -> v2.1: attempts.budget_id records the budget that admitted each attempt."""
+        """v2.0 -> v2.1: attempts.budget_id records the budget that admitted each attempt.
+        v2.1 -> v2.2: attempts.backend and attempts.backend_handle (JSON); NULL means native.
+        One backup is taken before any pending step runs."""
         c = self._connect()
         try:
             cols = {r["name"] for r in c.execute("PRAGMA table_info(attempts)")}
-            if "budget_id" in cols:
+            if {"budget_id", "backend", "backend_handle"} <= cols:
                 return
             backup = self.home.db_path.with_name(f"malaclaw.db.bak-{int(time.time())}")
             dst = sqlite3.connect(backup)
             c.backup(dst)
             dst.close()
             c.execute("BEGIN IMMEDIATE")
-            c.execute("ALTER TABLE attempts ADD COLUMN budget_id TEXT REFERENCES budgets(id)")
-            n = c.execute("SELECT COUNT(*) FROM attempts a JOIN runs r ON r.id=a.run_id "
-                          "WHERE r.budget_id IS NOT NULL").fetchone()[0]
-            note = (f"{n} pre-migration attempt(s) have unknown budget ownership (runs.budget_id may have "
-                    f"been reassigned); they are counted conservatively against their run's current budget. "
-                    f"Backup: {backup.name}")
-            c.execute("INSERT OR REPLACE INTO meta VALUES('migration_budget_ownership', ?)", (note,))
+            if "budget_id" not in cols:
+                c.execute("ALTER TABLE attempts ADD COLUMN budget_id TEXT REFERENCES budgets(id)")
+                n = c.execute("SELECT COUNT(*) FROM attempts a JOIN runs r ON r.id=a.run_id "
+                              "WHERE r.budget_id IS NOT NULL").fetchone()[0]
+                note = (f"{n} pre-migration attempt(s) have unknown budget ownership (runs.budget_id may have "
+                        f"been reassigned); they are counted conservatively against their run's current budget. "
+                        f"Backup: {backup.name}")
+                c.execute("INSERT OR REPLACE INTO meta VALUES('migration_budget_ownership', ?)", (note,))
+            for col in ("backend", "backend_handle"):
+                if col not in cols:
+                    c.execute(f"ALTER TABLE attempts ADD COLUMN {col} TEXT")
             c.execute("COMMIT")
         finally:
             c.close()

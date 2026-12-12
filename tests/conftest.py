@@ -32,3 +32,31 @@ def _fakes_on_pythonpath(monkeypatch):
 def _never_real_claude(monkeypatch):
     """No offline test may reach the real Claude CLI, even through a default executable name."""
     monkeypatch.setenv("MALACLAW_FORBID_REAL_CLAUDE", "1")
+
+
+@pytest.fixture(autouse=True)
+def _never_real_orca(monkeypatch):
+    """No offline test may reach a real `orca` binary: only the marked fake is accepted."""
+    monkeypatch.setenv("MALACLAW_FORBID_REAL_ORCA", "1")
+
+
+def _wrapper(bin_dir: Path, name: str, target: Path) -> None:
+    import sys
+
+    path = bin_dir / name
+    path.write_text(f"#!/bin/sh\n# MALACLAW-FAKE-ORCA wrapper\nexec '{sys.executable}' '{target}' \"$@\"\n")
+    path.chmod(0o755)
+
+
+@pytest.fixture
+def fake_bin(tmp_path, monkeypatch):
+    """A bin directory first on PATH with fake `orca` and `mrmaliang` executables."""
+    bin_dir = tmp_path / "fake bin"
+    bin_dir.mkdir()
+    _wrapper(bin_dir, "orca", FAKES / "fake_orca.py")
+    _wrapper(bin_dir, "mrmaliang", FAKES / "fake_mrmaliang.py")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("FAKE_ORCA_STATE", str(tmp_path / "orca-state.json"))
+    monkeypatch.setenv("FAKE_ORCA_LOG", str(tmp_path / "orca-calls.jsonl"))
+    monkeypatch.setenv("FAKE_MRMALIANG_LOG", str(tmp_path / "mrmaliang-calls.jsonl"))
+    return bin_dir
