@@ -28,7 +28,34 @@ FAKE_MARKER = b"MALACLAW-FAKE-ORCA"
 MAX_PAGES = 1000
 OK_STATES, FAILED_STATES = {"succeeded", "completed", "done"}, {"failed", "cancelled", "stopped", "abandoned"}
 PENDING_STATES, RUNNING_STATES = {"pending", "queued", "starting"}, {"ready", "running", "working"}
-FAILURE_KEYS = {"lastFailure", "terminationReason", "failure", "error", "message", "stopReason", "report"}
+FAILURE_KEYS = {"lastFailure", "terminationReason", "stopReason"}
+# worker-start errors that Orca returns before it creates a dispatch; any other error may follow a dispatch.
+PRE_DISPATCH_CODES = {"worker_cap_reached", "invalid_argument", "invalid_arguments", "usage", "unknown_option",
+                      "task_not_found", "run_not_found", "agent_not_found", "worktree_not_found"}
+
+
+def resume_hint(run_id: str) -> str:
+    return f"`malaclaw orca start --resume {run_id}`"
+
+
+def _option(name: str, value) -> str:
+    """Values passed to orca as separate argv items must not look like options."""
+    if not isinstance(value, str) or not value or value.startswith("-"):
+        raise Refused(f"{name} must be a nonempty value that does not start with '-': {value!r}")
+    return value
+
+
+def _clear(path: Path) -> None:
+    """Remove a stage, including the read-only inputs prepare_workdir left in it."""
+    if path.is_symlink():
+        path.unlink()
+        return
+    for dirpath, _dirs, files in os.walk(path):
+        os.chmod(dirpath, 0o755)
+        for f in files:
+            if not os.path.islink(os.path.join(dirpath, f)):
+                os.chmod(os.path.join(dirpath, f), 0o644)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class OrcaError(Exception):
@@ -155,7 +182,7 @@ class OrcaBackend:
         state = str(res.get("state") or _get(res, "worker.state") or "")
         liveness = res.get("liveness")
         failure = " ".join(v for k, v in _walk(res) if k in FAILURE_KEYS and isinstance(v, str))
-        limit = any(k == "orcaContinues" and v is True for k, v in _walk(res)) or bool(QUOTA_RE.search(failure))
+        continues = any(k == "orcaContinues" and v is True for k, v in _walk(res))
         if state in OK_STATES:
             obs = "reported_ok"
         elif state in FAILED_STATES:
@@ -164,6 +191,8 @@ class OrcaBackend:
             obs = "lost"
         else:
             obs = "pending" if state in PENDING_STATES else "running" if state in RUNNING_STATES else "unknown"
+        # orcaContinues applies in any state; quota text counts only in the failure fields of a failed worker.
+        limit = continues or (obs in ("reported_failed", "lost") and bool(QUOTA_RE.search(failure)))
         return Observation(obs, liveness, limit, failure[:500])
 
     # -- attempt state ----------------------------------------------------------------------------
@@ -200,8 +229,9 @@ class OrcaBackend:
 
     def _uncertain(self, h: Handle, why: str, reason: str = "dispatch_uncertain") -> None:
         nxt = (f"The Orca dispatch of attempt {h.attempt_id} is not confirmed ({why}). Run `malaclaw orca collect "
-               f"{h.run_id}` to reconcile by dispatch, or confirm in Orca and `malaclaw settle {h.attempt_id} "
-               "--by NAME`. No new start or fallback is allowed until then.")
+               f"{h.run_id}` to reconcile by dispatch. If Orca shows nothing of it running, `malaclaw settle "
+               f"{h.attempt_id} --by NAME`, then {resume_hint(h.run_id)}. No new start or fallback is allowed "
+               "until then.")
         with self.store.tx() as c:
             a = c.execute("SELECT fence FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
             self.store.set_attempt(c, h.attempt_id, phase="uncertain", dispatch="uncertain", reason=reason,
@@ -239,7 +269,7 @@ class OrcaBackend:
             known = {w["dispatchId"] for w in self.inventory(opts["run"]) if w.get("taskId") == h.task_id}
         except OrcaError as e:  # no worker-start was sent
             self._finish(h, "spawn_refused", ("failed", "spawn_refused", f"Orca refused the task ({e}). Nothing "
-                         "was dispatched; fix it, then resume."), dispatched=False)
+                         f"was dispatched; fix the cause, then {resume_hint(h.run_id)}."), dispatched=False)
             return h
         h.known_dispatches = sorted(known | ({h.predecessor} if h.predecessor else set()))
         args = ["worker-start", "--task", h.task_id, "--worktree", opts["worktree"], "--agent", opts["agent"]]
@@ -247,15 +277,22 @@ class OrcaBackend:
         args += ["--retry-of", h.predecessor] if h.predecessor else []
         h.job["start_args"] = args
         pid = os.getpid()
-        self._save(h, phase="starting", sup_pid=pid, sup_start=procs.start_time(pid), started_at=time.time())
+        with self.store.tx() as c:  # `starting` is durable before worker-start, so `reserved` proves no start
+            if c.execute("SELECT phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()["phase"] != "reserved":
+                return h  # cancelled meanwhile
+            self.store.set_attempt(c, attempt_id, phase="starting", sup_pid=pid, sup_start=procs.start_time(pid),
+                                   started_at=time.time(), backend_handle=h.to_json())
         try:
             res = self.cli.call(*args, timeout=opts.get("start_timeout", 120))
         except ReplyLost as e:
             self._uncertain(h, str(e))
             return h
         except OrcaError as e:
+            if e.code not in PRE_DISPATCH_CODES:  # it may have dispatched: reconcile by dispatch
+                self._uncertain(h, f"worker-start answered with an error that may follow a dispatch ({e})")
+                return h
             self._finish(h, "spawn_refused", ("failed", "spawn_refused", f"Orca refused the start ({e}). "
-                         "Nothing was dispatched; fix it, then resume."), dispatched=False)
+                         f"Nothing was dispatched; fix the cause, then {resume_hint(h.run_id)}."), dispatched=False)
             return h
         dispatch = _get(res, "dispatchId", "dispatch.id")
         if not dispatch:
@@ -318,10 +355,18 @@ class OrcaBackend:
             raise KeyError(run_id)
         a = atts[-1]
         h = Handle.from_json(a["backend_handle"])
+        unconfirmed = not h.dispatch_id and a["phase"] in ("reserved", "starting", "uncertain")
         if dispatch and dispatch != h.dispatch_id:
+            if unconfirmed:
+                return {"result": "refused", "why": f"the current attempt has no confirmed dispatch yet; run "
+                        f"`malaclaw orca reconcile {run_id}` (or collect without --dispatch) first"}
             return {"result": "refused", "why": f"dispatch {dispatch} is not the current attempt's (stale fence)"}
         if a["phase"] == "ended":
             return {"result": "already_collected", "outcome": a["outcome"]}
+        if a["phase"] == "reserved":
+            if self.close_dead_reservation(a):
+                return {"result": "spawn_lost", "next": resume_hint(run_id)}
+            return {"result": "in_flight"}
         if not h.dispatch_id and a["phase"] in ("starting", "uncertain"):
             r = self.reconcile(a["id"])
             if r != "adopted":
@@ -335,19 +380,21 @@ class OrcaBackend:
             return {"result": "unknown", "why": str(e)}
         if obs.usage_limit:
             return self._stop_and_end(h, "provider_quota", ("blocked", "provider_quota", "Provider usage limit "
-                                      "reached. Partial files saved; resume explicitly later."), bump_fence=True)
+                                      f"reached. Partial files saved; later, {resume_hint(run_id)}."),
+                                      bump_fence=True)
         if obs.state == "lost":
             self._uncertain(h, f"worker {obs.liveness or 'lost'}", reason="worker_uncertain")
             return {"result": "uncertain"}
         if obs.state in ("pending", "running", "unknown"):
             if time.time() > a["deadline_at"]:
                 return self._stop_and_end(h, "timeout", ("interrupted", "timeout", "The soft wall-clock limit "
-                                          "passed; the dispatch was stopped and partial files saved."))
+                                          "passed; the dispatch was stopped and partial files saved. To continue, "
+                                          f"{resume_hint(run_id)}."))
             return {"result": obs.state}
         if obs.state == "reported_failed":
             self._publish_partial(h)
             self._finish(h, "worker_failed", ("failed", "worker_failed", f"The worker reported failure "
-                         f"({obs.detail or 'no detail'}). Partial files saved; resume explicitly."))
+                         f"({obs.detail or 'no detail'}). Partial files saved; to retry, {resume_hint(run_id)}."))
             return {"result": "failed"}
         spec = JobSpec.from_json(self.store.get_run(run_id)["spec_json"])
         c = h.job["contract"]
@@ -397,6 +444,11 @@ class OrcaBackend:
         if a["phase"] == "reserved":
             self._finish(h, "cancelled", ("cancelled", "cancelled", "Cancelled before dispatch."), dispatched=False)
             return "cancelled"
+        if a["phase"] == "starting" and not h.dispatch_id:
+            if procs.alive(a["sup_pid"], a["sup_start"]):
+                return "start_in_flight: nothing changed; cancel again once `malaclaw orca start` returns"
+            self._uncertain(h, "cancel found a start that never recorded its reply")
+            return "uncertain"
         if a["phase"] == "uncertain" or not h.dispatch_id:
             return "uncertain"
         res = self.cancel(h)
@@ -409,6 +461,32 @@ class OrcaBackend:
         self._uncertain(h, "worker-stop could not confirm the stop", reason="worker_uncertain")
         return "uncertain"
 
+    def close_dead_reservation(self, a: dict) -> bool:
+        """A `reserved` attempt whose starting command is gone never sent worker-start: end it as not
+        dispatched so an explicit resume can start the same Task."""
+        if a["phase"] != "reserved" or procs.alive(a["sup_pid"], a["sup_start"]):
+            return False
+        return self._finish(Handle.from_json(a["backend_handle"]), "spawn_lost", (
+            "interrupted", "spawn_lost", f"The start command ended before any worker-start; nothing was "
+            f"dispatched. To start it, {resume_hint(a['run_id'])}."), dispatched=False)
+
+    def predecessor_for_resume(self, prev: Handle) -> str | None:
+        """The dispatch a resume must link to with --retry-of, or None for a fresh first start of the Task.
+        A fresh start is allowed only when a complete inventory proves the Task has no dispatch."""
+        if prev.dispatch_id or not prev.task_id:
+            return prev.dispatch_id
+        try:
+            ids = {w["dispatchId"] for w in self.inventory(prev.job["orca"]["run"]) if w.get("taskId") == prev.task_id}
+        except OrcaError as e:
+            raise NotResumable(f"cannot list the Task's dispatches ({e}); try again later") from e
+        new = ids - set(prev.known_dispatches)
+        if not new:
+            return prev.predecessor  # nothing new since the last confirmed dispatch (None: no dispatch at all)
+        if len(new) == 1:  # the settled, unconfirmed start: retry it explicitly
+            return new.pop()
+        raise NotResumable(f"the Task has several unconfirmed dispatches ({', '.join(sorted(new))}); "
+                           "settle them in Orca first")
+
     def pending(self) -> list[dict]:
         with self.store.read() as c:
             rows = c.execute("SELECT * FROM attempts WHERE backend='orca' AND phase!='ended' ORDER BY reserved_at")
@@ -419,11 +497,42 @@ class OrcaBackend:
 
 def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI | None = None,
               resume_run: str | None = None, fallback_agent: str | None = None) -> dict:
-    """Admit, preflight, stage and dispatch one job. `job` holds `spec`, `orca` and `contract`."""
+    """Admit, preflight, stage and dispatch one job. `job` holds `spec`, `orca` and `contract`.
+
+    A resume keeps the Task, so the Task's brief keeps naming the same stage: the stage directory is reused
+    and re-seeded from the newest verified snapshot, and that is the directory collect accepts."""
     backend = OrcaBackend(store, home, cli)
-    live = store.live_attempt(resume_run) if resume_run else None
-    if live:  # an uncertain or running attempt blocks any new start before Orca is even asked
-        raise AlreadyActive(live["id"])
+    predecessor = task_id = stage = None
+    if resume_run:
+        run = store.get_run(resume_run)
+        if run is None:
+            raise NotResumable(f"no such run {resume_run}")
+        live = store.live_attempt(resume_run)
+        if live and backend.close_dead_reservation(live):
+            live, run = None, store.get_run(resume_run)
+        if live:  # an uncertain or running attempt blocks any new start before Orca is even asked
+            raise AlreadyActive(live["id"])
+        if not (is_resumable(run) or (run["exec_status"], run["reason"]) == ("blocked", "validator_blocked")):
+            raise NotResumable(f"run {resume_run} is {run['exec_status']}/{run['reason']}")
+        prev = [a for a in store.attempts_for(resume_run) if a["backend"] == "orca"]
+        if not prev:
+            raise NotResumable(f"run {resume_run} has no Orca attempt")
+        ph = Handle.from_json(prev[-1]["backend_handle"])
+        job, task_id = ph.job, ph.task_id
+        predecessor = backend.predecessor_for_resume(ph)
+        stage = Path(ph.stage) if task_id else None
+        if fallback_agent:
+            job["orca"]["agent"] = _option("agent", fallback_agent)
+        spec = JobSpec.from_json(run["spec_json"])
+    else:
+        spec = JobSpec.from_json(json.dumps(job["spec"]))
+        _option("job_type", spec.job_type)
+        for key in ("run", "worktree", "agent") + (("model",) if job["orca"].get("model") else ()):
+            _option(key, job["orca"].get(key))
+        v = dict(job["contract"]["validators"])
+        v["directory"] = str((base / v["directory"]).resolve())
+        job["contract"]["validators"] = v
+        Contract.load(v, job["contract"]["checks"], Path("/"))  # refuse a bad contract before dispatch
     try:
         active = backend.active_count()
     except OrcaError as e:
@@ -431,34 +540,14 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
     cap = job.get("orca", {}).get("cap", home.max_workers())
     if active >= cap:
         raise Refused(f"{active} active Orca workers, at or above the cap of {cap}")
-    t, predecessor, task_id = time.time(), None, None
+    t, pid = time.time(), os.getpid()
     with store.tx() as c:
         if resume_run:
-            run = c.execute("SELECT * FROM runs WHERE id=?", (resume_run,)).fetchone()
-            if run is None:
-                raise NotResumable(f"no such run {resume_run}")
             live = c.execute("SELECT id FROM attempts WHERE run_id=? AND phase!='ended'", (resume_run,)).fetchone()
             if live:
                 raise AlreadyActive(live["id"])
-            run = dict(run)
-            if not (is_resumable(run) or (run["exec_status"], run["reason"]) == ("blocked", "validator_blocked")):
-                raise NotResumable(f"run {resume_run} is {run['exec_status']}/{run['reason']}")
-            prev = c.execute("SELECT backend_handle FROM attempts WHERE run_id=? AND backend='orca' "
-                             "ORDER BY seq DESC LIMIT 1", (resume_run,)).fetchone()
-            if prev is None:
-                raise NotResumable(f"run {resume_run} has no Orca attempt")
-            ph = Handle.from_json(prev["backend_handle"])
-            job, task_id, predecessor = ph.job, ph.task_id, ph.dispatch_id
-            if not predecessor:
-                raise NotResumable("the previous attempt has no confirmed dispatch to retry")
-            job["orca"]["agent"] = fallback_agent or job["orca"]["agent"]
-            spec, run_id = JobSpec.from_json(run["spec_json"]), resume_run
+            run_id = resume_run
         else:
-            spec = JobSpec.from_json(json.dumps(job["spec"]))
-            v = dict(job["contract"]["validators"])
-            v["directory"] = str((base / v["directory"]).resolve())
-            job["contract"]["validators"] = v
-            Contract.load(v, job["contract"]["checks"], Path("/"))  # refuse a bad contract before dispatch
             for row in c.execute("SELECT id FROM runs WHERE job_type=? AND input_hash=? AND spec_hash=? AND "
                                  "exec_status='completed' ORDER BY created_at DESC",
                                  (spec.job_type, spec.input_hash(), spec.spec_hash())).fetchall():
@@ -473,12 +562,13 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
         fence = c.execute("SELECT current_fence FROM runs WHERE id=?", (run_id,)).fetchone()[0] + 1
         seq = c.execute("SELECT COUNT(*) FROM attempts WHERE run_id=?", (run_id,)).fetchone()[0] + 1
         attempt_id = new_id("att")
-        stage = home.root / "stages" / run_id / attempt_id
+        stage = stage or home.root / "stages" / run_id / attempt_id
         h = Handle(run_id, attempt_id, task_id=task_id, predecessor=predecessor, stage=str(stage), job=job)
         c.execute("INSERT INTO attempts(id, run_id, seq, fence, phase, dispatch, deadline_at, adapter_id,"
-                  " reserved_at, updated_at, backend, backend_handle) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  " reserved_at, updated_at, backend, backend_handle, sup_pid, sup_start)"
+                  " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (attempt_id, run_id, seq, fence, "reserved", "none", t + spec.limits.wall_seconds, "orca",
-                   t, t, "orca", h.to_json()))
+                   t, t, "orca", h.to_json(), pid, procs.start_time(pid)))
         store.set_run(c, run_id, current_fence=fence, exec_status="running", reason=None, next_action=None)
     seed = artifacts.latest(store, run_id, ("partial", "rejected", "complete")) if resume_run else None
     if seed and not artifacts.verify(home, seed):
@@ -486,6 +576,8 @@ def start_job(store: Store, home: Home, job: dict, base: Path, *, cli: OrcaCLI |
                         "hash check; inspect it before resuming."), dispatched=False)
         return {"run": run_id, "attempt": attempt_id, "result": "preparation_failed"}
     try:
+        if stage.exists() or stage.is_symlink():
+            _clear(stage)  # the previous attempt of this Task is ended and fenced
         prepare_workdir(home, attempt_id, spec, seed_dir=artifacts.artifact_path(home, seed) if seed else None,
                         workdir=stage)
     except (OSError, ValueError) as e:

@@ -4,6 +4,7 @@
 State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to FAKE_ORCA_LOG (JSON lines).
 `state["script"]` scripts behaviour:
   start: ok | drop (dispatch created, no output) | refuse | hang (dispatch created, then sleep)
+         | error_after_dispatch (dispatch created, then an error reply)
   request_ids: include requestId in start replies
   page_size: worker-list page size;  list: ok | error | incomplete;  list_error_after: error from page N
   hide: dispatch ids hidden from worker-list; hide_from: hide dispatches from this index on;  active_extra: synthetic active workers from other runs
@@ -106,6 +107,8 @@ def main(argv: list[str]) -> int:
         _save(state_path, state)
         if mode == "drop":
             return 0
+        if mode == "error_after_dispatch":  # e.g. the start-wait limit expired after the dispatch existed
+            return _err("start_wait_timeout", "the worker did not become ready in time")
         if mode == "hang":
             time.sleep(600)
             return 0

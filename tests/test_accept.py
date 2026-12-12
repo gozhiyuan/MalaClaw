@@ -202,3 +202,36 @@ def test_validators_and_publish_use_a_private_snapshot(home, store, tmp_path, fa
     bundle = Path(call[call.index("--bundle") + 1])
     assert v.outcome == "completed" and not bundle.is_relative_to(wd.resolve())
     assert not bundle.exists()  # the snapshot is removed after acceptance
+
+
+@pytest.mark.parametrize("check, problem", [
+    ({"name": GATE[0], "mode": "gate", "inputs": {"bundle": "bundle"}}, "mode must be"),
+    ({"name": "mrmaliang.prepare-sources", "mode": "deliverable", "inputs": {"sources": "s"}}, "gate: true"),
+    ({"name": GATE[0], "mode": "producer", "inputs": {"bundle": "bundle"}}, "cannot be a producer"),
+    ({"name": GATE[0], "mode": "deliverable", "inputs": {}}, "inputs must bind"),
+    ({"name": GATE[0], "mode": "deliverable", "inputs": {"bundle": "b", "extra": "x"}}, "inputs must bind"),
+    ({"name": "mrmaliang.unknown", "mode": "advisory", "inputs": {}}, "missing from the validator manifest"),
+])
+def test_contract_load_refuses_bad_checks(check, problem):
+    from malaclaw.config import ConfigError
+
+    with pytest.raises(ConfigError, match=problem):
+        Contract.load(pinned_validators(), [check], Path("/"))
+
+
+def test_validator_background_children_do_not_outlive_it(out, monkeypatch, tmp_path):
+    import os
+    import time
+
+    pidfile = tmp_path / "child.pid"
+    result, _ = run(out, monkeypatch, {"validate-bundle": {"child": str(pidfile)}}, GATE)
+    assert result == "completed"
+    pid = int(pidfile.read_text())
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"background child {pid} survived its validator")

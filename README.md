@@ -75,4 +75,9 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
   never block. Output is `complete` only after a deliverable gate passed.
 
+- A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
+  re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.
+- Do not downgrade MalaClaw while Orca attempts are live (`malaclaw orca pending` lists them). Older versions
+  do not know `attempts.backend`: their `reconcile` would treat an Orca attempt as a native worker.
+
 Tests set `MALACLAW_FORBID_REAL_ORCA=1` and run against a fake `orca` CLI.

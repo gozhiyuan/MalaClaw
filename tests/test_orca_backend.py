@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 
 from fakes import fake_orca
-from malaclaw import artifacts, cli, jobs
+from malaclaw import artifacts, cli, jobs, procs
+from malaclaw.backends import orca as orca_backend
 from malaclaw.accept import Contract, accept
 from malaclaw.backends.orca import OrcaBackend, OrcaCLI, Refused, start_job
 from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
@@ -123,7 +124,7 @@ def test_worker_cap_refuses_before_anything_is_created(env):
     assert env.calls("task-create") == [] and env.calls("worker-start") == []
 
 
-def test_g3e_lost_reply_adopts_the_single_new_dispatch_from_a_paged_inventory(env):
+def test_lost_reply_adopts_the_single_new_dispatch_from_a_paged_inventory(env):
     env.add_dispatches(3)
     env.script(start="drop", page_size=2)
     res = env.start()
@@ -143,7 +144,7 @@ def test_g3e_lost_reply_adopts_the_single_new_dispatch_from_a_paged_inventory(en
 
 
 @pytest.mark.parametrize("variant", ["zero", "multiple", "incomplete", "error"])
-def test_g3e_unprovable_inventories_stay_uncertain(env, variant):
+def test_unprovable_inventories_stay_uncertain(env, variant):
     env.add_dispatches(3)
     env.script(start="drop", page_size=2)
     run = env.start()["run"]
@@ -174,7 +175,7 @@ def _failed_first_attempt(env):
     return res["run"], res["dispatch"]
 
 
-def test_g3d_fallback_links_to_the_failed_dispatch(env):
+def test_fallback_links_to_the_failed_dispatch(env):
     run, first = _failed_first_attempt(env)
     env.script(worker={"files": {}}, request_ids=True)
     res = env.resume(run, agent="codex")
@@ -190,7 +191,7 @@ def test_g3d_fallback_links_to_the_failed_dispatch(env):
     assert (Path(h["stage"]) / "out" / "bundle" / "s.txt").read_text() == "draft"
 
 
-def test_g3_fallback_reconcile_waits_for_a_linked_dispatch(env):
+def test_fallback_reconcile_waits_for_a_linked_dispatch(env):
     run, first = _failed_first_attempt(env)
     env.script(start="drop", hide_from=len(env.state()["dispatches"]))
     assert env.resume(run, agent="codex")["result"] == "uncertain"
@@ -206,7 +207,7 @@ def test_g3_fallback_reconcile_waits_for_a_linked_dispatch(env):
     assert len(env.fresh_starts()) == 2  # the first start and the one fallback, nothing during recovery
 
 
-def test_g3c_replay_with_a_supplied_request_id_returns_the_same_dispatch(env):
+def test_replay_with_a_supplied_request_id_returns_the_same_dispatch(env):
     env.script(start="drop")
     run = env.start()["run"]
     created = env.state()["dispatches"][-1]["dispatchId"]
@@ -219,7 +220,7 @@ def test_g3c_replay_with_a_supplied_request_id_returns_the_same_dispatch(env):
     assert len(env.fresh_starts()) == 1 and len(env.state()["dispatches"]) == 1
 
 
-def test_g5_cli_killed_between_start_request_and_reply_recovers_by_dispatch(env, tmp_path):
+def test_cli_killed_between_start_request_and_reply_recovers_by_dispatch(env, tmp_path):
     job = tmp_path / "job.json"
     job.write_text(json.dumps(env.job()))
     env.script(start="hang")
@@ -239,7 +240,7 @@ def test_g5_cli_killed_between_start_request_and_reply_recovers_by_dispatch(env,
     assert len(env.calls("worker-start")) == 1
 
 
-def test_g6a_usage_limit_failure_blocks_and_fences(env):
+def test_usage_limit_failure_blocks_and_fences(env):
     res = env.start()
     run = res["run"]
     fake_orca.report(env.state_path, res["dispatch"], state_="failed",
@@ -252,7 +253,7 @@ def test_g6a_usage_limit_failure_blocks_and_fences(env):
     assert env.calls("worker-stop") and len(env.fresh_starts()) == 1
 
 
-def test_g6b_orca_continues_is_neutralised_from_a_recorded_receipt(env):
+def test_orca_continues_is_neutralised_from_a_recorded_receipt(env):
     """Unproven against Orca: `orcaContinues=true` is replayed from a recorded receipt shape, because Orca
     cannot be made to emit it offline. A live observation must confirm it before this counts as evidence."""
     res = env.start()
@@ -403,3 +404,116 @@ def test_symlinked_out_root_ends_the_attempt_as_unsafe(env, tmp_path):
     fake_orca.report(env.state_path, res["dispatch"])
     assert env.collect(res["run"]) == {"result": "unsafe_output"}
     assert artifacts.latest(env.store, res["run"], ("complete", "rejected")) is None
+
+
+def test_fallback_publishes_exactly_what_the_fallback_worker_wrote(env):
+    run, _ = _failed_first_attempt(env)
+    first_stage = env.handle(run)["stage"]
+    env.script(worker={"files": {"bundle/s.txt": "fallback work"}})
+    res = env.resume(run, agent="codex")
+    assert env.handle(run)["stage"] == first_stage  # the Task's brief names this stage
+    fake_orca.report(env.state_path, res["dispatch"])
+    assert env.collect(run)["result"] == "completed"
+    sha = artifacts.latest(env.store, run, ("complete",))
+    assert (artifacts.artifact_path(env.home, sha) / "bundle" / "s.txt").read_text() == "fallback work"
+
+
+def test_quota_words_in_a_successful_report_do_not_block(env):
+    res = env.start()
+    fake_orca.report(env.state_path, res["dispatch"], report="Fixed the 429 quota handling",
+                     lastFailure="an earlier attempt hit a rate limit")
+    assert env.collect(res["run"])["result"] == "completed"
+    assert env.calls("worker-stop") == []
+
+
+def test_refused_start_can_be_resumed_as_a_fresh_start_of_the_same_task(env):
+    env.script(start="refuse")
+    res = env.start()
+    run, task = res["run"], env.handle(res["run"])["task_id"]
+    r = env.store.get_run(run)
+    assert (r["exec_status"], r["reason"]) == ("failed", "spawn_refused")
+    assert f"malaclaw orca start --resume {run}" in r["next_action"]
+    env.script(start="ok")
+    again = env.resume(run)
+    assert again["result"] == "running" and env.handle(run)["task_id"] == task
+    assert "--retry-of" not in env.calls("worker-start")[-1] and len(env.calls("task-create")) == 1
+
+
+def test_start_error_after_dispatch_goes_to_reconciliation(env):
+    env.script(start="error_after_dispatch")
+    res = env.start()
+    assert res["result"] == "uncertain"
+    assert env.collect(res["run"]) == {"result": "running"}
+    assert env.handle(res["run"])["dispatch_id"] == env.state()["dispatches"][-1]["dispatchId"]
+    assert len(env.calls("worker-start")) == 1
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_settled_uncertain_start_can_be_resumed(env, capsys, visible):
+    env.script(start="drop", hide_from=0)
+    run = env.start()["run"]
+    assert env.collect(run) == {"result": "uncertain"}
+    assert cli.main(["settle", env.attempt(run)["id"], "--by", "operator"]) == 0
+    assert f"malaclaw orca start --resume {run}" in env.store.get_run(run)["next_action"]
+    unconfirmed = env.state()["dispatches"][-1]["dispatchId"]
+    env.script(start="ok", hide_from=1 << 30 if visible else 0)
+    assert env.resume(run)["result"] == "running"
+    start = env.calls("worker-start")[-1]
+    if visible:  # the settled dispatch exists: the new start is an explicit retry of it
+        assert start[start.index("--retry-of") + 1] == unconfirmed
+    else:  # a complete inventory shows no dispatch for the Task: a fresh first start
+        assert "--retry-of" not in start
+
+
+def test_reservation_left_by_a_crash_after_task_create_is_picked_up(env):
+    def crash_after_task_create(self, run_id, attempt_id, spec, stage):
+        h = self.handle(attempt_id)
+        brief = stage / "brief.md"
+        brief.write_text(orca_backend.render_brief(spec, stage))
+        h.task_id = self.cli.call("task-create", "--spec-file", str(brief), "--task-title", spec.job_type,
+                                  "--run", ORCA_RUN)["task"]["id"]
+        self._save(h, sup_start="no longer running")  # the starting command is gone
+        return h
+
+    with pytest.MonkeyPatch.context() as patch:  # scoped: the fixture's PATH and guards stay in place
+        patch.setattr(OrcaBackend, "start", crash_after_task_create)
+        run = env.start()["run"]
+    assert env.attempt(run)["phase"] == "reserved"
+    assert env.collect(run) == {"result": "spawn_lost", "next": f"`malaclaw orca start --resume {run}`"}
+    assert env.attempt(run)["dispatch"] == "known_not_dispatched"
+    assert env.resume(run)["result"] == "running"
+    assert len(env.calls("task-create")) == 1 and len(env.calls("worker-start")) == 1
+
+
+@pytest.mark.parametrize("key", ["job_type", "run", "worktree", "agent", "model"])
+def test_option_like_values_are_refused_before_orca_is_called(env, key):
+    job = env.job()
+    if key == "job_type":
+        job["spec"]["job_type"] = "--help"
+    else:
+        job["orca"][key] = "--retry-request=x"
+    with pytest.raises(Refused, match="must not start with '-'|does not start with '-'"):
+        start_job(env.store, env.home, job, env.tmp)
+    assert not Path(os.environ["FAKE_ORCA_LOG"]).exists()
+
+
+def test_cancel_of_a_start_without_a_reply(env):
+    env.script(start="drop")
+    run = env.start()["run"]
+    me = os.getpid()
+    with env.store.tx() as c:
+        c.execute("UPDATE attempts SET phase='starting', sup_pid=?, sup_start=? WHERE run_id=?",
+                  (me, procs.start_time(me), run))
+    assert OrcaBackend(env.store, env.home).cancel_run(run).startswith("start_in_flight")
+    assert env.attempt(run)["phase"] == "starting"
+    with env.store.tx() as c:
+        c.execute("UPDATE attempts SET sup_start='gone' WHERE run_id=?", (run,))
+    assert OrcaBackend(env.store, env.home).cancel_run(run) == "uncertain"
+    assert env.attempt(run)["phase"] == "uncertain"
+
+
+def test_collect_with_a_dispatch_before_reconciliation_says_reconcile(env):
+    env.script(start="drop")
+    run = env.start()["run"]
+    res = env.collect(run, dispatch="ctx_anything")
+    assert res["result"] == "refused" and "malaclaw orca reconcile" in res["why"]

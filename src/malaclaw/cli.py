@@ -150,6 +150,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "settle":
         res = jobs.settle(store, home, args.attempt, args.by)
+        att = store.get_attempt(args.attempt)
+        if res == "settled" and att["backend"] == "orca":
+            from .backends.orca import resume_hint
+
+            with store.tx() as c:
+                store.set_run(c, att["run_id"], next_action=f"The uncertain Orca attempt was settled. To continue, "
+                              f"{resume_hint(att['run_id'])}.")
         print(f"{args.attempt}: {res}")
         return 0 if res in ("settled", "already_settled") else 3
     if args.cmd == "qualify":
@@ -192,6 +199,9 @@ def _orca(args, store, home) -> int:
         except (orca.Refused, jobs.AlreadyActive, jobs.NotResumable) as e:
             print(f"refused: {type(e).__name__}: {e}", file=sys.stderr)
             return 3
+        except (KeyError, ValueError) as e:  # includes config.ConfigError and malformed job files
+            print(f"invalid job: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
         print(json.dumps(res))
         return {"running": 0, "reused": 0, "uncertain": 4}.get(res["result"], 4)
     if cmd == "collect":

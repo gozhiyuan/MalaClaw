@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
@@ -55,7 +56,21 @@ class Contract:
 
         entries, exit_codes = config._load_contract(validators, base)
         schema = json.loads((base / validators["directory"] / config.REPORT_SCHEMA).read_text())
-        return cls(entries, exit_codes, schema, [Check(**c) for c in checks])
+        parsed = [Check(**c) for c in checks]
+        for check in parsed:
+            entry = entries.get(check.name)
+            if entry is None:
+                raise config.ConfigError(f"{check.name!r} is missing from the validator manifest")
+            if check.mode not in ("producer", "deliverable", "advisory"):
+                raise config.ConfigError(f"{check.name}: mode must be producer, deliverable or advisory")
+            if check.mode == "deliverable" and not entry["gate"]:
+                raise config.ConfigError(f"{check.name}: a deliverable gate requires manifest gate: true")
+            if check.mode == "producer" and entry["gate"]:
+                raise config.ConfigError(f"{check.name}: a manifest gate cannot be a producer")
+            expected = {i["name"] for i in entry["inputs"]}
+            if set(check.inputs) != expected:
+                raise config.ConfigError(f"{check.name}: inputs must bind exactly {sorted(expected)}")
+        return cls(entries, exit_codes, schema, parsed)
 
 
 @dataclass
@@ -154,6 +169,16 @@ def _inside(out_dir: Path, rel: str) -> Path:
     return (out_dir / rel).resolve()
 
 
+def _wait_unreaped(pid: int, timeout: float) -> bool:
+    """Wait for `pid` to exit without reaping it. False on timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, scratch: Path) -> CheckResult:
     res = CheckResult(check.name, check.mode, "error")
     entry = contract.entries.get(check.name)
@@ -179,14 +204,15 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
     except OSError as e:
         res.problems.append(f"could not run: {e}")
         return res
+    timed_out = not _wait_unreaped(p.pid, entry["timeout_seconds"])
+    # The unreaped leader pins its process group, so this reaches background children and nothing else.
     try:
-        res.exit_code = p.wait(timeout=entry["timeout_seconds"])
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        p.wait()
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    res.exit_code = p.wait()
+    if timed_out:
+        res.exit_code = None
         res.problems.append(f"timed out after {entry['timeout_seconds']}s")
         return res
     try:
