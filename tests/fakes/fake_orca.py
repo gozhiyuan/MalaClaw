@@ -8,6 +8,10 @@ State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to
   request_ids: include requestId in start replies
   page_size: worker-list page size;  list: ok | error | incomplete;  list_error_after: error from page N
   hide: dispatch ids hidden from worker-list; hide_from: hide dispatches from this index on;  active_extra: synthetic active workers from other runs
+  Without --run, worker-list is scoped like Orca's: to the caller's Run when ORCA_TERMINAL_HANDLE or ORCA_PANE_KEY
+  is set (scope.source "bound", rows of that Run only), otherwise to every Run ("all").
+  refuse_code: the error code of a refused start (default agent_unconfigured);  scope: force scope.source
+  tail: {dispatch_id: [lines]} served by worker-read as the terminal tail;  read: {dispatch_id: receipt path}
   stop: ok | unknown;  worker: {files, state, failure} applied to the stage at start
   show: {dispatch_id: receipt path} served verbatim by worker-show (recorded receipts)
 The helper functions at the bottom let tests read and change the state.
@@ -85,7 +89,7 @@ def main(argv: list[str]) -> int:
         state["tasks"][tid] = {"run": _opt(args, "--run"), "title": _opt(args, "--task-title"),
                                "brief": Path(_opt(args, "--spec-file")).read_text()}
         _save(state_path, state)
-        return _ok({"task": {"id": tid, "status": "pending"}})
+        return _ok({"taskId": tid, "status": "ready"})
     if cmd == "worker-start":
         rid = _opt(args, "--retry-request")
         if rid:
@@ -94,8 +98,8 @@ def main(argv: list[str]) -> int:
             d = next(x for x in state["dispatches"] if x["dispatchId"] == state["requests"][rid])
             return _ok({"dispatchId": d["dispatchId"], "taskId": d["taskId"], "requestId": rid, "replayed": True})
         mode = script.get("start", "ok")
-        if mode == "refuse":
-            return _err("worker_cap_reached", "the worker cap is reached")
+        if mode == "refuse":  # a code Orca returns before any dispatch exists
+            return _err(script.get("refuse_code", "agent_unconfigured"), "Nothing was started.")
         task = _opt(args, "--task")
         d = {"dispatchId": _new_id(state, "ctx"), "taskId": task, "runId": state["tasks"][task]["run"],
              "state": "ready", "liveness": "live", "terminalState": "active",
@@ -112,7 +116,8 @@ def main(argv: list[str]) -> int:
         if mode == "hang":
             time.sleep(600)
             return 0
-        reply = {"dispatchId": d["dispatchId"], "taskId": task}
+        reply = {"dispatchId": d["dispatchId"], "taskId": task, "runId": d["runId"], "state": d["state"],
+                 "agent": d["agent"], "mode": "terminal"}
         if script.get("request_ids"):
             reply["requestId"] = rid
         return _ok(reply)
@@ -122,18 +127,23 @@ def main(argv: list[str]) -> int:
         hide_from = script.get("hide_from", 1 << 30)  # dispatches created at or after this index are not visible
         rows = [d for i, d in reversed(list(enumerate(state["dispatches"])))
                 if d["dispatchId"] not in script.get("hide", []) and i < hide_from]
-        if _opt(args, "--run"):
+        source = "flag" if _opt(args, "--run") else \
+            "bound" if os.environ.get("ORCA_TERMINAL_HANDLE") or os.environ.get("ORCA_PANE_KEY") else "all"
+        if source == "flag":
             rows = [d for d in rows if d["runId"] == _opt(args, "--run")]
+        elif source == "bound":
+            rows = [d for d in rows if d["runId"] == script.get("bound_run")]
         if _opt(args, "--terminal-state"):
             rows = [d for d in rows if d["terminalState"] == _opt(args, "--terminal-state")]
-            rows += [{"dispatchId": f"ctx_other{i}", "taskId": "task_other", "runId": "run_other",
-                      "terminalState": "active"} for i in range(script.get("active_extra", 0))]
+            if source == "all":
+                rows += [{"dispatchId": f"ctx_other{i}", "taskId": "task_other", "runId": "run_other",
+                          "terminalState": "active"} for i in range(script.get("active_extra", 0))]
         size = int(script.get("page_size", 100))
         page = int(_opt(args, "--cursor", "page:0").split(":")[1])
         if page >= script.get("list_error_after", 1 << 30):
             return _err("cursor_expired", "the cursor expired")
         chunk = rows[page * size:(page + 1) * size]
-        result = {"workers": [_concise(d) for d in chunk], "scope": {"source": "flag"}}
+        result = {"workers": [_concise(d) for d in chunk], "scope": {"source": script.get("scope", source)}}
         if script.get("list") == "incomplete" and page > 0:
             del result["workers"]
         if (page + 1) * size < len(rows):
@@ -153,18 +163,28 @@ def main(argv: list[str]) -> int:
                                      "retryOfDispatchId": d["retryOfDispatchId"], "lastFailure": d.get("lastFailure")},
                         "worker": {"dispatchId": d["dispatchId"], "state": d["state"]}})
         return _ok({**_concise(d), "lastFailure": d.get("lastFailure")})
+    if cmd == "worker-read":
+        receipt = script.get("read", {}).get(dispatch)
+        if receipt:
+            print(Path(receipt).read_text())
+            return 0
+        return _ok({"dispatchId": dispatch, "source": "terminal",
+                    "terminal": {"tail": script.get("tail", {}).get(dispatch, []), "truncated": False}})
     if cmd == "worker-stop":
         if script.get("stop") == "unknown":
             return _err("stop_unknown", "the agent exit was not proven")
-        if d["state"] not in ("succeeded", "failed"):
-            d["state"] = "cancelled"
+        settled = d["state"] in ("succeeded", "failed", "stopped", "abandoned")
+        if not settled:
+            d["state"] = "stopped"
         d.update(liveness="exited", terminalState="released")
         _save(state_path, state)
-        return _ok({"dispatchId": dispatch, "processAction": "closed_agent_terminal"})
+        return _ok({"dispatchId": dispatch, "state": d["state"], "alreadySettled": settled,
+                    "processAction": "none" if settled else "closed_agent_terminal"})
     if cmd == "worker-abandon":
-        d["state"] = "abandoned"
+        d["state"] = "abandoned"  # Orca leaves the process running: liveness does not change
         _save(state_path, state)
-        return _ok({"dispatchId": dispatch, "fenced": True})
+        return _ok({"dispatchId": dispatch, "state": "abandoned", "processAction": "none",
+                    "warning": "Possibly-live resources were retained."})
     return _err("unknown_command", f"fake orca does not support {cmd}", 2)
 
 

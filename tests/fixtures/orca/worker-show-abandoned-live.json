@@ -1,0 +1,21 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_000001",
+  "taskId": "task_000001",
+  "runId": "run_000001",
+  "state": "abandoned",
+  "stage": "abandoned",
+  "liveness": "live",
+  "activity": "working",
+  "lastActivity": "just now",
+  "terminal": "term_000001",
+  "terminalState": "retained",
+  "workspace": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+  "attention": [
+   "failure",
+   "interruption"
+  ],
+  "lastError": "Abandoned by an unidentified caller."
+ }
+}

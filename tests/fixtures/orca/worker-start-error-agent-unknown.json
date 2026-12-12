@@ -1,0 +1,26 @@
+{
+ "ok": false,
+ "error": {
+  "code": "agent_unconfigured",
+  "message": "A configured single-executable agent alias is required. Orchestration mutation request ID: 00000000-0000-4000-8000-000000000001.",
+  "data": {
+   "orchestrationRequestId": "00000000-0000-4000-8000-000000000001",
+   "originalCommand": [
+    "orca",
+    "orchestration",
+    "worker-start",
+    "--task",
+    "task_000001",
+    "--worktree",
+    "path:/tmp/orca-proof/repo",
+    "--agent",
+    "nosuchagent",
+    "--run",
+    "run_000001",
+    "--from",
+    "term_000001",
+    "--json"
+   ]
+  }
+ }
+}

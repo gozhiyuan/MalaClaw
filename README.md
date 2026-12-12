@@ -70,6 +70,16 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   dispatch and fences it, so later output from it is refused.
 - The wall limit is soft: `collect` stops a dispatch past its deadline when it runs. Usage is one known
   invocation with unknown tokens; budgets stay native-only.
+- `cancel` and the soft deadline stop the dispatch with `worker-stop`. Orca ends the agent and its direct
+  children; processes the agent detached (backgrounded, `nohup`, `setsid`) can keep running. Nothing from an
+  ended attempt is published afterwards. After `worker_done`, Orca keeps the agent idle until it releases the
+  terminal on its own (about two minutes); a resume waits for that.
+- A usage limit is also recognised from the provider's message in the last lines of the worker's terminal,
+  because Orca itself records only that the agent exited.
+- An abandoned dispatch whose process Orca still reports live is `uncertain`, not `failed`.
+- The worker cap counts active Orca workers across every Run on the machine, even when `malaclaw` runs inside
+  an Orca terminal (where `worker-list` would otherwise list only that terminal's Run); if Orca reports a
+  narrower scope, the start is refused.
 - `accept()` checks the guard manifest, required outputs and the contract validators, then publishes with the
   attempt's fence. Validator exit codes map 0 pass, 1 fail, 2 invalid, 3 blocked, 4 error; anything else,
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
@@ -106,4 +116,12 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 - Do not downgrade MalaClaw while Orca attempts are live (`malaclaw orca pending` lists them). Older versions
   do not know `attempts.backend`: their `reconcile` would treat an Orca attempt as a native worker.
 
-Tests set `MALACLAW_FORBID_REAL_ORCA=1` and run against a fake `orca` CLI.
+Tests set `MALACLAW_FORBID_REAL_ORCA=1` and run against a fake `orca` CLI. `tests/isolated_orca/` holds
+opt-in proofs against a real `orca serve` started in its own temporary profile, with scripted fake agents
+(no provider calls). They are skipped unless `MALACLAW_ISOLATED_ORCA` names a runtime directory:
+
+```bash
+export MALACLAW_ISOLATED_ORCA=$(uv run python tests/isolated_orca/runtime.py up)
+uv run pytest -q tests/isolated_orca
+uv run python tests/isolated_orca/runtime.py down "$MALACLAW_ISOLATED_ORCA"
+```

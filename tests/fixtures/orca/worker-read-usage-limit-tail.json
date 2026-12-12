@@ -1,0 +1,97 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_000001",
+  "source": "terminal",
+  "sourceIdentity": "src_000001",
+  "terminal": {
+   "handle": "term_000001",
+   "status": "running",
+   "tail": [
+    "567dbd2e58/orca-agent-view' '--dangerously-skip-permissions'",
+    "\u2733 Claude Code (fake, offline)",
+    "",
+    "\u276f\u00a0",
+    "\u273b Working\u2026",
+    "",
+    "Claude usage limit reached. Your limit will reset at 3pm (UTC).",
+    "user@host repo %"
+   ],
+   "truncated": false,
+   "limited": false,
+   "oldestCursor": "0",
+   "nextCursor": "7",
+   "latestCursor": "7",
+   "returnedLineCount": 8,
+   "source": "stream"
+  },
+  "cursor": "owr1_cursor",
+  "status": {
+   "worker": "failed",
+   "terminal": "running",
+   "liveness": "live"
+  },
+  "fallbackReason": "session_not_reported",
+  "warnings": [],
+  "sourceExact": false,
+  "contentComplete": false,
+  "clipping": [
+   "terminal_fallback"
+  ],
+  "projection": {
+   "id": "ctx_000001",
+   "dispatchId": "ctx_000001",
+   "taskId": "task_000001",
+   "runId": "run_000001",
+   "role": "worker",
+   "parent": null,
+   "provider": null,
+   "host": {
+    "kind": "local",
+    "id": "local"
+   },
+   "workspace": {
+    "id": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+    "kind": "folder_or_worktree"
+   },
+   "stage": {
+    "worker": "failed",
+    "dispatch": "failed",
+    "detail": "process_exited",
+    "activity": "unknown"
+   },
+   "outcome": "failed",
+   "liveness": {
+    "verdict": "exited",
+    "source": "execution_host"
+   },
+   "evidence": {
+    "durable": true,
+    "liveStatus": "unavailable",
+    "lastObservedAt": null
+   },
+   "resource": {
+    "state": "owned",
+    "id": "wtr_03cdbecf2388",
+    "ownerDispatchId": "ctx_000001",
+    "releaseState": "not_requested",
+    "terminalState": "reclaimable"
+   },
+   "nextAction": {
+    "kind": "release",
+    "argv": [
+     "orchestration",
+     "worker-release",
+     "--dispatch",
+     "ctx_000001"
+    ]
+   },
+   "attention": {
+    "categories": [
+     "failure"
+    ],
+    "requiresAction": true
+   }
+  }
+ }
+}

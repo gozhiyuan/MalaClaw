@@ -1,0 +1,14 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_000001",
+  "taskId": "task_000001",
+  "runId": "run_000001",
+  "state": "ready",
+  "agent": "claude",
+  "mode": "terminal",
+  "terminal": "term_000001",
+  "workspace": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+  "next": "Orca wakes you when workers report; end your turn when you're done."
+ }
+}
