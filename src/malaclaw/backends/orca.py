@@ -50,7 +50,7 @@ def _clear(path: Path) -> None:
     if path.is_symlink():
         path.unlink()
         return
-    for dirpath, _dirs, files in os.walk(path):
+    for dirpath, _dirs, files in os.walk(path):  # does not descend into symlinked directories
         os.chmod(dirpath, 0o755)
         for f in files:
             if not os.path.islink(os.path.join(dirpath, f)):
@@ -472,14 +472,22 @@ class OrcaBackend:
 
     def predecessor_for_resume(self, prev: Handle) -> str | None:
         """The dispatch a resume must link to with --retry-of, or None for a fresh first start of the Task.
-        A fresh start is allowed only when a complete inventory proves the Task has no dispatch."""
-        if prev.dispatch_id or not prev.task_id:
-            return prev.dispatch_id
+
+        The Task's stage is shared by its attempts, so a complete inventory must show every earlier dispatch
+        of the Task exited. A fresh start is allowed only when that inventory shows no dispatch at all."""
+        if not prev.task_id:
+            return None
         try:
-            ids = {w["dispatchId"] for w in self.inventory(prev.job["orca"]["run"]) if w.get("taskId") == prev.task_id}
+            rows = [w for w in self.inventory(prev.job["orca"]["run"]) if w.get("taskId") == prev.task_id]
         except OrcaError as e:
             raise NotResumable(f"cannot list the Task's dispatches ({e}); try again later") from e
-        new = ids - set(prev.known_dispatches)
+        running = sorted(w["dispatchId"] for w in rows if w.get("liveness") != "exited")
+        if running:
+            raise NotResumable(f"dispatch(es) {', '.join(running)} of this Task may still be running and share its "
+                               "stage; stop them in Orca first")
+        if prev.dispatch_id:
+            return prev.dispatch_id
+        new = {w["dispatchId"] for w in rows} - set(prev.known_dispatches)
         if not new:
             return prev.predecessor  # nothing new since the last confirmed dispatch (None: no dispatch at all)
         if len(new) == 1:  # the settled, unconfirmed start: retry it explicitly

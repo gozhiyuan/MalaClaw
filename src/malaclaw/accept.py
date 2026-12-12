@@ -18,7 +18,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
-from . import artifacts
+from . import artifacts, procs
 from .jobs import GUARD_FILE, JobSpec, guard_manifest
 
 STATUS_VERDICT = {"pass": "accept", "fail": "rejected", "invalid": "rejected", "blocked": "blocked", "error": "error"}
@@ -171,11 +171,15 @@ def _inside(out_dir: Path, rel: str) -> Path:
 
 def _wait_unreaped(pid: int, timeout: float) -> bool:
     """Wait for `pid` to exit without reaping it. False on timeout."""
-    deadline = time.monotonic() + timeout
+    deadline, delay = time.monotonic() + timeout, 0.02
     while time.monotonic() < deadline:
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+        if hasattr(os, "waitid"):
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return True
+        elif (procs._ps(pid, "stat") or "Z").startswith("Z"):  # macOS before 3.13: an exited child is a zombie
             return True
-        time.sleep(0.02)
+        time.sleep(delay)
+        delay = min(delay * 2, 0.2)
     return False
 
 

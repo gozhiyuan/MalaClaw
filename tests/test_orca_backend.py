@@ -456,6 +456,7 @@ def test_settled_uncertain_start_can_be_resumed(env, capsys, visible):
     assert cli.main(["settle", env.attempt(run)["id"], "--by", "operator"]) == 0
     assert f"malaclaw orca start --resume {run}" in env.store.get_run(run)["next_action"]
     unconfirmed = env.state()["dispatches"][-1]["dispatchId"]
+    fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="exited"))  # stopped in Orca
     env.script(start="ok", hide_from=1 << 30 if visible else 0)
     assert env.resume(run)["result"] == "running"
     start = env.calls("worker-start")[-1]
@@ -517,3 +518,12 @@ def test_collect_with_a_dispatch_before_reconciliation_says_reconcile(env):
     run = env.start()["run"]
     res = env.collect(run, dispatch="ctx_anything")
     assert res["result"] == "refused" and "malaclaw orca reconcile" in res["why"]
+
+
+def test_resume_refuses_while_an_earlier_dispatch_of_the_task_may_run(env):
+    run, first = _failed_first_attempt(env)
+    fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="live"))
+    with pytest.raises(jobs.NotResumable, match="may still be running"):
+        env.resume(run, agent="codex")
+    assert len(env.calls("worker-start")) == 1
+    assert env.store.get_run(run)["reason"] == "worker_failed"
