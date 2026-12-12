@@ -323,6 +323,16 @@ def test_limit_message_scrolled_out_of_the_last_lines_does_not_count(env):
     assert env.collect(res["run"]) == {"result": "failed"}
 
 
+def test_limit_text_on_the_terminal_of_a_lost_worker_does_not_end_the_attempt(env):
+    res = env.start()
+    d = res["dispatch"]
+    env.script(tail={d: ["Claude usage limit reached."]})
+    fake_orca.update(env.state_path, lambda s: next(x for x in s["dispatches"] if x["dispatchId"] == d).update(
+        liveness="unverifiable"))
+    assert env.collect(res["run"]) == {"result": "uncertain"}
+    assert env.calls("worker-read") == [] and env.calls("worker-stop") == []
+
+
 def test_abandoned_dispatch_whose_process_lives_is_uncertain_not_failed(env):
     # Recorded from Orca: worker-abandon retains the process, and worker-show keeps reporting it live.
     res = env.start()

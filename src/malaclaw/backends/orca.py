@@ -234,7 +234,9 @@ class OrcaBackend:
             obs = "pending" if state in PENDING_STATES else "running" if state in RUNNING_STATES else "unknown"
         # orcaContinues applies in any state; quota text counts only in the failure fields of a failed worker.
         limit = continues or (obs in ("reported_failed", "lost") and bool(QUOTA_RE.search(failure)))
-        if obs in ("reported_failed", "lost") and not limit:
+        # The terminal is the worker's own free text: it may only explain a failure whose process has exited,
+        # never end a lost or still-live dispatch.
+        if obs == "reported_failed" and liveness == "exited" and not limit:
             tail = self._tail(h)
             limit = any(TAIL_QUOTA_RE.search(line) for line in tail)
             if limit:
