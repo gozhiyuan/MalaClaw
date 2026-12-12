@@ -31,7 +31,8 @@ def contract(*checks: tuple[str, str]) -> Contract:
               "mrmaliang.validate-manuscript": {"manuscript": "m.md", "bundle": "bundle"},
               "mrmaliang.prepare-sources": {"sources": "bundle"},
               "mrmaliang.render": {"manuscript": "m.md", "assets": "assets"},
-              "mrmaliang.package": {"project": "."}}
+              "mrmaliang.package": {"project": "."},
+              "mrmaliang.doctor": {}}
     return Contract.load(pinned_validators(), [
         {"name": n, "mode": m, "inputs": inputs[n]} for n, m in checks], Path("/"))
 
@@ -418,6 +419,53 @@ def test_partial_render_with_a_passing_gate_does_not_complete(home, store, tmp_p
     assert json.loads((reports / "verdict.json").read_text())["delivery"] == {"mrmaliang.render": "partial"}
     assert (reports / "outputs" / "mrmaliang.render" / "manuscript.html").exists()  # kept for inspection
 
+
+DOCTOR = ("mrmaliang.doctor", "producer")
+
+
+@pytest.mark.parametrize("delivery", ["complete", "partial"])
+def test_a_report_only_producer_does_not_hold_back_completion(out, monkeypatch, delivery):
+    # doctor writes no folder, so only a producer that writes files can make a run partial
+    result, results = run(out, monkeypatch, {"doctor": {"delivery": delivery}}, DOCTOR, GATE)
+    assert result == "completed" and results[0].delivery == delivery
+
+
+
+def test_a_producer_report_without_delivery_is_a_schema_error(out, monkeypatch):
+    # The pinned schema requires delivery on every producer report, so the delivery rule only sees valid ones.
+    result, results = run(out, monkeypatch, {"doctor": {"delivery": None}}, DOCTOR, GATE)
+    assert result == "error" and len(results) == 1
+    assert "report schema: $: missing delivery" in results[0].problems
+
+def test_partial_producer_without_a_gate_is_partial_not_no_gate(home, store, tmp_path, monkeypatch, fake_bin):
+    monkeypatch.setenv("FAKE_MRMALIANG", json.dumps({"prepare-sources": {"delivery": "partial"}}))
+    spec, wd = _staged(home, store, tmp_path)
+    v = accept(store, home, "run-1", "att-1", 1, wd, spec, contract(PREPARE))
+    assert (v.outcome, v.kind) == ("partial_delivery", "partial")
+    assert v.delivery == {"mrmaliang.prepare-sources": "partial"}
+    assert artifacts.latest(store, "run-1", ("complete",)) is None
+    assert store.get_run("run-1")["artifact_status"] == "partial"
+    reports = artifacts.artifact_path(home, artifacts.latest(store, "run-1", ("validation",)))
+    assert (reports / "outputs" / "mrmaliang.prepare-sources" / "result.txt").exists()
+
+
+# -- waiting for a validator without os.waitid (macOS before Python 3.13) needs ps --------------------
+
+def test_without_waitid_ps_tells_when_the_validator_exits(out, monkeypatch):
+    monkeypatch.delattr(os, "waitid", raising=False)
+    assert run(out, monkeypatch, {"validate-bundle": {"sleep": 0.3}}, GATE)[0] == "completed"
+
+
+def test_without_waitid_or_ps_the_validator_is_an_error_not_an_exit(out, monkeypatch, fake_bin, tmp_path):
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{tmp_path / 'nothing'}")
+    log = tmp_path / "calls.log"
+    monkeypatch.setenv("FAKE_MRMALIANG_LOG", str(log))
+    result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
+    assert result == "error" and results[0].exit_code is None
+    assert any("`ps` could not be run" in p and "before Python 3.13" in p for p in results[0].problems), \
+        results[0].problems
+    assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
 
 # -- producer output must match its report byte for byte -----------------------------------------------
 

@@ -8,7 +8,8 @@ directory next to --out and renames it into place. `leave_output: true` publishe
 stand in for output a caller must not trust. The report lists every written file in `outputs` with an `out_dir`
 digest; `extra_file`, `drop_file`, `tamper` and `bad_digest` make the folder disagree with it. render selects
 xelatex, then tectonic, on PATH: none gives an HTML-only pass with delivery partial, and tectonic without a
-populated TECTONIC_CACHE_DIR is blocked (exit 3), unless the plan sets an exit. `delivery` overrides it."""
+populated TECTONIC_CACHE_DIR is blocked (exit 3), unless the plan sets an exit. `delivery` overrides it
+(null leaves it out)."""
 import hashlib
 import json
 import os
@@ -52,6 +53,8 @@ if verb in ("render", "package", "prepare-sources", "doctor"):
         data["findings"] = [{"id": "fake.check", "severity": "warning", "claim_ref": None, "source_ref": None,
                              "message": "No PDF engine found; wrote HTML only."}]
     data["delivery"] = plan.get("delivery", data["delivery"])
+    if data["delivery"] is None:  # "delivery": null leaves the field out
+        del data["delivery"]
 if out and code != 2 and (status == "pass" or plan.get("leave_output")):
     import tempfile
     parent, name = os.path.split(out)

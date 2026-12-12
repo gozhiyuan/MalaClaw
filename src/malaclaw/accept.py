@@ -27,7 +27,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
-from . import artifacts, procs
+from . import artifacts
 from .jobs import GUARD_FILE, JobSpec, guard_manifest
 
 STATUS_VERDICT = {"pass": "accept", "fail": "rejected", "invalid": "rejected", "blocked": "blocked", "error": "error"}
@@ -206,6 +206,26 @@ def _inside(out_dir: Path, rel: str) -> Path:
     return (out_dir / rel).resolve()
 
 
+class WaitUnavailable(RuntimeError):
+    """The validator cannot be waited for, so its exit cannot be told apart from a running process."""
+
+
+def _ps_exited(pid: int) -> bool:
+    """Without os.waitid (macOS before Python 3.13), `ps` tells an exited child, a zombie until reaped, from a
+    running one. If `ps` cannot be run, that is an error, never taken to mean the child exited."""
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                             env={**os.environ, "LC_ALL": "C"}, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise WaitUnavailable(f"`ps` could not be run ({e}); on macOS before Python 3.13 it is needed to "
+                              "wait for a validator") from e
+    stat = out.stdout.strip()
+    if not stat and out.returncode not in (0, 1):  # 1: no such process
+        raise WaitUnavailable(f"`ps` failed with exit {out.returncode}; on macOS before Python 3.13 it is "
+                              "needed to wait for a validator")
+    return not stat or stat.startswith("Z")
+
+
 def _wait_unreaped(pid: int, timeout: float) -> bool:
     """Wait for `pid` to exit without reaping it. False on timeout."""
     deadline, delay = time.monotonic() + timeout, 0.02
@@ -213,7 +233,7 @@ def _wait_unreaped(pid: int, timeout: float) -> bool:
         if hasattr(os, "waitid"):
             if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
                 return True
-        elif (procs._ps(pid, "stat") or "Z").startswith("Z"):  # macOS before 3.13: an exited child is a zombie
+        elif _ps_exited(pid):  # macOS before 3.13
             return True
         time.sleep(delay)
         delay = min(delay * 2, 0.2)
@@ -316,13 +336,20 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
     except OSError as e:
         res.problems.append(f"could not run: {e}")
         return res
-    timed_out = not _wait_unreaped(p.pid, entry["timeout_seconds"])
+    try:
+        timed_out, unwaitable = not _wait_unreaped(p.pid, entry["timeout_seconds"]), None
+    except WaitUnavailable as e:
+        timed_out, unwaitable = False, str(e)
     # The unreaped leader pins its process group, so this reaches background children and nothing else.
     try:
         os.killpg(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
     res.exit_code = p.wait()
+    if unwaitable:
+        res.exit_code = None
+        res.problems.append(f"could not wait for the validator, so it was stopped: {unwaitable}")
+        return res
     if timed_out:
         res.exit_code = None
         res.problems.append(f"timed out after {entry['timeout_seconds']}s")
@@ -348,11 +375,11 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
                             f"exit {res.exit_code} ({expected})")
     else:
         res.verdict = STATUS_VERDICT[expected]
-    if produced is not None:
-        res.delivery = data.get("delivery")
-        # Only a pass is read. An exit 4 output is never trusted, even if it exists and looks complete.
-        if res.verdict == "accept":
-            _collect_output(produced, reports / "outputs" / check.name, data, res)
+    if check.mode == "producer":
+        res.delivery = data.get("delivery")  # recorded as reported; absent means delivery does not apply
+    # Only a pass is read. An exit 4 output is never trusted, even if it exists and looks complete.
+    if produced is not None and res.verdict == "accept":
+        _collect_output(produced, reports / "outputs" / check.name, data, res)
     return res
 
 
@@ -421,12 +448,15 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
             continue
         if r.verdict != "accept":
             return r.verdict, results
-        # Every producer in the contract is required in full; a partial delivery can never complete.
-        partial = partial or (check.mode == "producer" and r.delivery != "complete")
+        # Every producer that writes files is required in full: an explicit partial delivery never completes.
+        # complete, or no delivery at all (a report-only producer), does not hold completion back.
+        partial = partial or (check.mode == "producer" and r.delivery == "partial"
+                              and "{out_dir}" in contract.entries[check.name]["command"])
         gate_passed = gate_passed or check.mode == "deliverable"
-    if not gate_passed:
-        return "no_gate", results
-    return ("partial_delivery" if partial else "completed"), results
+    # Once every check passed, a partial delivery takes precedence over a missing gate.
+    if partial:
+        return "partial_delivery", results
+    return ("completed" if gate_passed else "no_gate"), results
 
 
 # -- acceptance ---------------------------------------------------------------------------------------
