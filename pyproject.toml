@@ -23,3 +23,4 @@ packages = ["src/malaclaw"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["isolated_orca: opt-in proofs against an isolated orca serve runtime (skipped unless MALACLAW_ISOLATED_ORCA is set)"]

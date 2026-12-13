@@ -1,0 +1,24 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_000001",
+  "state": "abandoned",
+  "alreadySettled": false,
+  "stale": false,
+  "processAction": "none",
+  "warning": "Possibly-live resources were retained; no process was stopped or deleted.",
+  "residualResources": [
+   {
+    "kind": "terminal",
+    "role": "agent",
+    "action": "created",
+    "id": "term_000001",
+    "surface": "background"
+   }
+  ],
+  "mutation": {
+   "requestId": "00000000-0000-4000-8000-000000000001",
+   "replayed": false
+  }
+ }
+}

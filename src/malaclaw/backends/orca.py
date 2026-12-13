@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -30,9 +31,26 @@ MAX_PAGES = 1000
 OK_STATES, FAILED_STATES = {"succeeded", "completed", "done"}, {"failed", "cancelled", "stopped", "abandoned"}
 PENDING_STATES, RUNNING_STATES = {"pending", "queued", "starting"}, {"ready", "running", "working"}
 FAILURE_KEYS = {"lastFailure", "terminationReason", "stopReason"}
-# worker-start errors that Orca returns before it creates a dispatch; any other error may follow a dispatch.
-PRE_DISPATCH_CODES = {"worker_cap_reached", "invalid_argument", "invalid_arguments", "usage", "unknown_option",
-                      "task_not_found", "run_not_found", "agent_not_found", "worktree_not_found"}
+# An agent that stops on a provider limit says so on its terminal, while Orca only records that it exited. The
+# terminal is free text, so only complete provider messages that were actually observed count: each pattern must
+# match a whole line (after stripping terminal escapes and surrounding blanks), and only in the last lines.
+TAIL_QUOTA_LINES = (
+    # Claude Code, as recorded from a worker's terminal (tests/fixtures/orca/worker-read-usage-limit-tail.json)
+    re.compile(r"Claude usage limit reached\. Your limit will reset at \d{1,2}(?::\d{2})?\s?(?:am|pm) \([^()]+\)\."),
+)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+TAIL_LINES = 6
+
+
+def tail_says_quota(lines: list[str]) -> bool:
+    return any(rx.fullmatch(ANSI_RE.sub("", ln).strip()) for ln in lines for rx in TAIL_QUOTA_LINES)
+# worker-start errors that Orca (1.4.306) returns before it creates a dispatch, as observed against a real
+# runtime; any other error may follow a dispatch and is reconciled by dispatch.
+PRE_DISPATCH_CODES = {"invalid_argument", "task_not_found", "task_not_startable", "run_not_found", "run_required",
+                      "consumer_fenced", "agent_unconfigured", "selector_not_found", "no_active_sender_terminal"}
+# Environment the orca CLI uses to find the calling terminal. Without --run, worker-list is scoped to the Run
+# bound to that terminal, so a machine-wide count must be made without it.
+CALLER_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "CODEX_THREAD_ID")
 
 
 # A start that reached worker-start but whose dispatch Orca does not list may still be starting.
@@ -131,11 +149,13 @@ class OrcaCLI:
                                        "is set (tests must use the fake)")
         return found
 
-    def call(self, *args: str, timeout: float | None = None) -> dict:
+    def call(self, *args: str, timeout: float | None = None, unbound: bool = False) -> dict:
+        """Run one orchestration command; `unbound` hides the calling terminal from orca."""
         exe = self.resolve()
+        env = {k: v for k, v in os.environ.items() if k not in CALLER_ENV} if unbound else None
         try:
             p = subprocess.run([exe, "orchestration", *args, "--json"], capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=timeout or self.timeout)
+                               stdin=subprocess.DEVNULL, timeout=timeout or self.timeout, env=env)
         except subprocess.TimeoutExpired as e:
             raise ReplyLost(f"{args[0]}: no reply within {e.timeout}s") from e
         except OSError as e:
@@ -168,10 +188,15 @@ class OrcaBackend:
         self.store, self.home, self.cli = store, home, cli or OrcaCLI()
 
     # -- Orca reads -------------------------------------------------------------------------------
-    def _pages(self, *args: str) -> list[dict]:
+    def _pages(self, *args: str, scope: str | None = None) -> list[dict]:
+        """Every row of a worker-list; with `scope`, each page must say it covered that scope."""
         rows, cursor, seen = [], None, set()
         for _ in range(MAX_PAGES):
-            page = self.cli.call("worker-list", *args, *(["--cursor", cursor] if cursor else []))
+            page = self.cli.call("worker-list", *args, *(["--cursor", cursor] if cursor else []),
+                                 unbound=scope == "all")
+            got = _get(page, "scope.source")
+            if scope and got != scope:
+                raise OrcaError(f"incomplete inventory: worker-list covered scope {got!r}, not {scope!r}")
             workers = page.get("workers")
             if not isinstance(workers, list) or not all(isinstance(w, dict) and w.get("dispatchId")
                                                         for w in workers):
@@ -190,7 +215,8 @@ class OrcaBackend:
         return self._pages("--run", orca_run)
 
     def active_count(self) -> int:
-        return len(self._pages("--terminal-state", "active", "--environment", "local"))
+        """Active workers across every Run on this machine, not only the caller's bound Run."""
+        return len(self._pages("--terminal-state", "active", "--environment", "local", scope="all"))
 
     def probe(self) -> dict:
         try:
@@ -204,7 +230,9 @@ class OrcaBackend:
         liveness = res.get("liveness")
         failure = " ".join(v for k, v in _walk(res) if k in FAILURE_KEYS and isinstance(v, str))
         continues = any(k == "orcaContinues" and v is True for k, v in _walk(res))
-        if state in OK_STATES:
+        if state == "abandoned" and liveness != "exited":
+            obs = "lost"  # Orca stopped tracking it but left the process running: nothing was reported
+        elif state in OK_STATES:
             obs = "reported_ok"
         elif state in FAILED_STATES:
             obs = "reported_failed"
@@ -214,7 +242,26 @@ class OrcaBackend:
             obs = "pending" if state in PENDING_STATES else "running" if state in RUNNING_STATES else "unknown"
         # orcaContinues applies in any state; quota text counts only in the failure fields of a failed worker.
         limit = continues or (obs in ("reported_failed", "lost") and bool(QUOTA_RE.search(failure)))
+        # The terminal is the worker's own free text: it may only explain a failure whose process has exited,
+        # never end a lost or still-live dispatch.
+        if obs == "reported_failed" and liveness == "exited" and not limit:
+            tail = self._tail(h)
+            limit = tail_says_quota(tail)
+            if limit:
+                failure = (failure + " " + " | ".join(tail)).strip()
         return Observation(obs, liveness, limit, failure[:500])
+
+    def _tail(self, h: Handle) -> list[str]:
+        """The last nonempty lines of the worker's terminal; empty when Orca cannot show them."""
+        try:
+            res = self.cli.call("worker-read", "--dispatch", h.dispatch_id, "--source", "terminal",
+                                "--limit", "50")
+        except OrcaError:
+            return []
+        lines = _get(res, "terminal.tail")
+        if not isinstance(lines, list):
+            return []
+        return [ln for ln in lines if isinstance(ln, str) and ln.strip()][-TAIL_LINES:]
 
     # -- attempt state ----------------------------------------------------------------------------
     def handle(self, attempt_id: str) -> Handle:

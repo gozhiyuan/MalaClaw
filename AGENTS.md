@@ -27,7 +27,7 @@ extra adds PyYAML for `malaclaw config`; without it the config tests are skipped
 
 ```bash
 uv sync                                  # create .venv from uv.lock
-uv run --extra config pytest -q          # full suite, ~90s, 337 tests; fakes only, no live calls
+uv run --extra config pytest -q          # full suite, ~145s, 475 tests (+18 opt-in skipped); fakes only
 uv run pytest -q tests/test_store.py     # one file
 ```
 
@@ -36,7 +36,9 @@ lint step. Tests set `MALACLAW_FORBID_REAL_CLAUDE=1`, which refuses the real `cl
 `MALACLAW_FORBID_REAL_ORCA=1`, which refuses any `orca` executable that lacks the fake's marker. Orca tests
 use the `fake_bin` fixture, which puts fake `orca` and `mrmaliang` CLIs first on `PATH`.
 `malaclaw qualify --live` makes real calls, and any real `orca` call can start workers: never run either
-unless explicitly asked.
+unless explicitly asked. `tests/isolated_orca/` is an opt-in harness that starts its own `orca serve` in a
+temporary profile with fake agents (`tests/fakes/fake_orca_agent.py`); it is skipped unless
+`MALACLAW_ISOLATED_ORCA` is set, never runs in CI, and should be run only when asked (see README).
 
 ## Source layout
 

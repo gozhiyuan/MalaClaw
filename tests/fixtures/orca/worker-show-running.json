@@ -1,0 +1,18 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_000001",
+  "taskId": "task_000001",
+  "runId": "run_000001",
+  "state": "start_unknown",
+  "stage": "turn_start_unobserved",
+  "liveness": "unverifiable",
+  "terminal": "term_000001",
+  "terminalState": "active",
+  "workspace": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+  "attention": [
+   "unverifiable"
+  ],
+  "lastError": "Dispatch input (text and Enter) was written, but claude's turn start was not observed (waited up to 30s). The agent may still be starting, may be wedged (for example waiting on network), or may hold the prompt unsent in its composer: check with `terminal read` before resending. This is unverifiable, not proof the worker is dead. If the worker recovers and reports, this Dispatch settles normally."
+ }
+}

@@ -1,0 +1,316 @@
+"""Soft deadline, resume, orphans, crash recovery and usage limits against the isolated runtime."""
+import json
+import os
+import signal
+import threading
+import time
+
+import pytest
+
+import runtime
+from conftest import wait_until
+
+TRIALS = int(os.environ.get("MALACLAW_ISOLATED_ORCA_DEADLINE_TRIALS", "10"))
+WALL = int(os.environ.get("MALACLAW_ISOLATED_ORCA_DEADLINE_WALL", "60"))
+
+
+def p95(values):
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, int(round(0.95 * len(s) + 0.5)) - 1))]
+
+
+def test_soft_deadline_overrun_is_measured(proof):
+    """Workers that never finish, with the enforcing collect delayed past the deadline by 0..18 s."""
+    trials = []
+    for i in range(TRIALS):
+        pf = proof.pidfile(f"deadline{i}")
+        res = proof.start(proof.job({"files": {"bundle/a.txt": f"partial {i}"}, "pidfile": str(pf),
+                                     "finish": "hang"}, wall=WALL, name=f"deadline{i}"))
+        assert res["result"] == "running", res
+        trials.append({"i": i, "run": res["run"], "dispatch": res["dispatch"], "pidfile": pf,
+                       "delay": 2 * i, "deadline": proof.attempt(res["run"])["deadline_at"]})
+    assert all(wait_until(lambda t=t: proof.pids(t["pidfile"]), 90) for t in trials)
+
+    def enforce(t):
+        agent = proof.pids(t["pidfile"])["agent"]
+        while time.time() < t["deadline"] + t["delay"]:
+            time.sleep(0.05)
+        t["first_collect"] = time.time()
+        while True:
+            t["collect"] = proof.collect(t["run"])
+            if t["collect"].get("result") not in ("running", "pending", "unknown"):
+                break
+            time.sleep(2)
+        t["collect_done"] = time.time()
+        while runtime.alive(agent) and time.time() < t["collect_done"] + 30:
+            time.sleep(0.05)
+        t["stopped"] = time.time()
+        t["agent_alive_after"] = runtime.alive(agent)
+
+    threads = [threading.Thread(target=enforce, args=(t,)) for t in trials]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    rows = []
+    for t in trials:
+        run = proof.run_row(t["run"])
+        rows.append({"trial": t["i"], "enforce_delay_s": t["delay"],
+                     "first_collect_minus_deadline_s": round(t["first_collect"] - t["deadline"], 3),
+                     "stop_minus_deadline_s": round(t["stopped"] - t["deadline"], 3),
+                     "stop_latency_s": round(t["stopped"] - t["first_collect"], 3),
+                     "collect": t["collect"], "run": f"{run['exec_status']}/{run['reason']}",
+                     "partial": any(a["kind"] == "partial" for a in proof.artifacts(t["run"])),
+                     "agent_alive_after": t["agent_alive_after"]})
+    over = [r["stop_minus_deadline_s"] for r in rows]
+    latency = [r["stop_latency_s"] for r in rows]
+    summary = {"wall_seconds": WALL, "trials": len(rows), "max_overrun_s": max(over), "p95_overrun_s": p95(over),
+               "max_stop_latency_s": max(latency), "p95_stop_latency_s": p95(latency),
+               "max_enforce_delay_s": max(r["enforce_delay_s"] for r in rows)}
+    proof.record("soft_deadline", {"summary": summary, "rows": rows})
+    assert all(r["run"] == "interrupted/timeout" and r["partial"] and not r["agent_alive_after"] for r in rows), rows
+
+
+def test_resume_seeds_snapshot_and_keeps_deletions(proof):
+    counter, l2, l3 = proof.tmp / "counter", proof.tmp / "l2.json", proof.tmp / "l3.json"
+    pf = proof.pidfile("resume")
+    scenario = {"counter": str(counter), "pidfile": str(pf), "turns": [
+        {"files": {"bundle/a.txt": "a", "bundle/b.txt": "b"}, "finish": "hang"},
+        {"listing": str(l2), "delete": ["bundle/b.txt"], "files": {"bundle/c.txt": "c"}, "finish": "hang"},
+        {"listing": str(l3), "files": {"bundle/s.txt": "final"}, "finish": "done"}]}
+    res = proof.start(proof.job(scenario, wall=20, name="resume"))
+    run, steps = res["run"], [res]
+    for listing in (l2, None):
+        wait_until(lambda: counter.exists() and pf.exists(), 60)
+        time.sleep(max(0, proof.attempt(run)["deadline_at"] - time.time()) + 0.5)
+        steps.append(proof.collect(run))  # past the soft deadline: stop, publish partial, interrupted
+        pf.unlink(missing_ok=True)
+        steps.append(proof.resume(run))
+    wait_until(lambda: l3.exists() and (proof.show(steps[-1][1]["dispatch"]).get("result") or {}).get("state")
+               == "succeeded", 60)
+    steps.append(proof.collect(run))
+    dispatches = [json.loads(a["backend_handle"]).get("dispatch_id") for a in proof.attempts(run)]
+    links = [(proof.show(d, full=True).get("result") or {}).get("dispatch", {}).get("retryOfDispatchId")
+             for d in dispatches]
+    proof.record("resume_snapshot", {"steps": steps, "seeded_2": json.loads(l2.read_text()),
+                                     "seeded_3": json.loads(l3.read_text()), "dispatches": dispatches,
+                                     "retry_links": links, "artifacts": proof.artifacts(run),
+                                     "run": proof.run_row(run)})
+    assert json.loads(l2.read_text()) == ["bundle/a.txt", "bundle/b.txt"]
+    assert json.loads(l3.read_text()) == ["bundle/a.txt", "bundle/c.txt"]  # b stays deleted
+    assert links == [None, dispatches[0], dispatches[1]]
+    assert steps[-1]["result"] == "completed"
+
+
+def test_late_report_from_a_replaced_dispatch_is_refused(proof):
+    counter, pf = proof.tmp / "counter", proof.pidfile("late")
+    scenario = {"counter": str(counter), "pidfile": str(pf), "turns": [
+        {"files": {"bundle/a.txt": "a"}, "finish": "hang"},
+        {"files": {"bundle/s.txt": "new"}, "finish": "hang"}]}
+    res = proof.start(proof.job(scenario, wall=15, name="late"))
+    run, old = res["run"], res["dispatch"]
+    wait_until(lambda: pf.exists(), 60)
+    time.sleep(max(0, proof.attempt(run)["deadline_at"] - time.time()) + 0.5)
+    interrupted = proof.collect(run)
+    _rc, resumed = proof.resume(run)
+    wait_until(lambda: counter.exists() and counter.read_text() == "2", 60)
+    # The old dispatch reports after its replacement started (an operator or a stray process could do this).
+    rc, late, err = runtime.orca(proof.root, "orchestration", "send", "--from",
+                                 (proof.show(old).get("result") or {}).get("terminal") or proof.meta["coordinator"],
+                                 "--type", "worker_done", "--subject", "late", "--body", "late report",
+                                 "--task-id", proof.handle(run)["task_id"], "--dispatch-id", old,
+                                 "--outcome", "succeeded")
+    before = proof.run_row(run)
+    stale = proof.collect(run, dispatch=old)
+    after = proof.run_row(run)
+    proof.record("late_report", {"interrupted": interrupted, "resumed": resumed,
+                                 "late_send": {"rc": rc, "reply": late, "stderr": err}, "collect_old": stale,
+                                 "run_before": before, "run_after": after,
+                                 "old_show": proof.show(old).get("result")})
+    assert stale["result"] == "refused" and before == after
+    assert proof.cancel(run) in ("cancelled", "already_ended")
+
+
+def test_fallback_links_new_dispatch_to_failed_one(proof):
+    counter = proof.tmp / "counter"
+    scenario = {"counter": str(counter), "turns": [{"files": {"bundle/a.txt": "a"}, "finish": "failed"},
+                                                   {"files": {"bundle/s.txt": "ok"}, "finish": "done"}]}
+    res = proof.start(proof.job(scenario, name="fallback"))
+    run, first = res["run"], res["dispatch"]
+    wait_until(lambda: (proof.show(first).get("result") or {}).get("state") == "failed", 60)
+    failed = proof.collect(run)
+    refused = proof.resume(run, agent="codex")  # the failed worker's agent is still idle at its prompt
+    t = time.time()
+    wait_until(lambda: (proof.show(first).get("result") or {}).get("liveness") == "exited", 300, 2)
+    released_after = round(time.time() - t, 1)
+    rc, again = proof.resume(run, agent="codex")
+    second = again["dispatch"]
+    wait_until(lambda: (proof.show(second).get("result") or {}).get("state") == "succeeded", 60)
+    full = proof.show(second, full=True)["result"]
+    done = proof.collect(run)
+    proof.record("fallback", {"failed": failed, "resume_before_release": refused,
+                              "auto_release_after_s": released_after, "resume": again, "second_dispatch": full["dispatch"],
+                              "second_agent": full["worker"]["startOptions"]["launch"],
+                              "first_dispatch": proof.show(first, full=True)["result"]["dispatch"],
+                              "handle": proof.handle(run), "collect": done, "attempts": proof.attempts(run)})
+    assert failed["result"] == "failed" and rc == 0
+    assert full["dispatch"]["retryOfDispatchId"] == first and proof.handle(run)["dispatch_id"] == second
+    assert full["worker"]["startOptions"]["launch"]["effective"]["agent"] == "codex"
+    assert done["result"] == "completed"
+
+
+def test_lost_start_reply_is_reconciled_by_dispatch(proof):
+    t0 = time.time()
+    proof.faults(drop_start_reply=True)
+    res = proof.start(proof.job({"files": {"bundle/s.txt": "ok"}}, name="lostreply"))
+    proof.faults()
+    run = res["run"]
+    uncertain = proof.attempt(run)["phase"]
+    rec = proof.reconcile(run)
+    h = proof.handle(run)
+    proof.dispatches.append(h.get("dispatch_id"))
+    wait_until(lambda: (proof.show(h["dispatch_id"]).get("result") or {}).get("state") == "succeeded", 60)
+    done = proof.collect(run)
+    starts = [c for c in proof.orca_calls(t0) if c["args"][1] == "worker-start"]
+    proof.record("lost_reply", {"start": res, "phase_after_start": uncertain, "reconcile": rec, "handle": h,
+                                "worker_starts": len(starts), "task_dispatches": proof.task_dispatches(h["task_id"]),
+                                "collect": done})
+    assert res["result"] == "uncertain" and uncertain == "uncertain" and rec == "adopted"
+    assert len(starts) == 1 and len(proof.task_dispatches(h["task_id"])) == 1 and done["result"] == "completed"
+
+
+# What Orca leaves running, by how a worker ends. These record the installed Orca's behaviour; a change in it
+# fails the expectation and should be re-read, not silently accepted.
+TREE = ["child", "bg", "nohup", "setsid"]
+TREE_SURVIVORS = {
+    "stop-after-report": {"agent", "child", "bg", "nohup", "setsid"},  # a settled dispatch: stop does nothing
+    "auto-release": {"bg", "nohup", "setsid"},  # the terminal closes: only the agent and its child go
+    "cancel": {"bg", "nohup", "setsid"},  # worker-stop of a running dispatch: the same, detached ones survive
+}
+
+
+@pytest.mark.parametrize("ending", list(TREE_SURVIVORS))
+def test_worker_tree_survivors_by_ending(proof, ending):
+    pf = proof.pidfile("tree")
+    finish = "hang" if ending == "cancel" else "done"
+    res = proof.start(proof.job({"files": {"bundle/s.txt": "ok"}, "spawn": TREE, "pidfile": str(pf),
+                                 "finish": finish}, name="tree"))
+    assert wait_until(lambda: proof.pids(pf), 60), res
+    pids = proof.pids(pf)
+    done = stop = None
+    rc, err = 0, ""
+    if ending != "cancel":
+        wait_until(lambda: (proof.show(res["dispatch"]).get("result") or {}).get("state") == "succeeded", 60)
+        done = proof.collect(res["run"])
+    alive_before = proof.survivors(pids)
+    t = time.time()
+    if ending == "stop-after-report":
+        rc, stop, err = runtime.orca(proof.root, "orchestration", "worker-stop", "--dispatch", res["dispatch"])
+    elif ending == "auto-release":  # Orca releases a finished worker's terminal by itself at autoReleaseAt
+        wait_until(lambda: (proof.show(res["dispatch"]).get("result") or {}).get("liveness") == "exited", 300, 2)
+    else:
+        stop = proof.cancel(res["run"])
+    time.sleep(5)
+    after = proof.survivors(pids)
+    proof.record(f"tree_{ending}", {"pids": pids, "collect": done, "alive_before": alive_before,
+                                    "ended_after_s": round(time.time() - t, 1),
+                                    "stop": {"rc": rc, "reply": stop, "stderr": err}, "alive_after": after,
+                                    "show": proof.show(res["dispatch"]).get("result"),
+                                    "run": proof.run_row(res["run"])})
+    assert rc == 0 and (done is None or done["result"] == "completed")
+    if ending == "cancel":
+        assert stop == "cancelled"
+    assert set(after) == TREE_SURVIVORS[ending], after
+
+
+def test_runtime_crash_is_reported_truthfully(proof):
+    """The runtime is SIGKILLed while a worker runs, then restarted. The keeper runs the runtime directly as its
+    own child (Orca's bundled node with orcad-server.js), bypassing the `orca serve` launcher, which only
+    re-spawns the runtime and forwards signals. The crash therefore covers the runtime, not the launcher."""
+    beat, pf = proof.tmp / "heartbeat", proof.pidfile("crash")
+    res = proof.start(proof.job({"files": {"bundle/a.txt": "a"}, "heartbeat": str(beat), "pidfile": str(pf),
+                                 "finish": "hang"}, name="crash"))
+    run, d = res["run"], res["dispatch"]
+    wait_until(lambda: beat.exists(), 60)
+    before = proof.show(d).get("result")
+    runtime_before = runtime.runtime_pid(proof.root)
+    keeper_child = runtime.keeper(proof.root)["serve"]
+    killed = runtime.crash_serve(proof.root)  # the keeper SIGKILLs the runtime, its own child, through the handle
+    t_kill = time.time()
+    assert killed["asked"] == "crash" and [s[0] for s in killed["signals"]] == ["SIGKILL"], killed
+    assert killed["returncode"] == -signal.SIGKILL and killed["serve"] == keeper_child == runtime_before, killed
+    assert wait_until(lambda: not runtime.alive(runtime_before), 10)  # the old runtime is gone before restart
+    time.sleep(3)
+    beat_during = beat.stat().st_mtime > t_kill + 1
+    runtime.start_serve(proof.root)
+    verify = runtime.verify(proof.root)  # the restarted runtime is proven isolated before anything else runs
+    t_up = time.time()
+    shows = []
+    for _ in range(10):
+        shows.append(proof.show(d).get("result"))
+        time.sleep(2)
+    beat_after = beat.stat().st_mtime > t_up + 5
+    collected = proof.collect(run)
+    resume_rc, resume = proof.resume(run)
+    proof.record("runtime_crash", {"crashed_serve": killed, "runtime_pid_before": runtime_before,
+                                   "runtime_alive_after_crash": runtime.alive(runtime_before or 0), "before": before, "after": shows,
+                                   "heartbeat_while_down": beat_during, "heartbeat_after_restart": beat_after,
+                                   "collect": collected, "attempt": proof.attempt(run), "run": proof.run_row(run),
+                                   "resume": [resume_rc, resume], "isolation_after_restart": verify})
+    final = shows[-1] or {}
+    assert beat_during and beat_after  # the worker kept running through the crash and after the restart
+    assert final.get("liveness") == "unverifiable", final  # the new runtime cannot vouch for it, and says so
+    assert collected["result"] == "uncertain" and resume_rc == 3, (collected, resume)
+
+
+def test_cli_killed_between_start_and_reply_recovers_by_dispatch(proof):
+    t0 = time.time()
+    held = proof.root / "logs" / "start-reply-held"
+    held.unlink(missing_ok=True)
+    proof.faults(hold_start_reply=60)
+    p = proof.mc_popen("orca", "start", str(proof.job({"files": {"bundle/s.txt": "ok"}}, name="clikill")))
+    assert wait_until(held.exists, 90)
+    p.send_signal(signal.SIGKILL)  # our own unreaped child (MalaClaw), between the start request and its reply
+    p.wait()
+    proof.faults()
+    with proof._db() as c:
+        run = c.execute("SELECT run_id FROM attempts ORDER BY reserved_at DESC LIMIT 1").fetchone()[0]
+    phase = proof.attempt(run)["phase"]
+    first = proof.collect(run)
+    h = proof.handle(run)
+    proof.dispatches.append(h.get("dispatch_id"))
+    wait_until(lambda: h.get("dispatch_id") and (proof.show(h["dispatch_id"]).get("result") or {}).get("state")
+               == "succeeded", 60)
+    done = proof.collect(run)
+    starts = [c for c in proof.orca_calls(t0) if c["args"][1] == "worker-start"]
+    proof.record("cli_killed", {"phase_after_kill": phase, "collect_reconciles": first, "handle": h,
+                                "worker_starts": len(starts), "task_dispatches": proof.task_dispatches(h["task_id"]),
+                                "collect": done})
+    assert phase == "starting" and h.get("dispatch_id")
+    assert len(starts) == 1 and len(proof.task_dispatches(h["task_id"])) == 1
+    assert "completed" in (first.get("result"), done.get("result"), done.get("outcome"))
+
+
+def test_usage_limit_exit_without_report(proof):
+    counter = proof.tmp / "counter"
+    scenario = {"counter": str(counter), "turns": [{"files": {"bundle/a.txt": "a"}, "finish": "quota"},
+                                                   {"files": {"bundle/s.txt": "ok"}, "finish": "done"}]}
+    res = proof.start(proof.job(scenario, name="quota"))
+    run, first = res["run"], res["dispatch"]
+    wait_until(lambda: counter.exists(), 60)
+    time.sleep(10)
+    show = proof.show(first).get("result")
+    full = proof.show(first, full=True).get("result")
+    rc_read, read, _ = runtime.orca(proof.root, "orchestration", "worker-read", "--dispatch", first)
+    collected = proof.collect(run)
+    record = {"show": show, "full_dispatch": (full or {}).get("dispatch"), "worker_read": read,
+              "collect": collected, "run": proof.run_row(run), "artifacts": proof.artifacts(run)}
+    rc, again = proof.resume(run, agent="codex") if collected.get("result") == "provider_quota" else (None, None)
+    if again and isinstance(again, dict) and again.get("dispatch"):
+        second = again["dispatch"]
+        wait_until(lambda: (proof.show(second).get("result") or {}).get("state") == "succeeded", 60)
+        record.update(resume=again, second_dispatch=proof.show(second, full=True)["result"]["dispatch"],
+                      handle=proof.handle(run), attempts=proof.attempts(run), collect_second=proof.collect(run),
+                      usage=proof.usage(run))
+    proof.record("usage_limit", record)
+    assert collected["result"] in ("provider_quota", "uncertain"), collected

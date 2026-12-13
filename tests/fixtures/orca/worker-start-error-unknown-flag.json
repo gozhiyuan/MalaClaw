@@ -1,0 +1,46 @@
+{
+ "ok": false,
+ "error": {
+  "code": "invalid_argument",
+  "message": "Unknown flag --bogus for command: orchestration worker-start",
+  "data": {
+   "validFlags": [
+    "agent",
+    "base-branch",
+    "comment",
+    "deps",
+    "display-name",
+    "effort",
+    "environment",
+    "for",
+    "from",
+    "full",
+    "help",
+    "item",
+    "json",
+    "keep-open",
+    "model",
+    "name",
+    "on",
+    "pairing-code",
+    "parent",
+    "repo",
+    "retry-of",
+    "retry-request",
+    "run",
+    "setup",
+    "spec",
+    "spec-file",
+    "task",
+    "task-title",
+    "terminal",
+    "timeout-ms",
+    "worktree"
+   ],
+   "suggestions": [],
+   "nextSteps": [
+    "Valid flags: --agent, --base-branch, --comment, --deps, --display-name, --effort, --environment, --for, --from, --full, --help, --item, --json, --keep-open, --model, --name, --on, --pairing-code, --parent, --repo, --retry-of, --retry-request, --run, --setup, --spec, --spec-file, --task, --task-title, --terminal, --timeout-ms, --worktree"
+   ]
+  }
+ }
+}

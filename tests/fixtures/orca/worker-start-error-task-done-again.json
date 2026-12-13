@@ -1,0 +1,32 @@
+{
+ "ok": false,
+ "error": {
+  "code": "task_not_startable",
+  "message": "Task task_000001 is completed; only a ready Task can start. Orchestration mutation request ID: 00000000-0000-4000-8000-000000000001.",
+  "data": {
+   "taskId": "task_000001",
+   "status": "completed",
+   "unmetDependencies": [],
+   "nextSteps": [
+    "A completed Task cannot be dispatched; create a new Task or use worker-start --retry-of for a failed attempt."
+   ],
+   "orchestrationRequestId": "00000000-0000-4000-8000-000000000001",
+   "originalCommand": [
+    "orca",
+    "orchestration",
+    "worker-start",
+    "--task",
+    "task_000001",
+    "--worktree",
+    "path:/tmp/orca-proof/repo",
+    "--agent",
+    "claude",
+    "--run",
+    "run_000001",
+    "--from",
+    "term_000001",
+    "--json"
+   ]
+  }
+ }
+}

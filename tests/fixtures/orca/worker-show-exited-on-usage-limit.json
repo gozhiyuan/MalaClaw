@@ -1,0 +1,19 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_000001",
+  "taskId": "task_000001",
+  "runId": "run_000001",
+  "state": "failed",
+  "stage": "process_exited",
+  "liveness": "exited",
+  "terminal": "term_000001",
+  "terminalState": "reclaimable",
+  "workspace": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+  "attention": [
+   "failure"
+  ],
+  "lastError": "The worker's agent exited",
+  "next": "orca orchestration worker-release --dispatch ctx_000001"
+ }
+}

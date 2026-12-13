@@ -1,0 +1,33 @@
+{
+ "ok": false,
+ "error": {
+  "code": "task_not_startable",
+  "message": "Task task_000001 cannot retry from Dispatch ctx_doesnotexist. Orchestration mutation request ID: 00000000-0000-4000-8000-000000000001.",
+  "data": {
+   "taskId": "task_000001",
+   "status": "completed",
+   "unmetDependencies": [],
+   "retryOf": "ctx_doesnotexist",
+   "nextSteps": [
+    "--retry-of must name the latest settled Dispatch of a failed or blocked Task; check orca orchestration dispatch-show --task task_000001 --json and orca orchestration worker-show --dispatch ctx_doesnotexist --json."
+   ],
+   "orchestrationRequestId": "00000000-0000-4000-8000-000000000001",
+   "originalCommand": [
+    "orca",
+    "orchestration",
+    "worker-start",
+    "--task",
+    "task_000001",
+    "--retry-of",
+    "ctx_doesnotexist",
+    "--agent",
+    "claude",
+    "--run",
+    "run_000001",
+    "--from",
+    "term_000001",
+    "--json"
+   ]
+  }
+ }
+}

@@ -23,7 +23,8 @@ from malaclaw.store import Store
 from test_accept import GATE, engine_dir, pinned_validators
 
 ORCA_RUN = "run_fake01"
-RECEIPT = Path(__file__).parent / "fixtures" / "orca" / "worker-show-orca-continues.json"
+FIXTURES = Path(__file__).parent / "fixtures" / "orca"
+RECEIPT = FIXTURES / "worker-show-orca-continues.json"
 
 
 class Env:
@@ -122,6 +123,22 @@ def test_worker_cap_refuses_before_anything_is_created(env):
         env.start(cap=3)
     assert env.store.list_runs() == []
     assert env.calls("task-create") == [] and env.calls("worker-start") == []
+
+
+def test_worker_cap_counts_every_run_even_from_a_terminal_bound_to_one(env, monkeypatch):
+    # Inside an Orca terminal, worker-list without --run only lists that terminal's Run.
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_coordinator")
+    env.script(active_extra=3, bound_run=ORCA_RUN)
+    with pytest.raises(Refused, match="cap of 3"):
+        env.start(cap=3)
+    assert env.calls("task-create") == [] and env.calls("worker-start") == []
+
+
+def test_worker_cap_check_refuses_a_count_scoped_to_one_run(env):
+    env.script(scope="bound")
+    with pytest.raises(Refused, match="cannot check the worker cap: incomplete inventory"):
+        env.start()
+    assert env.store.list_runs() == [] and env.calls("task-create") == []
 
 
 def test_lost_reply_adopts_the_single_new_dispatch_from_a_paged_inventory(env):
@@ -275,6 +292,95 @@ def test_orca_continues_is_neutralised_from_a_recorded_receipt(env):
     assert env.store.usage_for_run(run)["invocations"]["value"] == 1
     live = [w for w in env.state()["dispatches"] if w["terminalState"] == "active"]
     assert live == [] and len(env.fresh_starts()) == 1
+
+
+def test_usage_limit_seen_only_on_the_terminal_blocks_from_recorded_receipts(env):
+    # Recorded from Orca: the agent exited on a provider limit; Orca says only "The worker's agent exited",
+    # and the limit message is on the worker's terminal.
+    res = env.start()
+    run, d = res["run"], res["dispatch"]
+    env.script(show={d: str(FIXTURES / "worker-show-exited-on-usage-limit.json")},
+               read={d: str(FIXTURES / "worker-read-usage-limit-tail.json")})
+    assert env.collect(run) == {"result": "provider_quota"}
+    r = env.store.get_run(run)
+    assert (r["exec_status"], r["reason"]) == ("blocked", "provider_quota")
+    assert artifacts.latest(env.store, run, ("partial",)) is not None
+
+
+def test_failed_worker_without_a_limit_message_stays_failed(env):
+    res = env.start()
+    env.script(tail={res["dispatch"]: ["Working...", "We fixed the 429 quota handling", "Error: tests failed"]})
+    fake_orca.report(env.state_path, res["dispatch"], state_="failed", lastFailure="The worker's agent exited")
+    assert env.collect(res["run"]) == {"result": "failed"}
+    assert env.store.get_run(res["run"])["reason"] == "worker_failed"
+
+
+LIMIT_LINE = "Claude usage limit reached. Your limit will reset at 3pm (UTC)."
+
+
+def _failed_with_tail(env, tail):
+    res = env.start()
+    env.script(tail={res["dispatch"]: tail})
+    fake_orca.report(env.state_path, res["dispatch"], state_="failed", lastFailure="The worker's agent exited")
+    return env.collect(res["run"])
+
+
+def test_limit_message_quoted_by_the_worker_is_an_ordinary_failure(env):
+    assert _failed_with_tail(env, ["Reproduced the bug report:", f'"{LIMIT_LINE}"', "Tests failed."]) \
+        == {"result": "failed"}
+
+
+def test_negated_limit_message_is_an_ordinary_failure(env):
+    assert _failed_with_tail(env, [f"Not a provider problem: {LIMIT_LINE}", "Exiting."]) == {"result": "failed"}
+
+
+def test_limit_message_in_assertion_output_is_an_ordinary_failure(env):
+    assert _failed_with_tail(env, [f"E       AssertionError: {LIMIT_LINE}", "1 failed in 0.1s"]) \
+        == {"result": "failed"}
+
+
+def test_complete_limit_line_with_terminal_escapes_blocks(env):
+    assert _failed_with_tail(env, ["Working...", f"\x1b[31m{LIMIT_LINE}\x1b[0m  ", "$ "]) \
+        == {"result": "provider_quota"}
+
+
+def test_limit_message_scrolled_out_of_the_last_lines_does_not_count(env):
+    res = env.start()
+    tail = [LIMIT_LINE] + [f"line {i}" for i in range(orca_backend.TAIL_LINES)]
+    env.script(tail={res["dispatch"]: tail})
+    fake_orca.report(env.state_path, res["dispatch"], state_="failed", lastFailure="The worker's agent exited")
+    assert env.collect(res["run"]) == {"result": "failed"}
+
+
+def test_limit_text_on_the_terminal_of_a_lost_worker_does_not_end_the_attempt(env):
+    res = env.start()
+    d = res["dispatch"]
+    env.script(tail={d: [LIMIT_LINE]})
+    fake_orca.update(env.state_path, lambda s: next(x for x in s["dispatches"] if x["dispatchId"] == d).update(
+        liveness="unverifiable"))
+    assert env.collect(res["run"]) == {"result": "uncertain"}
+    assert env.calls("worker-read") == [] and env.calls("worker-stop") == []
+
+
+def test_abandoned_dispatch_whose_process_lives_is_uncertain_not_failed(env):
+    # Recorded from Orca: worker-abandon retains the process, and worker-show keeps reporting it live.
+    res = env.start()
+    run, d = res["run"], res["dispatch"]
+    env.script(show={d: str(FIXTURES / "worker-show-abandoned-live.json")})
+    assert env.collect(run) == {"result": "uncertain"}
+    a, r = env.attempt(run), env.store.get_run(run)
+    assert a["phase"] == "uncertain" and r["reason"] == "worker_uncertain"
+    assert artifacts.latest(env.store, run, ("complete",)) is None
+    with pytest.raises(jobs.AlreadyActive):
+        env.resume(run, agent="codex")
+
+
+def test_recorded_start_errors_are_all_known_pre_dispatch_codes():
+    receipts = sorted(FIXTURES.glob("worker-start-error-*.json"))
+    assert receipts
+    for p in receipts:
+        err = json.loads(p.read_text())["error"]
+        assert err["code"] in orca_backend.PRE_DISPATCH_CODES, p.name
 
 
 def test_stop_unknown_makes_the_attempt_uncertain(env):
@@ -439,6 +545,22 @@ def test_refused_start_can_be_resumed_as_a_fresh_start_of_the_same_task(env):
     assert "--retry-of" not in env.calls("worker-start")[-1] and len(env.calls("task-create")) == 1
 
 
+@pytest.mark.parametrize("code", sorted(orca_backend.PRE_DISPATCH_CODES))
+def test_each_pre_dispatch_error_is_a_refusal_not_an_uncertain_start(env, code):
+    env.script(start="refuse", refuse_code=code)
+    res = env.start()
+    assert env.store.get_run(res["run"])["reason"] == "spawn_refused"
+    assert env.attempt(res["run"])["dispatch"] == "known_not_dispatched"
+    assert env.state()["dispatches"] == [] and len(env.calls("worker-start")) == 1
+
+
+def test_unknown_start_error_is_reconciled_rather_than_refused(env):
+    env.script(start="refuse", refuse_code="worker_cap_reached")  # not a code Orca returns
+    res = env.start()
+    assert res["result"] == "uncertain"
+    assert env.store.get_run(res["run"])["reason"] == "dispatch_uncertain"
+
+
 def test_start_error_after_dispatch_goes_to_reconciliation(env):
     env.script(start="error_after_dispatch")
     res = env.start()
@@ -480,7 +602,7 @@ def test_reservation_left_by_a_crash_after_task_create_is_picked_up(env):
         brief = stage / "brief.md"
         brief.write_text(orca_backend.render_brief(spec, stage))
         h.task_id = self.cli.call("task-create", "--spec-file", str(brief), "--task-title", spec.job_type,
-                                  "--run", ORCA_RUN)["task"]["id"]
+                                  "--run", ORCA_RUN)["taskId"]
         self._save(h, sup_start="no longer running")  # the starting command is gone
         return h
 

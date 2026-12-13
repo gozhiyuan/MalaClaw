@@ -1,0 +1,26 @@
+{
+ "ok": false,
+ "error": {
+  "code": "consumer_fenced",
+  "message": "This caller coordinates Run run_000001, not run_doesnotexist. Orchestration mutation request ID: 00000000-0000-4000-8000-000000000001.",
+  "data": {
+   "orchestrationRequestId": "00000000-0000-4000-8000-000000000001",
+   "originalCommand": [
+    "orca",
+    "orchestration",
+    "worker-start",
+    "--task",
+    "task_000001",
+    "--worktree",
+    "path:/tmp/orca-proof/repo",
+    "--agent",
+    "claude",
+    "--run",
+    "run_doesnotexist",
+    "--from",
+    "term_000001",
+    "--json"
+   ]
+  }
+ }
+}

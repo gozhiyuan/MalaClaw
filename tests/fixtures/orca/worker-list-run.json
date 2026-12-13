@@ -1,0 +1,35 @@
+{
+ "ok": true,
+ "result": {
+  "workers": [
+   {
+    "dispatchId": "ctx_000001",
+    "taskId": "task_000001",
+    "state": "start_unknown",
+    "outcome": "in_progress",
+    "liveness": "unverifiable",
+    "terminal": "term_000001",
+    "terminalState": "active",
+    "workspace": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+    "host": "local",
+    "attention": [
+     "unverifiable"
+    ]
+   },
+   {
+    "dispatchId": "ctx_000002",
+    "taskId": "task_000001",
+    "state": "stopped",
+    "liveness": "exited",
+    "terminal": "term_000002",
+    "terminalState": "released",
+    "workspace": "00000000-0000-4000-8000-000000000001::/tmp/orca-proof/repo",
+    "host": "local"
+   }
+  ],
+  "scope": {
+   "run": "run_000001",
+   "source": "flag"
+  }
+ }
+}

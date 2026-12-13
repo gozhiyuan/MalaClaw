@@ -70,6 +70,17 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   dispatch and fences it, so later output from it is refused.
 - The wall limit is soft: `collect` stops a dispatch past its deadline when it runs. Usage is one known
   invocation with unknown tokens; budgets stay native-only.
+- `cancel` and the soft deadline stop the dispatch with `worker-stop`. Orca ends the agent and its direct
+  children; processes the agent detached (backgrounded, `nohup`, `setsid`) can keep running. The fence refuses
+  later publication under the ended attempt's identity, but it does not stop such a survivor from writing
+  through the stage path (see the fallback note below). After `worker_done`, Orca keeps the agent idle until it releases the
+  terminal on its own (about two minutes); a resume waits for that.
+- A usage limit is also recognised from the provider's message in the last lines of the worker's terminal,
+  because Orca itself records only that the agent exited.
+- An abandoned dispatch whose process Orca still reports live is `uncertain`, not `failed`.
+- The worker cap counts active Orca workers across every Run on the machine, even when `malaclaw` runs inside
+  an Orca terminal (where `worker-list` would otherwise list only that terminal's Run); if Orca reports a
+  narrower scope, the start is refused.
 - `accept()` checks the guard manifest, required outputs and the contract validators, then publishes with the
   attempt's fence. Validator exit codes map 0 pass, 1 fail, 2 invalid, 3 blocked, 4 error; anything else,
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
@@ -96,7 +107,9 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 - A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
   re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.
   The previous contents move aside to `<stage>.prev-<attempt>` (recorded as that attempt's workdir) and stay
-  until you delete them.
+  until you delete them. A process the previous worker detached can still write through the stage path once
+  the resume has recreated it, and those files are then accepted as the new attempt's output: the fence does
+  not cover that. Check that no detached process of an ended attempt survives before resuming.
 - A resume never sends a fresh `worker-start` for an attempt that may have dispatched. Without a confirmed
   dispatch, it starts the Task afresh only when the previous attempt provably never sent `worker-start`
   (refused, lost before the start, preparation failed, or cancelled while reserved). An attempt that reached
@@ -106,4 +119,24 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 - Do not downgrade MalaClaw while Orca attempts are live (`malaclaw orca pending` lists them). Older versions
   do not know `attempts.backend`: their `reconcile` would treat an Orca attempt as a native worker.
 
-Tests set `MALACLAW_FORBID_REAL_ORCA=1` and run against a fake `orca` CLI.
+Tests set `MALACLAW_FORBID_REAL_ORCA=1` and run against a fake `orca` CLI. `tests/isolated_orca/` holds
+opt-in proofs against a real `orca serve` started in its own temporary profile, with scripted fake agents
+(no provider calls). They are skipped unless `MALACLAW_ISOLATED_ORCA` names a runtime directory:
+
+```bash
+export MALACLAW_ISOLATED_ORCA=$(uv run python tests/isolated_orca/runtime.py up)
+uv run pytest -q tests/isolated_orca
+uv run python tests/isolated_orca/runtime.py down "$MALACLAW_ISOLATED_ORCA"
+```
+
+The harness signals only processes it started itself, through their `Popen` handles. A keeper process owns the
+runtime. After the first start, the keeper runs the runtime directly with Orca's bundled Node, bypassing the
+`orca serve` launcher (which only re-spawns the runtime and forwards signals), so the crash proof covers the
+runtime but not the launcher. Every Orca call first checks that the runtime and its keeper are still the ones
+bound at launch, then carries Orca's runtime-source stamp (installation id and runtime id) so that any other
+runtime refuses it; remote routing variables are stripped. MalaClaw and the fake agents reach Orca only through
+a wrapper that also allows only the local argument forms they use. The fake agent exits when one of its lease
+files is deleted, after a 300 s bound, or when its parent dies; the sleepers it starts are detached and exit only
+when their lease is deleted or after the same bound, not when their parent dies. `down` stops workers and terminals
+through Orca, deletes the leases and waits. If any process still refers to the directory, or the process table
+cannot be read completely, `down` keeps the directory and reports what is left; it never kills anything.
