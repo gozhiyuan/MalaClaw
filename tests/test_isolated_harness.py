@@ -345,6 +345,28 @@ def test_bind_refuses_a_runtime_outside_the_keepers_child(tmp_path, no_ci, monke
     assert not runtime.serve_running(root)
 
 
+def test_a_keeper_row_that_is_missing_at_first_is_waited_for(tmp_path, no_ci, monkeypatch):
+    # Right after the keeper starts, ps may not list it yet; while it is alive that is retried, not a failure.
+    monkeypatch.setattr(runtime, "ORCA_CLI", str(_stub_cli(tmp_path)))
+    root = _new_root(tmp_path)
+    runtime.scaffold(root)
+    real, missed = runtime._proc_id, []
+
+    def late_row(pid):
+        keeper = runtime.KEEPERS.get(str(root))
+        if keeper is not None and pid == keeper.pid and len(missed) < 3:
+            missed.append(pid)
+            return None
+        return real(pid)
+    monkeypatch.setattr(runtime, "_proc_id", late_row)
+    try:
+        assert runtime.start_serve(root, timeout=30) == runtime.keeper(root)["serve"]
+        assert len(missed) == 3
+    finally:
+        if runtime.serve_running(root):
+            runtime.stop_serve(root, timeout=30)
+
+
 def test_the_direct_launcher_runs_the_installed_runtime_itself(scaffolded):
     with pytest.raises(runtime.IsolationError, match="no installed runtime"):
         runtime.launch_command(scaffolded, "direct", 1234)

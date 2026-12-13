@@ -9,7 +9,7 @@ stand in for output a caller must not trust. The report lists every written file
 digest; `extra_file`, `drop_file`, `tamper` and `bad_digest` make the folder disagree with it. render selects
 xelatex, then tectonic, on PATH: none gives an HTML-only pass with delivery partial, and tectonic without a
 populated TECTONIC_CACHE_DIR is blocked (exit 3), unless the plan sets an exit. `delivery` overrides it
-(null leaves it out)."""
+(null leaves it out). Reports are written with mode 0600, as the contract requires."""
 import hashlib
 import json
 import os
@@ -85,10 +85,16 @@ if out and code != 2 and (status == "pass" or plan.get("leave_output")):
         if plan.get("bad_digest"):
             agg.update(b"x")
         data["directory_digests"] = [{"name": "out_dir", "path": ".", "sha256": agg.hexdigest()}]
+
+def write_report(text: str) -> None:
+    fd = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # regardless of the umask
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
 if plan.get("report", "ok") == "ok":
-    with open(report, "w") as f:
-        json.dump(data, f)
+    write_report(json.dumps(data))
 elif plan["report"] == "malformed":
-    with open(report, "w") as f:
-        f.write("{not json")
+    write_report("{not json")
 sys.exit(code)

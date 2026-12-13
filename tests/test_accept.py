@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -67,12 +69,20 @@ def test_deliverable_gate_exit_codes(out, monkeypatch, code, outcome):
     ({"exit": 7, "status": "error"}, "unknown exit code 7"),
     ({"exit": 0, "status": "fail"}, "does not match"),           # status disagrees with the exit code
     ({"exit": 1, "status": "pass"}, "does not match"),
+    ({"exit": 2, "report": "missing"}, "no report written"),     # e.g. a refused report path
+    ({"exit": 2, "status": "pass"}, "does not match"),
     ({"operation": "mrmaliang.validate-claims"}, "does not match"),
 ])
 def test_unusable_results_are_errors_never_passes(out, monkeypatch, plan, problem):
     result, results = run(out, monkeypatch, {"validate-bundle": plan}, GATE)
     assert result == "error"
     assert any(problem in p for p in results[0].problems), results[0].problems
+
+
+def test_a_mode_0600_report_is_read(out, monkeypatch):
+    result, _ = run(out, monkeypatch, {}, GATE)
+    report = out.parent / "reports" / "mrmaliang.validate-bundle.json"
+    assert result == "completed" and report.stat().st_mode & 0o777 == 0o600
 
 
 def test_timeout_is_an_error(out, monkeypatch):
@@ -430,6 +440,10 @@ def test_a_report_only_producer_does_not_hold_back_completion(out, monkeypatch, 
     assert result == "completed" and results[0].delivery == delivery
 
 
+def test_a_report_only_producer_that_does_not_pass_stops_the_run(out, monkeypatch):
+    result, results = run(out, monkeypatch, {"doctor": {"exit": 1}}, DOCTOR, GATE)
+    assert result == "rejected" and len(results) == 1  # the gate never ran
+
 
 def test_a_producer_report_without_delivery_is_a_schema_error(out, monkeypatch):
     # The pinned schema requires delivery on every producer report, so the delivery rule only sees valid ones.
@@ -466,6 +480,64 @@ def test_without_waitid_or_ps_the_validator_is_an_error_not_an_exit(out, monkeyp
     assert any("`ps` could not be run" in p and "before Python 3.13" in p for p in results[0].problems), \
         results[0].problems
     assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
+
+
+def _fake_ps(tmp_path, monkeypatch, fake_bin, code, stdout):
+    ps_dir = tmp_path / "ps bin"
+    ps_dir.mkdir()
+    (ps_dir / "ps").write_text(f"#!/bin/sh\nprintf '{stdout}'\nexit {code}\n")
+    (ps_dir / "ps").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{ps_dir}")
+
+
+@pytest.mark.parametrize("code, stdout", [
+    (1, ""), (0, ""), (0, "no state here"),
+    (0, "Zqx"),       # a zombie letter followed by characters that are not flags
+    (0, "hello"),     # one word, but not a state
+    (0, "Ss Ss"),     # two states
+])
+def test_without_waitid_a_ps_without_a_usable_state_is_an_error_not_an_exit(out, monkeypatch, fake_bin, tmp_path,
+                                                                            code, stdout):
+    # `ps` exiting 1 ("no such process") or printing anything but one state must never count as exited or running.
+    monkeypatch.delattr(os, "waitid", raising=False)
+    _fake_ps(tmp_path, monkeypatch, fake_bin, code, stdout)
+    result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
+    assert result == "error" and results[0].exit_code is None
+    assert any("`ps` gave no usable state" in p and f"exit {code}" in p for p in results[0].problems), \
+        results[0].problems
+    assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
+
+
+@pytest.mark.parametrize("stat, exited", [
+    ("Ss", False), ("R+", False), ("S<s", False), ("SN", False), ("Sl", False), ("D", False), ("I", False),
+    ("U", False), ("T", False), ("t", False), ("Z", True), ("Z+", True), ("Zs", True),
+])
+def test_ps_states_parse_as_running_or_zombie(monkeypatch, stat, exited):
+    from malaclaw import accept as accept_mod
+
+    done = subprocess.CompletedProcess([], 0, f"{stat}\n".encode(), b"")
+    monkeypatch.setattr(accept_mod.subprocess, "run", lambda *a, **k: done)
+    assert accept_mod._ps_exited(12345) is exited
+
+
+def test_without_waitid_undecodable_ps_output_is_an_error_and_the_validator_is_reaped(out, monkeypatch, fake_bin,
+                                                                                    tmp_path):
+    monkeypatch.delattr(os, "waitid", raising=False)
+    _fake_ps(tmp_path, monkeypatch, fake_bin, 0, "\\377\\376Z")
+    started = []
+
+    class Recording(subprocess.Popen):
+        def __init__(self, argv, *a, **k):
+            super().__init__(argv, *a, **k)
+            if Path(argv[0]).name == "mrmaliang":
+                started.append(self)
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
+    assert result == "error" and results[0].exit_code is None
+    assert any("`ps` printed undecodable output" in p for p in results[0].problems), results[0].problems
+    assert len(started) == 1 and started[0].returncode == -signal.SIGKILL  # stopped and waited for
+    with pytest.raises(ProcessLookupError):  # reaped: the pid no longer exists, not even as a zombie
+        os.kill(started[0].pid, 0)
 
 # -- producer output must match its report byte for byte -----------------------------------------------
 
