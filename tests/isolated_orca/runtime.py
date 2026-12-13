@@ -441,7 +441,7 @@ def bind(root: Path) -> dict:
     if not same:
         raise IsolationError("the runtime file changed while it was being bound")
     binding = {"identity": ident, "serve_pid": k["serve"], "keeper_pid": k["keeper"],
-               "keeper_start": launch["keeper_start"], "keeper_command": launch["keeper_command"],
+               "keeper_start": launch["keeper_start"], "keeper_argv": launch["keeper_argv"],
                "pin_sha256": _write_pin(root, raw),
                "bound_at": time.time(), "source": {"sourceId": installation, "incarnation": rid}}
     _save_meta(root, binding=binding)
@@ -476,10 +476,16 @@ def check_identity(root: Path) -> dict:
 
 # -- the serve keeper: the only thing that ever signals serve, through its Popen handle ---------------
 
-def _is_keeper_command(root: Path, command: str) -> bool:
-    """Whether `command` (ps output: argv joined by single spaces) runs this file's `keep` for this root. Compared
-    as a whole string, so spaces inside the paths are kept."""
-    return command.endswith(f"{HERE / 'runtime.py'} keep {_root(root)}")
+def _keeper_argv(root: Path) -> list[str]:
+    return [sys.executable, str(HERE / "runtime.py"), "keep", str(_root(root))]
+
+
+def _is_keeper_command(root: Path, command: str, argv: list[str] | None = None) -> bool:
+    """Whether `command` (ps output: argv joined by single spaces) runs the keeper's arguments: everything after
+    the interpreter, compared as one string so spaces inside the paths are kept. The interpreter itself is not
+    compared, since a Python launcher may re-exec it under another path after the child was opened."""
+    tail = " ".join((argv or _keeper_argv(root))[1:])
+    return command == tail or command.endswith(" " + tail)
 
 
 def _keeper_problem(root: Path, b: dict) -> str | None:
@@ -487,8 +493,7 @@ def _keeper_problem(root: Path, b: dict) -> str | None:
     kid = _proc_id(b["keeper_pid"])
     if kid is None:
         return f"the bound keeper {b['keeper_pid']} is gone; nothing may call or stop the runtime"
-    if (kid[1] != b.get("keeper_start") or kid[2] != b.get("keeper_command")
-            or not _is_keeper_command(root, kid[2])):
+    if kid[1] != b.get("keeper_start") or not _is_keeper_command(root, kid[2], b.get("keeper_argv")):
         return f"pid {b['keeper_pid']} is no longer the bound keeper"
     sid = _proc_id(b["serve_pid"])
     if sid is None or sid[0] != b["keeper_pid"]:
@@ -609,15 +614,16 @@ def start_serve(root: Path, timeout: float = 120, launcher: str | None = None) -
     launcher = launcher or ("direct" if _artifacts(root) else "orca-serve")
     _save_meta(root, port=port, launcher=launcher)
     klog = open(root / "logs" / "keeper.log", "a")
-    kp = subprocess.Popen([sys.executable, str(HERE / "runtime.py"), "keep", str(root)], env=clean_env(root),
+    argv = _keeper_argv(root)
+    kp = subprocess.Popen(argv, env=clean_env(root),
                           stdout=klog, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=root,
                           start_new_session=True)
     KEEPERS[str(root)] = kp
     kid = _proc_id(kp.pid)  # our own unreaped child: its pid cannot have been reused
-    if kid is None or not _is_keeper_command(root, kid[2]):
+    if kid is None or not _is_keeper_command(root, kid[2], argv):
         raise IsolationError(f"the keeper exited at once or runs something else ({kid}); see logs/keeper.log")
-    # The exact command line of the child we opened, recorded whole (spaces in paths included).
-    _save_meta(root, keeper_launch={"keeper_pid": kp.pid, "keeper_start": kid[1], "keeper_command": kid[2]})
+    # The argv list of the child we opened, kept as a list so spaces inside paths survive.
+    _save_meta(root, keeper_launch={"keeper_pid": kp.pid, "keeper_start": kid[1], "keeper_argv": argv})
     deadline = time.time() + timeout
     while time.time() < deadline:
         k = keeper(root)

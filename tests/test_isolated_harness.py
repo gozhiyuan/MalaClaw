@@ -904,7 +904,7 @@ def test_a_keeper_under_a_directory_with_spaces_starts_binds_and_is_torn_down(tm
     runtime.start_serve(root, timeout=30)
     try:
         b = runtime.check_identity(root)
-        assert b["keeper_command"].endswith(f"runtime.py keep {root}") and " " in str(root)
+        assert b["keeper_argv"][-2:] == ["keep", str(root)] and " " in str(root)
         rc, _data, err = runtime.orca(root, "orchestration", "worker-list", "--environment", "local")
         assert rc == 0, err
     finally:
@@ -914,9 +914,10 @@ def test_a_keeper_under_a_directory_with_spaces_starts_binds_and_is_torn_down(tm
     assert not root.exists()
 
 
-def test_a_keeper_whose_command_line_changed_is_refused(stub_runtime):
+def test_a_keeper_whose_arguments_differ_from_the_bound_ones_is_refused(stub_runtime):
     b = runtime.meta(stub_runtime)["binding"]
-    runtime._save_meta(stub_runtime, binding={**b, "keeper_command": b["keeper_command"] + "x"})
+    other = [*b["keeper_argv"][:-1], b["keeper_argv"][-1] + "x"]
+    runtime._save_meta(stub_runtime, binding={**b, "keeper_argv": other})
     with pytest.raises(runtime.IsolationError, match="no longer the bound keeper"):
         runtime.check_identity(stub_runtime)
     runtime._save_meta(stub_runtime, binding=b)
@@ -969,3 +970,14 @@ def test_a_launch_without_every_selector_is_refused_before_dispatch(stub_runtime
                        capture_output=True, text=True)
     assert p.returncode == 70 and f"missing {drop}" in p.stderr
     assert _calls(stub_runtime) == [] and _refused(stub_runtime) == []
+
+
+def test_the_keeper_is_matched_by_its_arguments_even_when_the_interpreter_path_changes(tmp_path, no_ci):
+    (tmp_path / "a b").mkdir()
+    root = _new_root(tmp_path / "a b")
+    runtime.scaffold(root)
+    argv = ["/venv/bin/python", f"{runtime.HERE}/runtime.py", "keep", str(root)]
+    tail = f"{runtime.HERE}/runtime.py keep {root}"
+    assert runtime._is_keeper_command(root, f"/framework/Python.app/Contents/MacOS/Python {tail}", argv)
+    assert not runtime._is_keeper_command(root, f"/venv/bin/python {tail}/other", argv)
+    assert not runtime._is_keeper_command(root, f"/venv/bin/python {runtime.HERE}/runtime.py keep {root}x", argv)
