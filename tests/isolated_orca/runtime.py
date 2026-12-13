@@ -205,7 +205,7 @@ def alive(pid: int) -> bool:
 
 def _proc_id(pid: int) -> tuple[int, str, str] | None:
     """(ppid, start time, command) of a live process, or None."""
-    p = subprocess.run(["ps", "-o", "ppid=,lstart=,command=", "-p", str(pid)], capture_output=True, text=True)
+    p = subprocess.run(["ps", "-ww", "-o", "ppid=,lstart=,command=", "-p", str(pid)], capture_output=True, text=True)
     parts = p.stdout.strip().split(None, 6)
     if p.returncode != 0 or len(parts) < 7 or not parts[0].isdigit() or not alive(pid):
         return None
@@ -248,6 +248,33 @@ def _write_pin(root: Path, raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+PIN_MAX_BYTES = 64 * 1024  # a runtime file is well under 1 KiB
+
+
+def _read_pin(root: Path) -> bytes:
+    """The pinned runtime file's bytes. The pin directory is opened without following links, the file relative to
+    it without following links and without blocking; it must be a regular file of at most PIN_MAX_BYTES."""
+    dfd = fd = -1
+    try:
+        dfd = os.open(root / PIN_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open("orca-runtime.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IsolationError("the pinned runtime file is not a regular file")
+        if st.st_size > PIN_MAX_BYTES:
+            raise IsolationError(f"the pinned runtime file is larger than {PIN_MAX_BYTES} bytes")
+        raw = os.read(fd, PIN_MAX_BYTES + 1)
+        if len(raw) > PIN_MAX_BYTES:
+            raise IsolationError(f"the pinned runtime file is larger than {PIN_MAX_BYTES} bytes")
+        return raw
+    except OSError as e:
+        raise IsolationError(f"the pinned runtime file cannot be read: {e}") from e
+    finally:
+        for d in (fd, dfd):
+            if d >= 0:
+                os.close(d)
+
+
 def pin(root: Path, env: dict) -> dict:
     """`env` that pins an Orca CLI call to the runtime `bind` verified. The CLI is pointed at pin/, which holds
     only the runtime file as it was verified, so it connects to that runtime's own endpoint (its unix socket or
@@ -260,14 +287,8 @@ def pin(root: Path, env: dict) -> dict:
     src, want = b.get("source"), b.get("pin_sha256")
     if not src or not want:
         raise IsolationError("the runtime was never bound and pinned; refusing an unpinned call")
-    f = root / PIN_DIR / "orca-runtime.json"
-    try:
-        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as fh:
-            raw = fh.read()
-    except OSError as e:
-        raise IsolationError(f"the pinned runtime file cannot be read: {e}") from e
-    if hashlib.sha256(raw).hexdigest() != want or (root / PIN_DIR).is_symlink():
+    raw = _read_pin(root)
+    if hashlib.sha256(raw).hexdigest() != want:
         raise IsolationError("the pinned runtime file changed since bind; refusing the call")
     out = {k: v for k, v in env.items() if k not in REDIRECT_ENV}
     out.update({"ORCA_USER_DATA_PATH": str(root / PIN_DIR), "ORCA_RUNTIME_SOURCE_PROFILE_PATH": str(root / PIN_DIR),
@@ -420,7 +441,8 @@ def bind(root: Path) -> dict:
     if not same:
         raise IsolationError("the runtime file changed while it was being bound")
     binding = {"identity": ident, "serve_pid": k["serve"], "keeper_pid": k["keeper"],
-               "keeper_start": launch["keeper_start"], "pin_sha256": _write_pin(root, raw),
+               "keeper_start": launch["keeper_start"], "keeper_command": launch["keeper_command"],
+               "pin_sha256": _write_pin(root, raw),
                "bound_at": time.time(), "source": {"sourceId": installation, "incarnation": rid}}
     _save_meta(root, binding=binding)
     return binding
@@ -455,8 +477,9 @@ def check_identity(root: Path) -> dict:
 # -- the serve keeper: the only thing that ever signals serve, through its Popen handle ---------------
 
 def _is_keeper_command(root: Path, command: str) -> bool:
-    words = command.split()
-    return len(words) >= 3 and words[-2:] == ["keep", str(_root(root))] and words[-3].endswith("runtime.py")
+    """Whether `command` (ps output: argv joined by single spaces) runs this file's `keep` for this root. Compared
+    as a whole string, so spaces inside the paths are kept."""
+    return command.endswith(f"{HERE / 'runtime.py'} keep {_root(root)}")
 
 
 def _keeper_problem(root: Path, b: dict) -> str | None:
@@ -464,7 +487,8 @@ def _keeper_problem(root: Path, b: dict) -> str | None:
     kid = _proc_id(b["keeper_pid"])
     if kid is None:
         return f"the bound keeper {b['keeper_pid']} is gone; nothing may call or stop the runtime"
-    if kid[1] != b.get("keeper_start") or not _is_keeper_command(root, kid[2]):
+    if (kid[1] != b.get("keeper_start") or kid[2] != b.get("keeper_command")
+            or not _is_keeper_command(root, kid[2])):
         return f"pid {b['keeper_pid']} is no longer the bound keeper"
     sid = _proc_id(b["serve_pid"])
     if sid is None or sid[0] != b["keeper_pid"]:
@@ -590,9 +614,10 @@ def start_serve(root: Path, timeout: float = 120, launcher: str | None = None) -
                           start_new_session=True)
     KEEPERS[str(root)] = kp
     kid = _proc_id(kp.pid)  # our own unreaped child: its pid cannot have been reused
-    if kid is None:
-        raise IsolationError("the keeper exited at once; see logs/keeper.log")
-    _save_meta(root, keeper_launch={"keeper_pid": kp.pid, "keeper_start": kid[1]})
+    if kid is None or not _is_keeper_command(root, kid[2]):
+        raise IsolationError(f"the keeper exited at once or runs something else ({kid}); see logs/keeper.log")
+    # The exact command line of the child we opened, recorded whole (spaces in paths included).
+    _save_meta(root, keeper_launch={"keeper_pid": kp.pid, "keeper_start": kid[1], "keeper_command": kid[2]})
     deadline = time.time() + timeout
     while time.time() < deadline:
         k = keeper(root)
@@ -788,6 +813,8 @@ ALLOWED_ARGS = {
     "send": {"--from": True, "--type": True, "--subject": True, "--body": True, "--task-id": True,
              "--dispatch-id": True, "--outcome": True},
 }
+# Selectors a launch must always carry (the adapter and the harness always send all four).
+REQUIRED_ARGS = {"worker-start": {"--task", "--worktree", "--agent", "--run"}}
 FIXED_VALUES = {"--environment": {"local"}, "--terminal-state": {"active"}, "--source": {"terminal"},
                 "--type": {"worker_done"}, "--outcome": {"succeeded", "failed"}, "--agent": set(AGENTS)}
 
@@ -820,6 +847,9 @@ def check_args(root: Path, args: list[str]) -> None:
         if flag == "--spec-file" and real not in Path(os.path.realpath(value)).parents:
             raise IsolationError(f"refusing --spec-file {value!r}: outside the runtime directory")
         i += 2
+    missing = sorted(REQUIRED_ARGS.get(args[1], set()) - seen)
+    if missing:
+        raise IsolationError(f"refusing an incomplete {args[1]}: missing {', '.join(missing)}")
 
 
 def wrapper_main(root: str, args: list[str]) -> int:

@@ -254,8 +254,8 @@ def test_up_refuses_a_mismatched_runtime_before_any_change(tmp_path, no_ci, monk
 
 def test_the_wrapper_refuses_a_mismatched_runtime(stub_runtime):
     _reach_another_runtime(stub_runtime)
-    p = subprocess.run([str(stub_runtime / "mcbin" / "orca"), "orchestration", "worker-start", "--task", "t"],
-                       capture_output=True, text=True, env={**os.environ, "CI": ""})
+    p = subprocess.run([str(stub_runtime / "mcbin" / "orca"), "orchestration", "worker-start",
+                        *_launch(stub_runtime)], capture_output=True, text=True, env={**os.environ, "CI": ""})
     assert p.returncode == 70 and "identity mismatch" in p.stderr
     assert _calls(stub_runtime) == []
 
@@ -660,6 +660,11 @@ def test_the_agent_also_leaves_when_the_tests_own_lease_is_deleted(fake, monkeyp
 
 # -- every mutating call is pinned to the bound runtime, and only allowed argument forms get through ----
 
+def _launch(root: Path) -> list[str]:
+    """A complete worker-start selector set, as the adapter sends it."""
+    return ["--task", "t", "--worktree", f"path:{root}/repo", "--agent", "claude", "--run", "run_000001"]
+
+
 def _refused(root: Path) -> list[dict]:
     p = root / "data" / "stub-refused.jsonl"
     return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
@@ -682,7 +687,7 @@ def test_a_runtime_that_takes_over_after_the_identity_check_refuses_the_call(stu
     rc, data, _err = runtime.orca(root, "orchestration", "worker-stop", "--dispatch", "ctx_000001")
     assert rc != 0 and data["error"]["code"] == "runtime_source_mismatch"
     (root / "data" / "stub-answering-installation").unlink()
-    rc = runtime.wrapper_main(str(root), ["orchestration", "worker-start", "--task", "t", "--json"])
+    rc = runtime.wrapper_main(str(root), ["orchestration", "worker-start", *_launch(root), "--json"])
     assert rc != 0 and "runtime_source_mismatch" in capsys.readouterr().out
     assert [r["why"] for r in _refused(root)] == ["runtime_source_mismatch"] * 2
     assert _calls(root) == []
@@ -725,8 +730,7 @@ def test_the_wrapper_refuses_argument_forms_outside_the_harness_and_adapter(stub
 def test_the_wrapper_accepts_the_adapters_local_inventory_and_its_own_worktree(stub_runtime):
     wrapper = str(stub_runtime / "mcbin" / "orca")
     for args in (["orchestration", "worker-list", "--environment", "local", "--json"],
-                 ["orchestration", "worker-start", "--task", "t", "--worktree", f"path:{stub_runtime}/repo",
-                  "--agent", "claude", "--json"]):
+                 ["orchestration", "worker-start", *_launch(stub_runtime), "--json"]):
         p = subprocess.run([wrapper, *args], capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
     assert [c[1] for c in _calls(stub_runtime)] == ["worker-list", "worker-start"]
@@ -887,3 +891,81 @@ def test_a_changed_pinned_runtime_file_refuses_every_call(stub_runtime):
     with pytest.raises(runtime.IsolationError, match="cannot be read"):
         runtime.orca(root, "orchestration", "worker-list")
     assert _calls(root) == []
+
+
+# -- paths with spaces, the pin reader's bounds, and complete launches --------------------------------
+
+def test_a_keeper_under_a_directory_with_spaces_starts_binds_and_is_torn_down(tmp_path, no_ci, monkeypatch):
+    monkeypatch.setattr(runtime, "ORCA_CLI", str(_stub_cli(tmp_path)))
+    parent = tmp_path / "with a space"
+    parent.mkdir()
+    root = _new_root(parent)
+    runtime.scaffold(root)
+    runtime.start_serve(root, timeout=30)
+    try:
+        b = runtime.check_identity(root)
+        assert b["keeper_command"].endswith(f"runtime.py keep {root}") and " " in str(root)
+        rc, _data, err = runtime.orca(root, "orchestration", "worker-list", "--environment", "local")
+        assert rc == 0, err
+    finally:
+        if root.exists() and runtime.serve_running(root):
+            out = runtime.down(root, obs=FixedObserver([]), settle=0.2)
+            assert out["serve"]["asked"] == "stop" and out["remaining_processes"] == []
+    assert not root.exists()
+
+
+def test_a_keeper_whose_command_line_changed_is_refused(stub_runtime):
+    b = runtime.meta(stub_runtime)["binding"]
+    runtime._save_meta(stub_runtime, binding={**b, "keeper_command": b["keeper_command"] + "x"})
+    with pytest.raises(runtime.IsolationError, match="no longer the bound keeper"):
+        runtime.check_identity(stub_runtime)
+    runtime._save_meta(stub_runtime, binding=b)
+
+
+def test_a_fifo_in_place_of_the_pinned_file_is_refused_without_blocking(stub_runtime):
+    f = stub_runtime / "pin" / "orca-runtime.json"
+    f.unlink()
+    os.mkfifo(f)
+    result = {}
+
+    def attempt():
+        try:
+            runtime.pin(stub_runtime, {})
+        except runtime.IsolationError as e:
+            result["error"] = str(e)
+    t = threading.Thread(target=attempt, daemon=True)
+    t.start()
+    t.join(5)
+    assert "not a regular file" in result.get("error", "")
+
+
+def test_a_substituted_pin_directory_is_refused(stub_runtime, tmp_path):
+    pin_dir = stub_runtime / "pin"
+    elsewhere = tmp_path / "elsewhere"
+    pin_dir.rename(elsewhere)
+    pin_dir.symlink_to(elsewhere)  # same bytes, reached through a link
+    with pytest.raises(runtime.IsolationError, match="cannot be read"):
+        runtime.pin(stub_runtime, {})
+    assert _calls(stub_runtime) == []
+
+
+def test_an_oversized_pinned_file_is_refused_before_hashing(stub_runtime, monkeypatch):
+    f = stub_runtime / "pin" / "orca-runtime.json"
+    with open(f, "ab") as fh:
+        fh.truncate(runtime.PIN_MAX_BYTES + 1)
+    hashed = []
+    real_sha = runtime.hashlib.sha256
+    monkeypatch.setattr(runtime.hashlib, "sha256", lambda *a: hashed.append(a) or real_sha(*a))
+    with pytest.raises(runtime.IsolationError, match="larger than"):
+        runtime.pin(stub_runtime, {})
+    assert hashed == []
+
+
+@pytest.mark.parametrize("drop", ["--task", "--worktree", "--agent", "--run"])
+def test_a_launch_without_every_selector_is_refused_before_dispatch(stub_runtime, drop):
+    full = {"--task": "t", "--worktree": f"path:{stub_runtime}/repo", "--agent": "claude", "--run": "run_000001"}
+    args = [x for k, v in full.items() if k != drop for x in (k, v)]
+    p = subprocess.run([str(stub_runtime / "mcbin" / "orca"), "orchestration", "worker-start", *args, "--json"],
+                       capture_output=True, text=True)
+    assert p.returncode == 70 and f"missing {drop}" in p.stderr
+    assert _calls(stub_runtime) == [] and _refused(stub_runtime) == []
