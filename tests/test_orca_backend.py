@@ -20,7 +20,7 @@ from malaclaw.accept import Contract, accept
 from malaclaw.backends.orca import OrcaBackend, OrcaCLI, Refused, start_job
 from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
 from malaclaw.store import Store
-from test_accept import GATE, pinned_validators
+from test_accept import GATE, engine_dir, pinned_validators
 
 ORCA_RUN = "run_fake01"
 RECEIPT = Path(__file__).parent / "fixtures" / "orca" / "worker-show-orca-continues.json"
@@ -645,3 +645,36 @@ def test_clearing_a_tree_removes_directories_that_cannot_be_listed(tmp_path):
             if p.exists():
                 p.chmod(0o700)
     assert not tree.exists()
+
+
+def test_collect_publishes_and_cleans_up_0700_producer_output(env):
+    job = env.job()
+    job["contract"]["checks"].insert(0, {"name": "mrmaliang.prepare-sources", "mode": "producer",
+                                         "inputs": {"sources": "bundle"}})
+    res = start_job(env.store, env.home, job, env.tmp)
+    run, stage = res["run"], Path(env.handle(res["run"])["stage"])
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    (stage / "out" / "bundle").chmod(0o700)
+    assert env.collect(run)["result"] == "completed"
+    validation = artifacts.latest(env.store, run, ("validation",))
+    folder = artifacts.artifact_path(env.home, validation) / "outputs" / "mrmaliang.prepare-sources"
+    assert folder.stat().st_mode & 0o777 == 0o700 and (folder / "result.txt").exists()
+    assert artifacts.verify(env.home, validation)
+    assert not any(p.name.startswith("accept-") for p in env.home.tmp.iterdir())
+
+
+def test_collect_records_a_partial_render_on_the_attempt(env, monkeypatch, fake_bin, tmp_path):
+    engines = engine_dir(tmp_path / "no-engines")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{engines}")
+    job = env.job()
+    job["contract"]["checks"].insert(0, {"name": "mrmaliang.render", "mode": "producer",
+                                         "inputs": {"manuscript": "bundle/s.txt", "assets": "bundle"}})
+    res = start_job(env.store, env.home, job, env.tmp)
+    run = res["run"]
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    got = env.collect(run)
+    assert got["result"] == "partial_delivery" and got["delivery"] == {"mrmaliang.render": "partial"}
+    assert env.attempt(run)["outcome"] == "partial_delivery"
+    r = env.store.get_run(run)
+    assert (r["exec_status"], r["reason"], r["artifact_status"]) == ("failed", "partial_delivery", "partial")
+    assert artifacts.latest(env.store, run, ("complete",)) is None

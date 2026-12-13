@@ -74,6 +74,24 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   attempt's fence. Validator exit codes map 0 pass, 1 fail, 2 invalid, 3 blocked, 4 error; anything else,
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
   never block. Output is `complete` only after a deliverable gate passed.
+- Each producer run gets a new output folder. MalaClaw refuses to start it unless the folder is absent or
+  empty and the report path is outside it. Only a `pass` is read. Its folder (mode 0700, as the producer
+  publishes it) must match the report's `outputs` and `out_dir` digest byte for byte, and any mismatch is
+  `error`. A matching folder goes into the validation artifact under `outputs/<name>/`. Output left by any
+  other result, exit 4 above all, is never read, and a retry uses a new folder.
+- A `pass` with `delivery: partial` from a producer that writes files (for example a render with no PDF
+  engine, which writes HTML only) keeps its outputs, but the run ends `failed/partial_delivery` with a
+  `partial` artifact, even when the gates pass or no gate is configured. A report-only producer such as
+  `doctor` never holds completion back. Each producer's delivery is in `verdict.json` and in the `collect`
+  result.
+- On macOS with Python before 3.13, MalaClaw needs `ps` on `PATH` to wait for a validator. If `ps` cannot
+  be run, the validator is stopped and the check is `error`, saying so.
+- `render` gets `TECTONIC_CACHE_DIR` set explicitly, so Tectonic never falls back to a platform cache. When
+  render would select Tectonic (the engine frozen under `MRMALIANG_HOME`, else the first of `xelatex`,
+  `tectonic` on `PATH`), it needs a pre-provisioned cache named by `MALACLAW_TECTONIC_CACHE`. Without one
+  the check is blocked. An empty cache makes render report `blocked` (exit 3), and MalaClaw never downloads
+  one or retries. XeLaTeX and the HTML-only path need no cache. The manifest's `network: false` is a guard on
+  the tools MrMaLiang launches, not a sandbox. MalaClaw does not enforce egress.
 
 - A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
   re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.

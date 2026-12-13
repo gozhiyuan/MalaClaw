@@ -7,14 +7,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tests" / "fixtures" / "mrmaliang"
 EXAMPLE = ROOT / "examples" / "research-paper.yaml"
-REVISION = "73cfad32b86533bb85f47f1ebe80bdd245d4ddbe"
+REVISION = "263acb4ffbf1196e5d8376d63c5a3e62ecdd74df"
 # Prefixes checked against the upstream files at REVISION when the pin moved.
 PREFIXES = {
-    "validators.json": "2740f2f5",
+    "validators.json": "011e0b8b",
     "schemas/validator-report.schema.json": "8ccf3b3a",
     "schemas/validators-manifest.schema.json": "4fd38b53",
     "examples/directory-digest.json": "4fc7d53d",
-    "docs/validator-contract.md": "353b2d81",
+    "docs/validator-contract.md": "dcdb2a43",
 }
 
 
