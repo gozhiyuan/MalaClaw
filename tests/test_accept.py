@@ -67,12 +67,20 @@ def test_deliverable_gate_exit_codes(out, monkeypatch, code, outcome):
     ({"exit": 7, "status": "error"}, "unknown exit code 7"),
     ({"exit": 0, "status": "fail"}, "does not match"),           # status disagrees with the exit code
     ({"exit": 1, "status": "pass"}, "does not match"),
+    ({"exit": 2, "report": "missing"}, "no report written"),     # e.g. a refused report path
+    ({"exit": 2, "status": "pass"}, "does not match"),
     ({"operation": "mrmaliang.validate-claims"}, "does not match"),
 ])
 def test_unusable_results_are_errors_never_passes(out, monkeypatch, plan, problem):
     result, results = run(out, monkeypatch, {"validate-bundle": plan}, GATE)
     assert result == "error"
     assert any(problem in p for p in results[0].problems), results[0].problems
+
+
+def test_a_mode_0600_report_is_read(out, monkeypatch):
+    result, _ = run(out, monkeypatch, {}, GATE)
+    report = out.parent / "reports" / "mrmaliang.validate-bundle.json"
+    assert result == "completed" and report.stat().st_mode & 0o777 == 0o600
 
 
 def test_timeout_is_an_error(out, monkeypatch):
@@ -430,6 +438,10 @@ def test_a_report_only_producer_does_not_hold_back_completion(out, monkeypatch, 
     assert result == "completed" and results[0].delivery == delivery
 
 
+def test_a_report_only_producer_that_does_not_pass_stops_the_run(out, monkeypatch):
+    result, results = run(out, monkeypatch, {"doctor": {"exit": 1}}, DOCTOR, GATE)
+    assert result == "rejected" and len(results) == 1  # the gate never ran
+
 
 def test_a_producer_report_without_delivery_is_a_schema_error(out, monkeypatch):
     # The pinned schema requires delivery on every producer report, so the delivery rule only sees valid ones.
@@ -464,6 +476,23 @@ def test_without_waitid_or_ps_the_validator_is_an_error_not_an_exit(out, monkeyp
     result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
     assert result == "error" and results[0].exit_code is None
     assert any("`ps` could not be run" in p and "before Python 3.13" in p for p in results[0].problems), \
+        results[0].problems
+    assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
+
+
+@pytest.mark.parametrize("code, stdout", [(1, ""), (0, ""), (0, "no state here")])
+def test_without_waitid_a_ps_without_a_usable_state_is_an_error_not_an_exit(out, monkeypatch, fake_bin, tmp_path,
+                                                                            code, stdout):
+    # `ps` exiting 1 ("no such process") or printing nothing usable must never count as the validator exiting.
+    monkeypatch.delattr(os, "waitid", raising=False)
+    ps_dir = tmp_path / "ps bin"
+    ps_dir.mkdir()
+    (ps_dir / "ps").write_text(f"#!/bin/sh\nprintf '%s' '{stdout}'\nexit {code}\n")
+    (ps_dir / "ps").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{ps_dir}")
+    result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
+    assert result == "error" and results[0].exit_code is None
+    assert any("`ps` gave no usable state" in p and f"exit {code}" in p for p in results[0].problems), \
         results[0].problems
     assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
 

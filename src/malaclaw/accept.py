@@ -212,18 +212,20 @@ class WaitUnavailable(RuntimeError):
 
 def _ps_exited(pid: int) -> bool:
     """Without os.waitid (macOS before Python 3.13), `ps` tells an exited child, a zombie until reaped, from a
-    running one. If `ps` cannot be run, that is an error, never taken to mean the child exited."""
+    running one. The child counts as exited only when `ps` succeeds and reports its state as a zombie; a `ps`
+    that cannot be run, exits nonzero or reports nothing usable is an error, never taken to mean it exited."""
+    need = "on macOS before Python 3.13 it is needed to wait for a validator"
     try:
         out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
                              env={**os.environ, "LC_ALL": "C"}, timeout=10)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise WaitUnavailable(f"`ps` could not be run ({e}); on macOS before Python 3.13 it is needed to "
-                              "wait for a validator") from e
+        raise WaitUnavailable(f"`ps` could not be run ({e}); {need}") from e
     stat = out.stdout.strip()
-    if not stat and out.returncode not in (0, 1):  # 1: no such process
-        raise WaitUnavailable(f"`ps` failed with exit {out.returncode}; on macOS before Python 3.13 it is "
-                              "needed to wait for a validator")
-    return not stat or stat.startswith("Z")
+    if out.returncode != 0 or not re.fullmatch(r"[A-Za-z][A-Za-z<+]*", stat):
+        detail = out.stderr.strip()[:200] or "no output"
+        raise WaitUnavailable(f"`ps` gave no usable state for the validator (exit {out.returncode}, "
+                              f"stdout {stat[:40]!r}, stderr: {detail}); {need}")
+    return stat.startswith("Z")
 
 
 def _wait_unreaped(pid: int, timeout: float) -> bool:
@@ -376,7 +378,8 @@ def run_check(contract: Contract, check: Check, out_dir: Path, reports: Path, sc
     else:
         res.verdict = STATUS_VERDICT[expected]
     if check.mode == "producer":
-        res.delivery = data.get("delivery")  # recorded as reported; absent means delivery does not apply
+        # The pinned schema requires delivery on producer reports, so one that got this far carries it.
+        res.delivery = data.get("delivery")
     # Only a pass is read. An exit 4 output is never trusted, even if it exists and looks complete.
     if produced is not None and res.verdict == "accept":
         _collect_output(produced, reports / "outputs" / check.name, data, res)
@@ -448,8 +451,9 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
             continue
         if r.verdict != "accept":
             return r.verdict, results
-        # Every producer that writes files is required in full: an explicit partial delivery never completes.
-        # complete, or no delivery at all (a report-only producer), does not hold completion back.
+        # Only a producer that writes files ({out_dir}) is held to its delivery: when it passes with partial,
+        # the run cannot complete. A passing report-only producer never holds completion back, whatever
+        # delivery it reports.
         partial = partial or (check.mode == "producer" and r.delivery == "partial"
                               and "{out_dir}" in contract.entries[check.name]["command"])
         gate_passed = gate_passed or check.mode == "deliverable"

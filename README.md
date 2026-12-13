@@ -93,10 +93,12 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 - A `pass` with `delivery: partial` from a producer that writes files (for example a render with no PDF
   engine, which writes HTML only) keeps its outputs, but the run ends `failed/partial_delivery` with a
   `partial` artifact, even when the gates pass or no gate is configured. A report-only producer such as
-  `doctor` never holds completion back. Each producer's delivery is in `verdict.json` and in the `collect`
-  result.
+  `doctor` that passes does not hold completion back, whatever delivery it reports; any other result
+  stops the run like any other producer. Each producer's delivery is in `verdict.json` and in the
+  `collect` result.
 - On macOS with Python before 3.13, MalaClaw needs `ps` on `PATH` to wait for a validator. If `ps` cannot
-  be run, the validator is stopped and the check is `error`, saying so.
+  be run, exits nonzero or reports no usable state, the validator is stopped and the check is `error`,
+  saying so.
 - `render` gets `TECTONIC_CACHE_DIR` set explicitly, so Tectonic never falls back to a platform cache. When
   render would select Tectonic (the engine frozen under `MRMALIANG_HOME`, else the first of `xelatex`,
   `tectonic` on `PATH`), it needs a pre-provisioned cache named by `MALACLAW_TECTONIC_CACHE`. Without one
