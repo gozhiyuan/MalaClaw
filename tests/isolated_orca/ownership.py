@@ -87,7 +87,8 @@ def read_proc(pid: int, run: Callable[[list[str]], subprocess.CompletedProcess] 
 
 
 def list_cwds(run: Callable[[list[str]], subprocess.CompletedProcess] = _run) -> dict[int, str]:
-    """Working directories of this user's processes (lsof); raise ScanError when lsof failed outright."""
+    """Working directories of this user's processes (lsof); raise ScanError on any nonzero exit or error output,
+    even when some rows (the caller's among them) were printed."""
     p = run(["lsof", "-n", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"])
     cwds, pid = {}, None
     for line in p.stdout.splitlines():
@@ -95,9 +96,10 @@ def list_cwds(run: Callable[[list[str]], subprocess.CompletedProcess] = _run) ->
             pid = int(line[1:])
         elif line.startswith("n") and pid is not None:
             cwds[pid] = line[1:]
+    if p.returncode != 0 or p.stderr.strip():  # a partial answer is no answer, even if it lists some rows
+        raise ScanError(f"lsof failed (exit {p.returncode}): {p.stderr.strip()[:200]}")
     if os.getpid() not in cwds:
-        raise ScanError(f"lsof did not list this process's working directory (exit {p.returncode}): "
-                        f"{p.stderr.strip()[:200]}")
+        raise ScanError("lsof did not list this process's working directory")
     return cwds
 
 

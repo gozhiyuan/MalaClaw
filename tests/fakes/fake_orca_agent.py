@@ -34,9 +34,10 @@ and a write target must be a regular file with a single link (no symlink, hard l
 when FAKE_ORCA_AGENT_ROOT is unset. The heartbeat file is opened once and written through that descriptor.
 
 Leases: the agent holds a lease file in FAKE_ORCA_AGENT_LEASES (and another in the brief's lease_dir, once it
-has read one), and every sleeper it starts holds its own. Each
-process checks its lease at least once a second and exits when the lease is deleted, after a hard timeout
-(FAKE_ORCA_AGENT_LEASE_TTL, 300 s by default), or, for the agent, when its parent dies. Teardown deletes the
+has read one), and every sleeper it starts holds its own. Each process checks its lease at least once a second.
+The agent exits when a lease is deleted, after a hard timeout (FAKE_ORCA_AGENT_LEASE_TTL, 300 s by default), or
+when its parent dies. Sleepers are detached on purpose and do not watch their original parent: they exit only
+when their lease is deleted or after the same 300 s bound. Teardown deletes the
 leases and waits; nothing needs a signal. Sleepers carry `malaclaw-fake-sleeper:<MALACLAW_ISO_TOKEN>` as their
 last argument so the harness can recognise them when it reports leftovers.
 Hook events are delivered by running the commands of the hook plugin Orca names in ORCA_CLAUDE_HOOK_PLUGIN_DIR,
@@ -112,9 +113,14 @@ def hook(event: str, **payload) -> None:
 
 
 def orca(*args: str) -> int:
-    exe = os.environ.get("ORCA_CLI_COMMAND") or "orca"
+    """An orchestration call, only through the harness's guarded wrapper (FAKE_ORCA_AGENT_ORCA), which checks
+    the runtime's identity and pins the call to it. There is no fallback to an inherited `orca`."""
+    exe = os.environ.get("FAKE_ORCA_AGENT_ORCA")
+    if not exe or not os.path.isabs(exe):
+        log(orca=args[:3], refused="FAKE_ORCA_AGENT_ORCA is not set to the harness wrapper")
+        return 70
     p = subprocess.run([exe, "orchestration", *args, "--json"], capture_output=True, text=True)
-    log(orca=args[:3], rc=p.returncode, out=p.stdout[-400:])
+    log(orca=args[:3], rc=p.returncode, out=p.stdout[-400:], err=p.stderr[-400:])
     return p.returncode
 
 
@@ -322,29 +328,50 @@ def lease_alive(path: str) -> bool:
         os.close(fd)
 
 
+LEASE_EXITS = True  # tests that hold a lease in-process set this to False
+
+
 def hold_lease(path: str, *, ttl: float = LEASE_TTL, on_end=None, interval: float = 0.5,
-               watch_parent: bool = True) -> threading.Thread:
-    """Watch the lease from a thread: once it is deleted, the hard timeout passes, or the parent process dies,
-    call `on_end(reason)` (default: leave the process at once)."""
+               watch_parent: bool = True, exit_process: bool = True) -> threading.Thread:
+    """Watch the lease from a thread: once it is deleted or cannot be read (taken as revoked), the hard timeout
+    passes, or the parent process dies, call `on_end(reason)` and then leave the process with os._exit in a
+    `finally`, so no error in the shutdown path can keep it alive (`exit_process=False` only for tests)."""
     deadline = time.time() + ttl
     parent = os.getppid()
 
     def end(reason: str) -> None:
-        log(lease_end=reason, lease=path)
-        if on_end is not None:
-            on_end(reason)
-        else:
-            os._exit(0)
+        try:
+            try:
+                log(lease_end=reason, lease=path)
+            finally:
+                if on_end is not None:
+                    on_end(reason)
+        finally:
+            if exit_process:
+                os._exit(0)
+
+    def revoked() -> bool:
+        try:
+            return not lease_alive(path)
+        except Exception:  # an unreadable lease counts as revoked
+            return True
 
     def watch():
-        while True:
-            if not lease_alive(path):
-                return end("lease deleted")
-            if time.time() > deadline:
-                return end("timeout")
-            if watch_parent and os.getppid() != parent:
-                return end("parent died")
-            time.sleep(interval)
+        reason = "watchdog error"
+        try:
+            while True:
+                if revoked():
+                    reason = "lease deleted"
+                    break
+                if time.time() > deadline:
+                    reason = "timeout"
+                    break
+                if watch_parent and os.getppid() != parent:
+                    reason = "parent died"
+                    break
+                time.sleep(interval)
+        finally:
+            end(reason)
     t = threading.Thread(target=watch, daemon=True)
     t.start()
     return t
@@ -354,7 +381,9 @@ LEAVE = None  # set by main(): how the agent leaves when one of its leases ends
 TEST_LEASE = None  # the agent's lease in the test's own lease_dir, once a brief names one
 
 
-# A sleeper: checks its lease every second, and gives up after LEASE_TTL seconds in any case.
+# A sleeper: detached on purpose (bg, nohup and setsid sleepers outlive the agent that started them), so the death
+# of its original parent does not end it. It checks its lease every second and leaves once the lease is deleted,
+# or after LEASE_TTL seconds (300 by default) in any case.
 SLEEP_LOOP = ('n=0; while [ "$n" -lt "$FAKE_TTL" ] && [ -f "$FAKE_LEASE" ]; do sleep 1; n=$((n+1)); done; '
               'rm -f "$FAKE_LEASE"')
 
@@ -419,7 +448,7 @@ def _follow(scenario: dict, ids, stage) -> bool:
     global TEST_LEASE
     if paths.get("lease_dir") and LEAVE is not None and TEST_LEASE is None:  # the test's own cleanup ends it too
         TEST_LEASE = make_lease(paths["lease_dir"], f"agent-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease")
-        hold_lease(TEST_LEASE, on_end=LEAVE)
+        hold_lease(TEST_LEASE, on_end=LEAVE, exit_process=LEASE_EXITS)
     ignore = bool(scenario.get("ignore_signals"))
     if ignore:
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -473,7 +502,7 @@ def main() -> int:
     if IS_CODEX and "app-server" in sys.argv:  # the fake has no app server; say so and leave
         print("fake codex: app-server is not supported", file=sys.stderr)
         return 2
-    log(argv=sys.argv, cwd=os.getcwd())
+    log(argv=sys.argv, cwd=os.getcwd(), orca_env=sorted(k for k in os.environ if k.startswith("ORCA_")))
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd) if os.isatty(fd) else None
     try:  # no lease, no run: a fake that could not be told to leave never starts
@@ -483,12 +512,20 @@ def main() -> int:
         return 2
 
     def leave(_reason: str) -> None:
-        if old:
-            termios.tcsetattr(fd, termios.TCSANOW, old)
-        for held in (lease, TEST_LEASE):
-            if held:
-                unlink_inside(os.path.basename(held), Path(os.path.dirname(held)))
-        os._exit(0)
+        try:
+            if old:
+                termios.tcsetattr(fd, termios.TCSANOW, old)
+        except Exception:
+            pass
+        finally:
+            try:
+                for held in (lease, TEST_LEASE):
+                    if held:
+                        unlink_inside(os.path.basename(held), Path(os.path.dirname(held)))
+            except Exception:
+                pass
+            finally:
+                os._exit(0)  # unconditional
     global LEAVE
     LEAVE = leave
     hold_lease(lease, on_end=leave)

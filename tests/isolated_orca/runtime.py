@@ -158,6 +158,7 @@ def clean_env(root: Path, **extra: str) -> dict:
            "ORCA_SERVE_RUNTIME": "orcad", "ZDOTDIR": str(root / "zdot"),
            "FAKE_ORCA_AGENT_LOG": str(root / "logs" / "agent.jsonl"),
            "FAKE_ORCA_AGENT_ROOT": str(root / "work"), "FAKE_ORCA_AGENT_LEASES": str(root / LEASES),
+           "FAKE_ORCA_AGENT_ORCA": str(root / "mcbin" / "orca"),
            TOKEN_VAR: rec["token"]}
     env.update(extra)
     return env
@@ -202,6 +203,15 @@ def alive(pid: int) -> bool:
     return bool(pid) and _ps_row(pid) is not None
 
 
+def _proc_id(pid: int) -> tuple[int, str, str] | None:
+    """(ppid, start time, command) of a live process, or None."""
+    p = subprocess.run(["ps", "-o", "ppid=,lstart=,command=", "-p", str(pid)], capture_output=True, text=True)
+    parts = p.stdout.strip().split(None, 6)
+    if p.returncode != 0 or len(parts) < 7 or not parts[0].isdigit() or not alive(pid):
+        return None
+    return int(parts[0]), " ".join(parts[1:6]), parts[6]
+
+
 def _descends(pid: int, ancestor: int) -> bool:
     for _ in range(64):
         if pid == ancestor:
@@ -215,10 +225,62 @@ def _descends(pid: int, ancestor: int) -> bool:
 
 # -- the Orca CLI -------------------------------------------------------------------------------------
 
-def _cli(root: Path, *args: str, env: dict | None = None, timeout: float = 90) -> tuple[int, dict, str]:
+SOURCE_ENV = ("ORCA_RUNTIME_SOURCE_ID", "ORCA_RUNTIME_SOURCE_INCARNATION", "ORCA_RUNTIME_SOURCE_PROFILE_PATH")
+# Never passed through to a pinned call: they would select another (remote) runtime or another profile.
+REDIRECT_ENV = ("ORCA_PAIRING_CODE", "ORCA_REMOTE_PAIRING", "ORCA_ENVIRONMENT", "ORCA_USER_DATA_PATH", *SOURCE_ENV)
+
+
+PIN_DIR = "pin"  # the runtime file exactly as `bind` verified it: the only profile the CLI is pointed at
+
+
+def _write_pin(root: Path, raw: bytes) -> str:
+    """Store the verified runtime file bytes as pin/orca-runtime.json (0600, no symlinks); return their hash."""
+    d = _root(root) / PIN_DIR
+    if not d.exists():
+        d.mkdir(mode=0o700)
+    if d.is_symlink() or not d.is_dir():
+        raise IsolationError(f"{d} is not a real directory")
+    tmp = d / f".orca-runtime.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    os.replace(tmp, d / "orca-runtime.json")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def pin(root: Path, env: dict) -> dict:
+    """`env` that pins an Orca CLI call to the runtime `bind` verified. The CLI is pointed at pin/, which holds
+    only the runtime file as it was verified, so it connects to that runtime's own endpoint (its unix socket or
+    127.0.0.1 port) and authenticates with that runtime's token: a runtime started later has a new token and is
+    refused as unauthorized. The runtime-source stamp makes the CLI put `expectedRuntimeSource: {sourceId,
+    runtimeId}` into the same authenticated request, and the runtime refuses it ("Nothing was run") unless it is
+    that installation and that runtime id. Remote routing variables are dropped."""
+    root = _root(root)
+    b = meta(root).get("binding") or {}
+    src, want = b.get("source"), b.get("pin_sha256")
+    if not src or not want:
+        raise IsolationError("the runtime was never bound and pinned; refusing an unpinned call")
+    f = root / PIN_DIR / "orca-runtime.json"
+    try:
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError as e:
+        raise IsolationError(f"the pinned runtime file cannot be read: {e}") from e
+    if hashlib.sha256(raw).hexdigest() != want or (root / PIN_DIR).is_symlink():
+        raise IsolationError("the pinned runtime file changed since bind; refusing the call")
+    out = {k: v for k, v in env.items() if k not in REDIRECT_ENV}
+    out.update({"ORCA_USER_DATA_PATH": str(root / PIN_DIR), "ORCA_RUNTIME_SOURCE_PROFILE_PATH": str(root / PIN_DIR),
+                "ORCA_RUNTIME_SOURCE_ID": src["sourceId"], "ORCA_RUNTIME_SOURCE_INCARNATION": src["incarnation"]})
+    return out
+
+
+def _cli(root: Path, *args: str, env: dict | None = None, timeout: float = 90,
+         pinned: bool = True) -> tuple[int, dict, str]:
     rec = record(root)
-    p = subprocess.run([rec["cli"], *args, "--json"], env=env or clean_env(root), capture_output=True, text=True,
-                       timeout=timeout, stdin=subprocess.DEVNULL, cwd=rec["realpath"])
+    env = env or clean_env(root)
+    p = subprocess.run([rec["cli"], *args, "--json"], env=pin(root, env) if pinned else env, capture_output=True,
+                       text=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=rec["realpath"])
     try:
         data = json.loads(p.stdout)
     except ValueError:
@@ -247,8 +309,11 @@ def _runtime_file(root: Path) -> dict:
 
 def _identity(root: Path) -> dict:
     """What identifies the runtime the profile points the CLI at: its id, pid, start time, endpoints, and a hash
-    of its auth token (the token itself is never copied)."""
-    info = _runtime_file(root)
+    of its auth token (the token is kept only in the profile and in the pinned copy, both inside the root)."""
+    return _identity_of(_runtime_file(root))
+
+
+def _identity_of(info: dict) -> dict:
     ident = {k: info[k] for k in ("runtimeId", "pid", "startedAt", "transports") if k in info}
     if isinstance(info.get("authToken"), str):
         ident["authToken_sha256"] = hashlib.sha256(info["authToken"].encode()).hexdigest()
@@ -280,9 +345,45 @@ def runtime_pid(root: Path) -> int | None:
     return int(pid) if isinstance(pid, int) or (isinstance(pid, str) and pid.isdigit()) else None
 
 
+def _status(root: Path) -> dict:
+    _rc, status, _err = _cli(root, "status", timeout=60, pinned=False)  # read-only
+    return status
+
+
 def _status_id(root: Path) -> str | None:
-    _rc, status, _err = _cli(root, "status", timeout=60)
-    return (status.get("_meta") or {}).get("runtimeId")
+    return (_status(root).get("_meta") or {}).get("runtimeId")
+
+
+def _find_key(data, key: str):
+    if isinstance(data, dict):
+        if isinstance(data.get(key), str):
+            return data[key]
+        data = list(data.values())
+    if isinstance(data, list):
+        for v in data:
+            found = _find_key(v, key)
+            if found:
+                return found
+    return None
+
+
+STATUS_PROBE = """
+const dir = process.env.ORCA_CLI_DIR;
+const { RuntimeClient } = await import(dir + '/runtime/client.js');
+const r = await new RuntimeClient(undefined, 15000, null, null).call('status.get');
+console.log(JSON.stringify({ runtimeId: r._meta?.runtimeId ?? null,
+                             installationId: (r.result ?? r).hostDescriptor?.installationId ?? null }));
+process.exit(0);
+"""
+
+
+def _installation_id(root: Path, status: dict) -> str | None:
+    """The installation id the runtime reports for its profile (the source id the CLI's fence checks)."""
+    found = _find_key(status, "installationId")
+    if found:
+        return found
+    out = _node_probe(root, "status-probe.mjs", STATUS_PROBE) or {}
+    return out.get("installationId") if out.get("runtimeId") == (status.get("_meta") or {}).get("runtimeId") else None
 
 
 def bind(root: Path) -> dict:
@@ -301,10 +402,26 @@ def bind(root: Path) -> dict:
         raise IsolationError(f"the runtime is not on its private endpoints: {why}")
     if not _descends(rpid, k["serve"]):
         raise IsolationError(f"runtime pid {rpid} is not the serve process {k['serve']} or its descendant")
-    seen = _status_id(root)
+    status = _status(root)
+    seen = (status.get("_meta") or {}).get("runtimeId")
     if seen != rid:
         raise IsolationError(f"`orca status` reaches runtime {seen!r}, not {rid!r}")
-    binding = {"identity": ident, "serve_pid": k["serve"], "keeper_pid": k["keeper"], "bound_at": time.time()}
+    installation = _installation_id(root, status)
+    if not installation:
+        raise IsolationError("the runtime does not report its installation id; calls could not be pinned to it")
+    launch = meta(root).get("keeper_launch") or {}
+    if launch.get("keeper_pid") != k["keeper"] or _keeper_problem(root, {**launch, "serve_pid": k["serve"]}):
+        raise IsolationError(f"keeper {k['keeper']} is not the keeper this harness launched")
+    raw = (root / "data" / "orca-runtime.json").read_bytes()
+    try:
+        same = _identity_of(json.loads(raw)) == ident
+    except ValueError:
+        same = False
+    if not same:
+        raise IsolationError("the runtime file changed while it was being bound")
+    binding = {"identity": ident, "serve_pid": k["serve"], "keeper_pid": k["keeper"],
+               "keeper_start": launch["keeper_start"], "pin_sha256": _write_pin(root, raw),
+               "bound_at": time.time(), "source": {"sourceId": installation, "incarnation": rid}}
     _save_meta(root, binding=binding)
     return binding
 
@@ -316,6 +433,9 @@ def check_identity(root: Path) -> dict:
     b = meta(root).get("binding")
     if not b:
         raise IsolationError("the runtime was never bound; refusing to call it")
+    why = _keeper_problem(root, b)  # first: a dead keeper means nobody can stop the runtime any more
+    if why:
+        raise IsolationError(why)
     k = keeper(root)
     if not k or k.get("serve") != b["serve_pid"] or not serve_running(root):
         raise IsolationError("the bound serve process is not running under this directory's keeper")
@@ -333,6 +453,24 @@ def check_identity(root: Path) -> dict:
 
 
 # -- the serve keeper: the only thing that ever signals serve, through its Popen handle ---------------
+
+def _is_keeper_command(root: Path, command: str) -> bool:
+    words = command.split()
+    return len(words) >= 3 and words[-2:] == ["keep", str(_root(root))] and words[-3].endswith("runtime.py")
+
+
+def _keeper_problem(root: Path, b: dict) -> str | None:
+    """Why the bound keeper is not (still) the parent of the bound serve process, or None."""
+    kid = _proc_id(b["keeper_pid"])
+    if kid is None:
+        return f"the bound keeper {b['keeper_pid']} is gone; nothing may call or stop the runtime"
+    if kid[1] != b.get("keeper_start") or not _is_keeper_command(root, kid[2]):
+        return f"pid {b['keeper_pid']} is no longer the bound keeper"
+    sid = _proc_id(b["serve_pid"])
+    if sid is None or sid[0] != b["keeper_pid"]:
+        return f"the serve process {b['serve_pid']} is no longer the bound keeper's child"
+    return None
+
 
 def keeper(root: Path) -> dict | None:
     return _read_json(_root(root) / "ctl" / "keeper.json")
@@ -432,6 +570,9 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+KEEPERS: dict[str, subprocess.Popen] = {}  # keeper handles this process created (never signalled here)
+
+
 def start_serve(root: Path, timeout: float = 120, launcher: str | None = None) -> int:
     """Start the runtime under a new keeper, wait until it is ready, and bind its identity; return the pid of
     the keeper's child. The launcher defaults to "direct" once the profile has an installed runtime."""
@@ -447,6 +588,11 @@ def start_serve(root: Path, timeout: float = 120, launcher: str | None = None) -
     kp = subprocess.Popen([sys.executable, str(HERE / "runtime.py"), "keep", str(root)], env=clean_env(root),
                           stdout=klog, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=root,
                           start_new_session=True)
+    KEEPERS[str(root)] = kp
+    kid = _proc_id(kp.pid)  # our own unreaped child: its pid cannot have been reused
+    if kid is None:
+        raise IsolationError("the keeper exited at once; see logs/keeper.log")
+    _save_meta(root, keeper_launch={"keeper_pid": kp.pid, "keeper_start": kid[1]})
     deadline = time.time() + timeout
     while time.time() < deadline:
         k = keeper(root)
@@ -471,6 +617,11 @@ def _ask_keeper(root: Path, what: str, timeout: float) -> dict:
     k = keeper(root)
     if not k or not serve_running(root):
         return _read_json(root / "ctl" / "exited.json") or {}
+    launch = meta(root).get("keeper_launch") or {}
+    why = (_keeper_problem(root, {**launch, "serve_pid": k["serve"]}) if launch.get("keeper_pid") == k.get("keeper")
+           else "this keeper was not launched by the harness")
+    if why:  # nobody would read the request: report instead of waiting
+        raise IsolationError(f"cannot ask the keeper to {what}: {why}; the runtime is left running, not signalled")
     (root / "ctl" / what).touch()
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -557,20 +708,25 @@ process.exit(0);
 """
 
 
-def _agent_override(root: Path) -> dict | None:
+def _node_probe(root: Path, name: str, script: str):
+    """Run a read-only script against the runtime with Orca's own RuntimeClient and bundled node."""
     root = _root(root)
     nodes = sorted((root / "data" / "orcad-artifacts").glob("*/runtimes/node-*/bin/node"))
     cli_dir = Path(os.path.realpath(record(root)["cli"])).parent.parent / "app.asar.unpacked" / "out" / "cli"
     if not nodes or not cli_dir.is_dir():
         return None
-    probe = root / "tools" / "settings-probe.mjs"
-    probe.write_text(SETTINGS_PROBE)
+    probe = root / "tools" / name
+    probe.write_text(script)
     p = subprocess.run([str(nodes[0]), str(probe)], env=clean_env(root, ORCA_CLI_DIR=str(cli_dir)),
                        capture_output=True, text=True, timeout=60)
     try:
         return json.loads(p.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         return None
+
+
+def _agent_override(root: Path) -> dict | None:
+    return _node_probe(root, "settings-probe.mjs", SETTINGS_PROBE)
 
 
 # -- setup ------------------------------------------------------------------------------------------
@@ -616,19 +772,71 @@ sys.exit(runtime.wrapper_main({root!r}, sys.argv[1:]))
 '''
 
 
+PASSTHROUGH_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY")
+
+# The only argument forms the wrapper forwards: what MalaClaw's Orca adapter and the fake agent send. Each flag
+# takes one value (True) or none (False); every flag at most once; nothing positional; no `--flag=value`.
+ALLOWED_ARGS = {
+    "worker-list": {"--run": True, "--terminal-state": True, "--environment": True, "--cursor": True},
+    "worker-show": {"--dispatch": True, "--full": False},
+    "worker-read": {"--dispatch": True, "--source": True, "--limit": True},
+    "task-create": {"--spec-file": True, "--task-title": True, "--run": True},
+    "worker-start": {"--task": True, "--worktree": True, "--agent": True, "--model": True, "--run": True,
+                     "--retry-of": True, "--retry-request": True},
+    "worker-stop": {"--dispatch": True},
+    "worker-abandon": {"--dispatch": True},
+    "send": {"--from": True, "--type": True, "--subject": True, "--body": True, "--task-id": True,
+             "--dispatch-id": True, "--outcome": True},
+}
+FIXED_VALUES = {"--environment": {"local"}, "--terminal-state": {"active"}, "--source": {"terminal"},
+                "--type": {"worker_done"}, "--outcome": {"succeeded", "failed"}, "--agent": set(AGENTS)}
+
+
+def check_args(root: Path, args: list[str]) -> None:
+    """Refuse any argument form outside ALLOWED_ARGS before anything is dispatched: no routing option, other
+    target or other worktree can get through."""
+    real = _root(root)
+    if len(args) < 2 or args[0] != "orchestration" or args[1] not in ALLOWED_ARGS:
+        raise IsolationError(f"refusing orca arguments outside the allowed forms: {args[:2]}")
+    allowed, seen, i = ALLOWED_ARGS[args[1]], set(), 2
+    while i < len(args):
+        flag = args[i]
+        if flag == "--json":
+            i += 1
+            continue
+        if flag not in allowed or flag in seen:
+            raise IsolationError(f"refusing orca argument {flag!r} for {args[1]}")
+        seen.add(flag)
+        if not allowed[flag]:
+            i += 1
+            continue
+        if i + 1 >= len(args) or not args[i + 1] or args[i + 1].startswith("--"):
+            raise IsolationError(f"{flag} needs a value")
+        value = args[i + 1]
+        if flag in FIXED_VALUES and value not in FIXED_VALUES[flag]:
+            raise IsolationError(f"refusing {flag} {value!r}")
+        if flag == "--worktree" and value != f"path:{real / 'repo'}":
+            raise IsolationError(f"refusing --worktree {value!r}: only this runtime's repository")
+        if flag == "--spec-file" and real not in Path(os.path.realpath(value)).parents:
+            raise IsolationError(f"refusing --spec-file {value!r}: outside the runtime directory")
+        i += 2
+
+
 def wrapper_main(root: str, args: list[str]) -> int:
     """Run one orca call for MalaClaw against the bound runtime. faults.json can drop a worker-start reply, or
     hold it before printing so a test can kill MalaClaw in between; a held wrapper holds a lease and leaves when
     the lease is deleted, the hold ends, or its parent dies."""
     try:
         real = _root(Path(root))  # the CI gate and the ownership record
+        check_args(real, args)
         check_identity(real)
     except IsolationError as e:
         print(f"isolated orca wrapper: refusing: {e}", file=sys.stderr)
         return 70
     env = clean_env(real)
     # The caller's terminal identity passes through unchanged, as it would for a command run in that terminal.
-    env.update({k: os.environ[k] for k in ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY") if k in os.environ})
+    env.update({k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ})
+    env = pin(real, env)  # the call itself is refused by any runtime other than the bound one
     faults = _read_json(real / "faults.json") or {}
     t0 = time.time()
     p = subprocess.run([record(real)["cli"], *args], env=env, capture_output=True, text=True,

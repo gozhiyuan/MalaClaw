@@ -235,7 +235,7 @@ def test_a_crash_is_a_sigkill_through_the_keepers_handle(stub_runtime):
     done = runtime.crash_serve(stub_runtime)
     assert done["asked"] == "crash" and done["returncode"] == -signal.SIGKILL
     assert not runtime.serve_running(stub_runtime)
-    with pytest.raises(runtime.IsolationError, match="not running"):
+    with pytest.raises(runtime.IsolationError, match="not running|is gone"):
         runtime.orca(stub_runtime, "orchestration", "worker-list")
 
 
@@ -605,7 +605,7 @@ def test_a_lease_ends_its_holder_when_deleted_or_timed_out(fake):
     mod, root, _outside = fake
     ended = []
     lease = mod.make_lease(str(root / ".leases"), "t.lease")
-    mod.hold_lease(lease, ttl=60, on_end=ended.append, interval=0.05, watch_parent=False)
+    mod.hold_lease(lease, ttl=60, on_end=ended.append, interval=0.05, watch_parent=False, exit_process=False)
     time.sleep(0.2)
     assert ended == []
     os.unlink(lease)
@@ -614,7 +614,7 @@ def test_a_lease_ends_its_holder_when_deleted_or_timed_out(fake):
         time.sleep(0.05)
     assert ended == ["lease deleted"]
     lease2 = mod.make_lease(str(root / ".leases"), "t2.lease")
-    mod.hold_lease(lease2, ttl=0.2, on_end=ended.append, interval=0.05, watch_parent=False)
+    mod.hold_lease(lease2, ttl=0.2, on_end=ended.append, interval=0.05, watch_parent=False, exit_process=False)
     time.sleep(0.6)
     assert ended[-1] == "timeout"
 
@@ -647,6 +647,7 @@ def test_the_agent_also_leaves_when_the_tests_own_lease_is_deleted(fake, monkeyp
     mod, root, _outside = fake
     ended = []
     monkeypatch.setattr(mod, "LEAVE", ended.append)
+    monkeypatch.setattr(mod, "LEASE_EXITS", False)
     test_leases = root / "t1" / "leases"
     assert mod._follow({"lease_dir": str(test_leases)}, None, None) is True
     (lease,) = test_leases.glob("agent-*.lease")
@@ -655,3 +656,234 @@ def test_the_agent_also_leaves_when_the_tests_own_lease_is_deleted(fake, monkeyp
     while not ended and time.time() < deadline:
         time.sleep(0.05)
     assert ended == ["lease deleted"]
+
+
+# -- every mutating call is pinned to the bound runtime, and only allowed argument forms get through ----
+
+def _refused(root: Path) -> list[dict]:
+    p = root / "data" / "stub-refused.jsonl"
+    return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+
+
+def _take_over_after_the_check(monkeypatch, root: Path) -> None:
+    """Pass the real identity check, then let another runtime answer before the call is made."""
+    real_check = runtime.check_identity
+
+    def check_then_switch(r):
+        out = real_check(r)
+        (root / "data" / "stub-answering-installation").write_text("stub-installation-other")
+        return out
+    monkeypatch.setattr(runtime, "check_identity", check_then_switch)
+
+
+def test_a_runtime_that_takes_over_after_the_identity_check_refuses_the_call(stub_runtime, monkeypatch, capsys):
+    root = stub_runtime
+    _take_over_after_the_check(monkeypatch, root)
+    rc, data, _err = runtime.orca(root, "orchestration", "worker-stop", "--dispatch", "ctx_000001")
+    assert rc != 0 and data["error"]["code"] == "runtime_source_mismatch"
+    (root / "data" / "stub-answering-installation").unlink()
+    rc = runtime.wrapper_main(str(root), ["orchestration", "worker-start", "--task", "t", "--json"])
+    assert rc != 0 and "runtime_source_mismatch" in capsys.readouterr().out
+    assert [r["why"] for r in _refused(root)] == ["runtime_source_mismatch"] * 2
+    assert _calls(root) == []
+
+
+def test_every_call_carries_the_bound_source_and_drops_remote_routing(stub_runtime, monkeypatch):
+    root = stub_runtime
+    src = runtime.meta(root)["binding"]["source"]
+    assert src["sourceId"] == "stub-installation-a" and src["incarnation"]
+    env = runtime.pin(root, {"ORCA_ENVIRONMENT": "remote", "ORCA_PAIRING_CODE": "x", "ORCA_USER_DATA_PATH": "/x",
+                             "ORCA_RUNTIME_SOURCE_ID": "other", "PATH": "/bin"})
+    assert env == {"PATH": "/bin", "ORCA_USER_DATA_PATH": str(root / "pin"), "ORCA_RUNTIME_SOURCE_ID": src["sourceId"],
+                   "ORCA_RUNTIME_SOURCE_INCARNATION": src["incarnation"],
+                   "ORCA_RUNTIME_SOURCE_PROFILE_PATH": str(root / "pin")}
+    p = subprocess.run([str(root / "mcbin" / "orca"), "orchestration", "worker-list", "--json"],
+                       capture_output=True, text=True, env={**os.environ, "ORCA_ENVIRONMENT": "remote",
+                                                            "ORCA_PAIRING_CODE": "synthetic"})
+    assert p.returncode == 0, p.stderr
+    assert _calls(root) == [["orchestration", "worker-list"]] and _refused(root) == []
+
+
+@pytest.mark.parametrize("args", [
+    ["orchestration", "worker-list", "--environment", "remote"],
+    ["orchestration", "worker-start", "--task", "t", "--worktree", "path:/somewhere/else"],
+    ["orchestration", "worker-start", "--task=t"],
+    ["orchestration", "worker-start", "--task", "t", "--task", "u"],
+    ["orchestration", "worker-start", "--task"],
+    ["orchestration", "worker-stop", "ctx_000001"],
+    ["orchestration", "send", "--type", "dispatch", "--body", "b"],
+    ["orchestration", "run-create"],
+    ["terminal", "close", "--terminal", "term_000001"],
+    ["status"],
+])
+def test_the_wrapper_refuses_argument_forms_outside_the_harness_and_adapter(stub_runtime, args):
+    p = subprocess.run([str(stub_runtime / "mcbin" / "orca"), *args, "--json"], capture_output=True, text=True)
+    assert p.returncode == 70 and "refusing" in p.stderr
+    assert _calls(stub_runtime) == [] and _refused(stub_runtime) == []
+
+
+def test_the_wrapper_accepts_the_adapters_local_inventory_and_its_own_worktree(stub_runtime):
+    wrapper = str(stub_runtime / "mcbin" / "orca")
+    for args in (["orchestration", "worker-list", "--environment", "local", "--json"],
+                 ["orchestration", "worker-start", "--task", "t", "--worktree", f"path:{stub_runtime}/repo",
+                  "--agent", "claude", "--json"]):
+        p = subprocess.run([wrapper, *args], capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+    assert [c[1] for c in _calls(stub_runtime)] == ["worker-list", "worker-start"]
+
+
+# -- the bound keeper is re-checked before every call -------------------------------------------------
+
+def test_a_dead_keeper_stops_every_call_and_teardown_before_any_change(stub_runtime, monkeypatch):
+    root = stub_runtime
+    outlive = root / "data" / "stub-outlive-keeper"
+    outlive.write_text("1")  # serve stays up without its keeper, as a real runtime would
+    kp = runtime.KEEPERS[str(root)]
+    kp.kill()  # our own child, through its handle
+    kp.wait(10)
+    with pytest.raises(runtime.IsolationError, match="keeper .* is gone"):
+        runtime.check_identity(root)
+    p = subprocess.run([str(root / "mcbin" / "orca"), "orchestration", "worker-list", "--json"],
+                       capture_output=True, text=True)
+    assert p.returncode == 70 and "is gone" in p.stderr
+    before = _snapshot(root)
+    forbidden = Forbidden(monkeypatch)
+    with pytest.raises(runtime.IsolationError, match="is gone"):
+        runtime.down(root, obs=FixedObserver([]), settle=0.2)
+    t0 = time.time()
+    with pytest.raises(runtime.IsolationError, match="is gone"):
+        runtime.stop_serve(root, timeout=30)
+    assert time.time() - t0 < 5  # no wait on a stop file nobody reads
+    assert _calls(root) == [] and _snapshot(root) == before and forbidden.calls == []
+    assert runtime.serve_running(root)
+    outlive.unlink()  # the stand-in leaves by itself; nothing is signalled
+    assert wait_for(lambda: not runtime.serve_running(root), 10)
+
+
+def wait_for(cond, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return cond()
+
+
+# -- a partial working-directory scan is a failed scan ----------------------------------------------
+
+def test_a_partial_working_directory_scan_that_includes_the_caller_raises_and_keeps_the_directory(scaffolded,
+                                                                                                    monkeypatch):
+    partial = _completed(1, f"p{os.getpid()}\nfcwd\nn/\np1\nfcwd\nn/\n", "lsof: WARNING: can't stat() some file")
+    with pytest.raises(ScanError):
+        ownership.list_cwds(run=lambda argv: partial)
+    obs = Observer(scaffolded, TOKEN, lister=lambda: [_proc(os.getpid(), "pytest")],
+                   cwds=lambda: ownership.list_cwds(run=lambda argv: partial))
+    forbidden = Forbidden(monkeypatch)
+    before = _snapshot(scaffolded)
+    with pytest.raises(runtime.IsolationError, match="could not be read completely"):
+        runtime.down(scaffolded, obs=obs, settle=0.2)
+    assert _snapshot(scaffolded) == before and forbidden.calls == []
+
+
+# -- the fake agent reaches Orca only through the guarded wrapper, and always exits -------------------
+
+def _fake_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, HERE / "fakes" / "fake_orca_agent.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _worker_done(mod) -> int:
+    return mod.orca("send", "--from", "term_000002", "--type", "worker_done", "--subject", "s", "--body", "b",
+                    "--task-id", "task_1", "--dispatch-id", "ctx_000001", "--outcome", "succeeded")
+
+
+def test_the_fake_sends_worker_done_only_through_the_wrapper_and_a_mismatched_runtime_refuses_it(
+        stub_runtime, monkeypatch, tmp_path):
+    root = stub_runtime
+    bin_dir = tmp_path / "inherited"
+    bin_dir.mkdir()
+    (bin_dir / "orca").symlink_to(_stub_cli(tmp_path, "inherited"))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("FAKE_ORCA_AGENT_ORCA", raising=False)
+    mod = _fake_module("fake_orca_agent_wrapper")
+    assert _worker_done(mod) == 70  # no wrapper named: an `orca` on PATH is never used
+    monkeypatch.setenv("FAKE_ORCA_AGENT_ORCA", str(root / "mcbin" / "orca"))
+    _reach_another_runtime(root)
+    assert _worker_done(mod) == 70
+    assert _calls(root) == [] and _refused(root) == []
+    (root / "data" / "stub-status-id").unlink()
+    assert _worker_done(mod) == 0
+    assert _calls(root) == [["orchestration", "send", "--from", "term_000002", "--type", "worker_done",
+                             "--subject", "s", "--body", "b", "--task-id", "task_1", "--dispatch-id",
+                             "ctx_000001", "--outcome", "succeeded"]]
+
+
+def test_an_unreadable_lease_counts_as_revoked(fake, monkeypatch):
+    mod, root, _outside = fake
+    ended = []
+
+    def broken(path):
+        raise PermissionError("synthetic")
+    monkeypatch.setattr(mod, "lease_alive", broken)
+    t0 = time.time()
+    mod.hold_lease(str(root / ".leases" / "x.lease"), ttl=60, on_end=ended.append, interval=0.05,
+                   watch_parent=False, exit_process=False)
+    assert wait_for(lambda: ended, 2) and ended == ["lease deleted"] and time.time() - t0 < 2
+
+
+def test_the_fake_exits_even_when_its_shutdown_fails(tmp_path):
+    script = tmp_path / "shutdown_fails.py"
+    script.write_text(f"""
+import importlib.util, os, time
+spec = importlib.util.spec_from_file_location("f", {str(HERE / "fakes" / "fake_orca_agent.py")!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+def lease_alive(path):
+    raise OSError("synthetic: lease unreadable")
+mod.lease_alive = lease_alive
+def on_end(reason):
+    raise RuntimeError("synthetic: shutdown failed")
+mod.hold_lease("/nonexistent/x.lease", ttl=60, on_end=on_end, interval=0.05, watch_parent=False)
+time.sleep(30)
+""")
+    env = {**os.environ, "FAKE_ORCA_AGENT_LOG": str(tmp_path / "missing-dir" / "log.jsonl")}
+    t0 = time.time()
+    p = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=20)
+    assert p.returncode == 0 and time.time() - t0 < 10
+
+
+def test_calls_go_to_the_verified_runtime_file_and_a_restarted_runtime_refuses_them(stub_runtime, monkeypatch):
+    root = stub_runtime
+    env = runtime.pin(root, runtime.clean_env(root))
+    assert env["ORCA_USER_DATA_PATH"] == str(root / runtime.PIN_DIR)
+    assert (root / "pin" / "orca-runtime.json").read_bytes() == (root / "data" / "orca-runtime.json").read_bytes()
+    assert oct((root / "pin" / "orca-runtime.json").stat().st_mode & 0o777) == "0o600"
+    # Between the identity check and the call, the profile's runtime is replaced by a new one (new id, token).
+    real_check = runtime.check_identity
+    live = root / "data" / "orca-runtime.json"
+
+    def check_then_restart(r):
+        out = real_check(r)
+        info = json.loads(live.read_text())
+        live.write_text(json.dumps({**info, "runtimeId": "00000000-0000-4000-8000-777777777777",
+                                    "authToken": "synthetic-new-token"}))
+        return out
+    monkeypatch.setattr(runtime, "check_identity", check_then_restart)
+    rc, data, _err = runtime.orca(root, "orchestration", "worker-stop", "--dispatch", "ctx_000001")
+    assert rc != 0 and data["error"]["code"] == "unauthorized"
+    assert _calls(root) == []
+
+
+def test_a_changed_pinned_runtime_file_refuses_every_call(stub_runtime):
+    root = stub_runtime
+    f = root / "pin" / "orca-runtime.json"
+    f.write_text(f.read_text().replace("127.0.0.1", "127.0.0.2"))
+    with pytest.raises(runtime.IsolationError, match="pinned runtime file changed"):
+        runtime.orca(root, "orchestration", "worker-list")
+    f.unlink()
+    f.symlink_to(root / "data" / "orca-runtime.json")
+    with pytest.raises(runtime.IsolationError, match="cannot be read"):
+        runtime.orca(root, "orchestration", "worker-list")
+    assert _calls(root) == []

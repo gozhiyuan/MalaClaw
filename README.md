@@ -132,7 +132,11 @@ uv run python tests/isolated_orca/runtime.py down "$MALACLAW_ISOLATED_ORCA"
 The harness signals only processes it started itself, through their `Popen` handles. A keeper process owns the
 runtime. After the first start, the keeper runs the runtime directly with Orca's bundled Node, bypassing the
 `orca serve` launcher (which only re-spawns the runtime and forwards signals), so the crash proof covers the
-runtime but not the launcher. Every Orca call first checks that the runtime is still the one bound at launch.
-Fake agents and their children exit once their lease files are deleted. `down` stops workers and terminals
+runtime but not the launcher. Every Orca call first checks that the runtime and its keeper are still the ones
+bound at launch, then carries Orca's runtime-source stamp (installation id and runtime id) so that any other
+runtime refuses it; remote routing variables are stripped. MalaClaw and the fake agents reach Orca only through
+a wrapper that also allows only the local argument forms they use. The fake agent exits when one of its lease
+files is deleted, after a 300 s bound, or when its parent dies; the sleepers it starts are detached and exit only
+when their lease is deleted or after the same bound, not when their parent dies. `down` stops workers and terminals
 through Orca, deletes the leases and waits. If any process still refers to the directory, or the process table
 cannot be read completely, `down` keeps the directory and reports what is left; it never kills anything.

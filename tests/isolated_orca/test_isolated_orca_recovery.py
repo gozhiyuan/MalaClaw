@@ -234,8 +234,12 @@ def test_runtime_crash_is_reported_truthfully(proof):
     wait_until(lambda: beat.exists(), 60)
     before = proof.show(d).get("result")
     runtime_before = runtime.runtime_pid(proof.root)
-    killed = runtime.crash_serve(proof.root)  # the keeper SIGKILLs serve, its own child, through the Popen handle
+    keeper_child = runtime.keeper(proof.root)["serve"]
+    killed = runtime.crash_serve(proof.root)  # the keeper SIGKILLs the runtime, its own child, through the handle
     t_kill = time.time()
+    assert killed["asked"] == "crash" and [s[0] for s in killed["signals"]] == ["SIGKILL"], killed
+    assert killed["returncode"] == -signal.SIGKILL and killed["serve"] == keeper_child == runtime_before, killed
+    assert wait_until(lambda: not runtime.alive(runtime_before), 10)  # the old runtime is gone before restart
     time.sleep(3)
     beat_during = beat.stat().st_mtime > t_kill + 1
     runtime.start_serve(proof.root)
@@ -254,10 +258,9 @@ def test_runtime_crash_is_reported_truthfully(proof):
                                    "collect": collected, "attempt": proof.attempt(run), "run": proof.run_row(run),
                                    "resume": [resume_rc, resume], "isolation_after_restart": verify})
     final = shows[-1] or {}
-    if final.get("liveness") == "unverifiable" or final.get("state") == "lost":
-        assert collected["result"] == "uncertain" and resume_rc == 3
-    if beat_after:
-        assert final.get("liveness") != "exited"  # the worker still runs: Orca must not call it exited
+    assert beat_during and beat_after  # the worker kept running through the crash and after the restart
+    assert final.get("liveness") == "unverifiable", final  # the new runtime cannot vouch for it, and says so
+    assert collected["result"] == "uncertain" and resume_rc == 3, (collected, resume)
 
 
 def test_cli_killed_between_start_and_reply_recovers_by_dispatch(proof):
