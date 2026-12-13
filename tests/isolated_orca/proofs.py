@@ -41,8 +41,9 @@ class Proof:
         w.chmod(0o755)
         self.pidfiles: list[Path] = []
         self.dispatches: list[str] = []
-        self.stop_file = tmp / ".stop-sleepers"  # the sleepers of this test's scenarios exit once it exists
+        self.lease_dir = tmp / "leases"  # this test's sleepers hold their leases here and leave once deleted
         self.starts: dict[int, str] = {}
+        self.tracked: dict[str, int] = {}  # every process a scenario reported, checked again at cleanup
 
     # -- MalaClaw ----------------------------------------------------------------------------------
     def env(self) -> dict:
@@ -52,7 +53,7 @@ class Proof:
                 # malaclaw runs as the Run's coordinator would: inside the coordinator's terminal
                 "ORCA_TERMINAL_HANDLE": self.meta["coordinator"],
                 # the run token: malaclaw and every `orca` wrapper it starts are provably this run's, so one left
-                # behind (a test kills malaclaw mid-start) can be stopped by `down`
+                # behind (a test kills malaclaw mid-start) is reported by name if it outlives teardown
                 runtime.TOKEN_VAR: runtime.record(self.root)["token"]}
 
     def mc(self, *args: str, timeout: float = 240) -> tuple[int, str, str]:
@@ -68,7 +69,7 @@ class Proof:
             outputs: tuple[str, ...] = ("bundle/s.txt",)) -> Path:
         from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
 
-        scenario = {"stop_file": str(self.stop_file), **scenario}
+        scenario = {"lease_dir": str(self.lease_dir), **scenario}
         prompt = f"Offline proof job {name}.\n\nFAKE-AGENT: {json.dumps(scenario)}\n"
         spec = JobSpec(app="proofs", job_type=name, version="1", inputs={"n": str(time.time_ns())},
                        adapter="orca", prompt=prompt, outputs=list(outputs), limits=Limits(wall_seconds=wall),
@@ -201,13 +202,24 @@ class Proof:
     def pids(self, pidfile: Path) -> dict:
         pids = json.loads(pidfile.read_text()) if pidfile.exists() else {}
         self.survivors(pids)  # note each start time as early as possible
+        self.tracked.update({f"{pidfile.name}:{k}": v for k, v in pids.items() if v > 0})
         return pids
 
     def cleanup(self) -> None:
-        """No signals: Orca stops this test's dispatches, and its sleepers exit on their stop file."""
+        """No signals: Orca stops this test's dispatches and its sleepers leave once their leases are deleted.
+        A reported process that is still alive afterwards fails the test; it is named, never killed."""
         self.faults()
         for d in self.dispatches:
             show = (self.show(d).get("result") or {})
             if show.get("liveness") not in (None, "exited") or show.get("terminalState") == "active":
                 runtime.orca(self.root, "orchestration", "worker-stop", "--dispatch", d)
-        self.stop_file.touch()
+        if self.lease_dir.is_dir():
+            runtime._delete_leases(self.root, self.lease_dir)
+        deadline = time.time() + 15
+        left = self.survivors(self.tracked)
+        while left and time.time() < deadline:
+            time.sleep(0.5)
+            left = self.survivors(self.tracked)
+        if left:
+            self.record(f"survivors-{self.tmp.name}", left)
+            raise AssertionError(f"processes outlived their leases (reported, not signalled): {left}")

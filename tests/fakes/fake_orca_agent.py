@@ -24,14 +24,21 @@ Scenario keys (all optional):
   delete     list of relative paths removed from out/ before `files` are written
   turns, counter  a list of scenarios and a counter file: the n-th turn for the Task uses turns[n] (the last
              one repeats), merged over the other keys
-  stop_file  absolute path: the sleepers of this scenario exit once it exists
+  lease_dir  absolute path: where this scenario's sleepers keep their lease files (default: the global one)
   probe      a nonce: logged with this process's own path and content hash (the harness's launch check)
 
-Every path the brief names (the stage, and pidfile, heartbeat, listing, counter, stop_file) must lie inside
+Every path the brief names (the stage, and pidfile, heartbeat, listing, counter, lease_dir) must lie inside
 FAKE_ORCA_AGENT_ROOT, a directory the test owns; `files` and `delete` entries must be relative paths inside the
-stage's out/. Absolute paths there, `..`, and symlinks anywhere along a path are refused, and nothing is written
-when FAKE_ORCA_AGENT_ROOT is unset. Sleepers carry `malaclaw-fake-sleeper:<MALACLAW_ISO_TOKEN>` as their last
-argument and exit by themselves once FAKE_ORCA_AGENT_STOP or their stop_file exists (or after 30 minutes).
+stage's out/. Files are opened relative to a descriptor for that root, one component at a time with O_NOFOLLOW,
+and a write target must be a regular file with a single link (no symlink, hard link or FIFO); nothing is written
+when FAKE_ORCA_AGENT_ROOT is unset. The heartbeat file is opened once and written through that descriptor.
+
+Leases: the agent holds a lease file in FAKE_ORCA_AGENT_LEASES (and another in the brief's lease_dir, once it
+has read one), and every sleeper it starts holds its own. Each
+process checks its lease at least once a second and exits when the lease is deleted, after a hard timeout
+(FAKE_ORCA_AGENT_LEASE_TTL, 300 s by default), or, for the agent, when its parent dies. Teardown deletes the
+leases and waits; nothing needs a signal. Sleepers carry `malaclaw-fake-sleeper:<MALACLAW_ISO_TOKEN>` as their
+last argument so the harness can recognise them when it reports leftovers.
 Hook events are delivered by running the commands of the hook plugin Orca names in ORCA_CLAUDE_HOOK_PLUGIN_DIR,
 as the real agent would.
 """
@@ -43,6 +50,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import termios
@@ -111,7 +119,7 @@ def orca(*args: str) -> int:
 
 
 class Escape(ValueError):
-    """A path from the brief points outside the directory the test owns."""
+    """A path from the brief points outside the directory the test owns, or at something other than a plain file."""
 
 
 def allowed_root() -> Path:
@@ -121,51 +129,242 @@ def allowed_root() -> Path:
     return Path(os.path.realpath(root))
 
 
-def confine(path: str, base: Path | None = None) -> Path:
-    """`path` (absolute, or relative to `base`) as a path inside the allowed root with no symlink on the way."""
-    root = allowed_root()
+def _lexical(path: str, base: Path | None) -> Path:
     if base is None:
-        if not os.path.isabs(path):
+        if not path or not os.path.isabs(path):
             raise Escape(f"{path!r} is not absolute")
         p = Path(os.path.normpath(path))
     else:
-        if os.path.isabs(path) or ".." in Path(path).parts or not path:
+        if not path or os.path.isabs(path) or ".." in Path(path).parts:
             raise Escape(f"{path!r} must be a relative path inside the stage")
         p = Path(os.path.normpath(base / path))
-    p = Path(str(p).replace("/var/", "/private/var/", 1)) if str(p).startswith("/var/") else p
-    if p != root and root not in p.parents:
-        raise Escape(f"{path!r} is outside {root}")
-    cur = root
-    for part in p.relative_to(root).parts:  # every existing component, the last one included, must be real
-        cur = cur / part
-        if os.path.islink(cur):
-            raise Escape(f"{cur} is a symlink")
+    for short, full in (("/var/", "/private/var/"), ("/tmp/", "/private/tmp/")):
+        if str(p).startswith(short):
+            p = Path(full + str(p)[len(short):])
     return p
 
 
-def write_inside(p: Path, body: str) -> None:
+def parts_inside(path: str, base: Path | None = None) -> list[str]:
+    """The components of `path` (absolute, or relative to `base`) below the allowed root; no `..`."""
     root = allowed_root()
-    cur = root
-    for part in p.parent.relative_to(root).parts:
-        cur = cur / part
-        if os.path.islink(cur):
-            raise Escape(f"{cur} is a symlink")
-        if not cur.exists():
-            cur.mkdir()
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "w") as f:
-        f.write(body)
+    p = _lexical(path, base)
+    if p != root and root not in p.parents:
+        raise Escape(f"{path!r} is outside {root}")
+    return list(p.relative_to(root).parts)
 
 
-SLEEP_LOOP = ('n=0; while [ "$n" -lt 1800 ] && [ ! -e "$FAKE_STOP_ALL" ] && [ ! -e "$FAKE_STOP_TEST" ]; '
-              'do sleep 1; n=$((n+1)); done')
+def confine(path: str, base: Path | None = None) -> Path:
+    """`path` as a path inside the allowed root, checked lexically and with no symlink on any existing component.
+    Paths are only ever opened through `open_inside`, which re-checks every component as it opens it."""
+    parts = parts_inside(path, base)
+    if parts:
+        fd = _walk(parts[:-1], create=False, missing_ok=True)
+        if fd >= 0:
+            try:
+                if stat.S_ISLNK(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise Escape(f"{path!r} is a symlink")
+            except FileNotFoundError:
+                pass
+            finally:
+                os.close(fd)
+    return allowed_root().joinpath(*parts)
 
 
-def spawn(kind: str, ignore: bool, stop_file: str) -> int:
+def _walk(dirs: list[str], *, create: bool, missing_ok: bool = False) -> int:
+    """A descriptor for root/dirs..., opened one component at a time relative to the previous one with
+    O_NOFOLLOW, so no symlink anywhere on the way is followed. Returns -1 when a directory is missing and
+    `missing_ok`."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    cur = os.open(allowed_root(), flags)
+    for name in dirs:
+        try:
+            nxt = os.open(name, flags, dir_fd=cur)
+        except FileNotFoundError:
+            if not create:
+                os.close(cur)
+                if missing_ok:
+                    return -1
+                raise
+            try:
+                os.mkdir(name, 0o755, dir_fd=cur)  # mkdir never follows a symlink in the last component
+                nxt = os.open(name, flags, dir_fd=cur)
+            except OSError as e:
+                os.close(cur)
+                raise Escape(f"{name!r} on the way could not be created as a directory ({e.strerror})") from None
+        except OSError as e:  # ELOOP: a symlink; ENOTDIR: a file
+            os.close(cur)
+            raise Escape(f"{name!r} on the way is not a real directory ({e.strerror})") from None
+        os.close(cur)
+        cur = nxt
+    return cur
+
+
+def open_inside(path: str, mode: str = "w", base: Path | None = None) -> int:
+    """Open a regular file inside the allowed root: "w" (create, truncate), "a" (create, append) or "r".
+    Every directory is opened relative to its parent with O_NOFOLLOW, the file itself with O_NOFOLLOW and
+    O_NONBLOCK (a FIFO cannot block the open), and the result must be a regular file with a single link. The
+    file is truncated only after those checks."""
+    parts = parts_inside(path, base)
+    if not parts:
+        raise Escape(f"{path!r} is the root directory itself")
+    parent = _walk(parts[:-1], create=mode != "r")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    flags |= os.O_RDONLY if mode == "r" else os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else 0)
+    try:
+        fd = os.open(parts[-1], flags, 0o644, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as e:  # ELOOP (a symlink), ENXIO (a FIFO with no reader), ...
+        raise Escape(f"{path!r} cannot be opened as a plain file ({e.strerror})") from None
+    finally:
+        os.close(parent)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise Escape(f"{path!r} is not a regular file with a single link")
+    os.set_blocking(fd, True)
+    if mode == "w":
+        os.ftruncate(fd, 0)
+    return fd
+
+
+def write_inside(path, body: str, base: Path | None = None) -> None:
+    fd = open_inside(str(path), "w", base)
+    try:
+        os.write(fd, body.encode())
+    finally:
+        os.close(fd)
+
+
+def read_inside(path, base: Path | None = None) -> str | None:
+    try:
+        fd = open_inside(str(path), "r", base)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd) as f:
+        return f.read()
+
+
+def unlink_inside(rel: str, base: Path) -> None:
+    parts = parts_inside(rel, base)
+    parent = _walk(parts[:-1], create=False, missing_ok=True)
+    if parent < 0:
+        return
+    try:
+        os.unlink(parts[-1], dir_fd=parent)  # removes a symlink itself, never its target
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(parent)
+
+
+def list_inside(path: str) -> list[str]:
+    """Regular files under a directory inside the root, walked by descriptor without following symlinks."""
+    parts = parts_inside(path)
+    fd = _walk(parts, create=False, missing_ok=True)
+    if fd < 0:
+        return []
+    try:
+        return sorted(os.path.normpath(os.path.join(d, f)) for d, _dirs, files, dfd in
+                      os.fwalk(".", dir_fd=fd, follow_symlinks=False)
+                      for f in files if stat.S_ISREG(os.stat(f, dir_fd=dfd, follow_symlinks=False).st_mode))
+    finally:
+        os.close(fd)
+
+
+def start_heartbeat(path: str, interval: float = 0.2) -> threading.Event:
+    """Append a timestamp every `interval` seconds through one descriptor opened once with `open_inside`; the
+    path is never reopened, so replacing it later cannot redirect the writes."""
+    fd = open_inside(path, "a")
+    stop = threading.Event()
+
+    def beat():
+        try:
+            while not stop.is_set():
+                os.write(fd, f"{time.time()}\n".encode())
+                stop.wait(interval)
+        finally:
+            os.close(fd)
+    threading.Thread(target=beat, daemon=True).start()
+    return stop
+
+
+# -- leases: every fake process and every sleeper it starts exits once its lease file is gone ---------------
+
+LEASE_TTL = float(os.environ.get("FAKE_ORCA_AGENT_LEASE_TTL", "300"))  # hard self-timeout, seconds
+
+
+def leases_dir() -> str:
+    d = os.environ.get("FAKE_ORCA_AGENT_LEASES")
+    if not d:
+        raise Escape("FAKE_ORCA_AGENT_LEASES is not set")
+    return d
+
+
+def make_lease(directory: str, name: str) -> str:
+    """Create an empty lease file `directory/name` inside the root and return its path."""
+    path = os.path.join(directory, name)
+    write_inside(path, f"{os.getpid()}\n")
+    return path
+
+
+def lease_alive(path: str) -> bool:
+    parts = parts_inside(path)
+    fd = _walk(parts[:-1], create=False, missing_ok=True)
+    if fd < 0:
+        return False
+    try:
+        st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        return stat.S_ISREG(st.st_mode)
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def hold_lease(path: str, *, ttl: float = LEASE_TTL, on_end=None, interval: float = 0.5,
+               watch_parent: bool = True) -> threading.Thread:
+    """Watch the lease from a thread: once it is deleted, the hard timeout passes, or the parent process dies,
+    call `on_end(reason)` (default: leave the process at once)."""
+    deadline = time.time() + ttl
+    parent = os.getppid()
+
+    def end(reason: str) -> None:
+        log(lease_end=reason, lease=path)
+        if on_end is not None:
+            on_end(reason)
+        else:
+            os._exit(0)
+
+    def watch():
+        while True:
+            if not lease_alive(path):
+                return end("lease deleted")
+            if time.time() > deadline:
+                return end("timeout")
+            if watch_parent and os.getppid() != parent:
+                return end("parent died")
+            time.sleep(interval)
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    return t
+
+
+LEAVE = None  # set by main(): how the agent leaves when one of its leases ends
+TEST_LEASE = None  # the agent's lease in the test's own lease_dir, once a brief names one
+
+
+# A sleeper: checks its lease every second, and gives up after LEASE_TTL seconds in any case.
+SLEEP_LOOP = ('n=0; while [ "$n" -lt "$FAKE_TTL" ] && [ -f "$FAKE_LEASE" ]; do sleep 1; n=$((n+1)); done; '
+              'rm -f "$FAKE_LEASE"')
+
+
+def spawn(kind: str, ignore: bool, lease_dir: str) -> int:
+    lease = make_lease(lease_dir, f"{kind}-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease")
     loop = ("trap '' TERM HUP INT; " if ignore else "") + SLEEP_LOOP
     mark = f"malaclaw-fake-sleeper:{os.environ.get('MALACLAW_ISO_TOKEN', 'none')}"  # last argv word of each sleeper
-    env = {**os.environ, "FAKE_STOP_ALL": os.environ.get("FAKE_ORCA_AGENT_STOP") or "/nonexistent/stop",
-           "FAKE_STOP_TEST": stop_file or "/nonexistent/stop", "FAKE_LOOP": loop, "FAKE_MARK": mark}
+    env = {**os.environ, "FAKE_LEASE": lease, "FAKE_TTL": str(int(LEASE_TTL)), "FAKE_LOOP": loop,
+           "FAKE_MARK": mark}
     if kind == "child":
         return subprocess.Popen(["/bin/sh", "-c", loop, mark], env=env).pid
     inner = {"bg": '/bin/sh -c "$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!',
@@ -210,42 +409,38 @@ def run_turn(text: str) -> bool:
 
 def _follow(scenario: dict, ids, stage) -> bool:
     if scenario.get("turns") and scenario.get("counter"):  # the Task's n-th dispatch follows turns[n]
-        counter = confine(scenario["counter"])
-        n = int(counter.read_text()) if counter.exists() else 0
+        counter = str(confine(scenario["counter"]))
+        n = int(read_inside(counter) or 0)
         write_inside(counter, str(n + 1))
         scenario = {**scenario, **scenario["turns"][min(n, len(scenario["turns"]) - 1)]}
     log(turn=True, ids=ids.groups() if ids else None, stage=stage.group(1) if stage else None, scenario=scenario)
-    paths = {k: confine(scenario[k]) for k in ("pidfile", "heartbeat", "listing", "stop_file") if scenario.get(k)}
+    paths = {k: str(confine(scenario[k])) for k in ("pidfile", "heartbeat", "listing", "lease_dir")
+             if scenario.get(k)}
+    global TEST_LEASE
+    if paths.get("lease_dir") and LEAVE is not None and TEST_LEASE is None:  # the test's own cleanup ends it too
+        TEST_LEASE = make_lease(paths["lease_dir"], f"agent-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease")
+        hold_lease(TEST_LEASE, on_end=LEAVE)
     ignore = bool(scenario.get("ignore_signals"))
     if ignore:
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(s, signal.SIG_IGN)
     if stage:
         out = confine(stage.group(1)) / "out"
-        confine(str(out))
         if "listing" in paths:
-            write_inside(paths["listing"], json.dumps(sorted(
-                str(p.relative_to(out)) for p in out.rglob("*") if p.is_file() and not p.is_symlink())))
+            write_inside(paths["listing"], json.dumps(list_inside(str(out))))
         for rel in scenario.get("delete", []):
-            p = confine(rel, out)
-            if p.exists():
-                p.unlink()
+            unlink_inside(rel, out)
         for rel, body in scenario.get("files", {}).items():
-            write_inside(confine(rel, out), body)
+            write_inside(rel, body, base=out)
     elif scenario.get("files") or scenario.get("delete"):
         raise Escape("files or delete without a MALACLAW-STAGE line")
     pids = {"agent": os.getpid()}
     for kind in scenario.get("spawn", []):
-        pids[kind] = spawn(kind, ignore, str(paths.get("stop_file", "")))
+        pids[kind] = spawn(kind, ignore, paths.get("lease_dir") or leases_dir())
     if "pidfile" in paths:
         write_inside(paths["pidfile"], json.dumps(pids))
     if "heartbeat" in paths:
-        def beat(path=paths["heartbeat"]):
-            while True:
-                with open(path, "a") as f:
-                    f.write(f"{time.time()}\n")
-                time.sleep(0.2)
-        threading.Thread(target=beat, daemon=True).start()
+        start_heartbeat(paths["heartbeat"])
     time.sleep(float(scenario.get("delay", 0)))
     finish = scenario.get("finish", "done")
     if finish == "hang":
@@ -281,6 +476,22 @@ def main() -> int:
     log(argv=sys.argv, cwd=os.getcwd())
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd) if os.isatty(fd) else None
+    try:  # no lease, no run: a fake that could not be told to leave never starts
+        lease = make_lease(leases_dir(), f"agent-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease")
+    except (Escape, OSError) as e:
+        print(f"fake agent: cannot hold a lease ({e}); refusing to run", file=sys.stderr)
+        return 2
+
+    def leave(_reason: str) -> None:
+        if old:
+            termios.tcsetattr(fd, termios.TCSANOW, old)
+        for held in (lease, TEST_LEASE):
+            if held:
+                unlink_inside(os.path.basename(held), Path(os.path.dirname(held)))
+        os._exit(0)
+    global LEAVE
+    LEAVE = leave
+    hold_lease(lease, on_end=leave)
     if old:  # raw before the composer appears: Orca pastes as soon as it sees it
         tty.setraw(fd)
     hook("SessionStart", source="startup")

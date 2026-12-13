@@ -128,3 +128,11 @@ export MALACLAW_ISOLATED_ORCA=$(uv run python tests/isolated_orca/runtime.py up)
 uv run pytest -q tests/isolated_orca
 uv run python tests/isolated_orca/runtime.py down "$MALACLAW_ISOLATED_ORCA"
 ```
+
+The harness signals only processes it started itself, through their `Popen` handles. A keeper process owns the
+runtime. After the first start, the keeper runs the runtime directly with Orca's bundled Node, bypassing the
+`orca serve` launcher (which only re-spawns the runtime and forwards signals), so the crash proof covers the
+runtime but not the launcher. Every Orca call first checks that the runtime is still the one bound at launch.
+Fake agents and their children exit once their lease files are deleted. `down` stops workers and terminals
+through Orca, deletes the leases and waits. If any process still refers to the directory, or the process table
+cannot be read completely, `down` keeps the directory and reports what is left; it never kills anything.

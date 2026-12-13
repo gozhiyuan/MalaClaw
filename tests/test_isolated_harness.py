@@ -1,12 +1,20 @@
-"""The opt-in isolated-runtime harness refuses what it cannot prove, checked offline (no Orca call anywhere here):
-process ownership, the runtime directory's ownership record, the fake agents' identity, the fake agent's path
-confinement, and the CI gate."""
+"""The opt-in isolated-runtime harness refuses what it cannot prove, checked offline. No real Orca runs here:
+the keeper and identity tests use a scripted stand-in for the Orca CLI (tests/fakes/stub_orca_runtime.py).
+
+Covered: signals go only to the harness's own children through Popen handles (a source check plus mocked
+signals); leftover processes are reported, never signalled, and a failed process scan keeps the directory; the
+runtime identity is bound at launch and re-checked at every entry point (up, the wrapper, verify, down); the
+directory's ownership record; the fake agents' identity; the fake agent's descriptor-relative writes, heartbeat
+and leases; and the CI gate."""
 import importlib.util
+import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -16,170 +24,110 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE / "isolated_orca"))
 import ownership  # noqa: E402
 import runtime  # noqa: E402
-from ownership import Owner, OwnershipError, ProcInfo  # noqa: E402
+from ownership import Observer, ProcInfo, ScanError  # noqa: E402
 
 TOKEN = "a" * 48
-OTHER = "b" * 48
-darwin = pytest.mark.skipif(sys.platform != "darwin", reason="reads processes with macOS ps -E and lsof")
-
-
-# -- process ownership, with injected process tables ------------------------------------------------
-
-class Table:
-    """A fake process table; kill/killpg calls are recorded, never sent."""
-
-    def __init__(self, me=1000, *procs):
-        self.me, self.procs, self.sent = me, {p.pid: p for p in procs}, []
-        self.procs.setdefault(me, ProcInfo(me, 1, me, "Mon Jan  1 00:00:00 2026", "pytest"))
-
-    def owner(self, root):
-        return Owner(root, TOKEN, reader=self.procs.get, lister=lambda: list(self.procs.values()),
-                     kill=lambda pid, sig: self.sent.append(("kill", pid, sig)),
-                     killpg=lambda pg, sig: self.sent.append(("killpg", pg, sig)), me=self.me)
-
-
 START = "Tue Jan  2 00:00:00 2026"
+STUB = HERE / "fakes" / "stub_orca_runtime.py"
 
 
-def test_a_process_with_the_run_token_is_recorded_and_signalled(tmp_path):
-    t = Table(1000, ProcInfo(2000, 1, 2000, START, f"node runtime {ownership.TOKEN_VAR}={TOKEN}"))
-    own = t.owner(tmp_path)
-    own.record(2000)
-    own.signal(2000, signal.SIGTERM)
-    assert t.sent == [("kill", 2000, signal.SIGTERM)]
+# -- no signal ever goes to an inspected PID ----------------------------------------------------------
+
+SIGNAL_CALL = re.compile(r"os\.kill\(|killpg|pthread_kill|\.send_signal\(|\.terminate\(\)|\.kill\(\)|"
+                         r"\bkill\s+-|\bpkill\b|\bkillall\b")
+HARNESS_SOURCES = [*(HERE / "isolated_orca").glob("*.py"), HERE / "fakes" / "fake_orca_agent.py"]
 
 
-def test_a_process_that_only_mentions_the_harness_path_or_another_token_is_refused(tmp_path):
-    text = (f"sleep 60 {tmp_path}/data {ownership.SLEEPER_MARK}:{OTHER} {ownership.TOKEN_VAR}={OTHER} "
-            f"HOME={tmp_path}/home X={ownership.TOKEN_VAR}={TOKEN}x")
-    t = Table(1000, ProcInfo(2000, 1, 2000, START, text, cwd=str(tmp_path)))
-    own = t.owner(tmp_path)
-    with pytest.raises(OwnershipError):
-        own.record(2000)
-    with pytest.raises(OwnershipError):
-        own.signal(2000, signal.SIGKILL)
-    assert [p.pid for p in own.mentions()] == [2000] and own.owned() == []
-    assert t.sent == []
+def test_only_popen_handles_are_ever_signalled():
+    """Every signal call in the harness is a method of a Popen handle the caller created itself: the keeper's
+    serve child, and the MalaClaw process the CLI-crash proof started."""
+    found = {}
+    for path in HARNESS_SOURCES:
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            if SIGNAL_CALL.search(line) and not line.lstrip().startswith("#"):
+                found[f"{path.name}:{n}"] = line.strip()
+    allowed = {"p.kill()  # SIGKILL, by handle", "p.send_signal(signal.SIGINT)", "p.terminate()", "p.kill()",
+               "p.send_signal(signal.SIGKILL)  # our own unreaped child (MalaClaw), between the start request "
+               "and its reply"}
+    assert set(found.values()) <= allowed, found
+    where = {k.split(":")[0] for k in found}
+    assert where <= {"runtime.py", "test_isolated_orca_recovery.py"}, found
+    keeper_src = Path(runtime.__file__).read_text()
+    body = keeper_src[keeper_src.index("def keeper_main"):keeper_src.index("def _artifacts")]
+    assert sum(1 for k in found if k.startswith("runtime.py")) == sum(
+        1 for ln in body.splitlines() if SIGNAL_CALL.search(ln))  # all of runtime.py's are in the keeper
 
 
-def test_a_reused_pid_is_not_signalled(tmp_path):
-    t = Table(1000, ProcInfo(2000, 1, 2000, START, f"x {ownership.TOKEN_VAR}={TOKEN}"))
-    own = t.owner(tmp_path)
-    own.record(2000)
-    # the process exits and an unrelated one, even one carrying the token, gets the same pid
-    t.procs[2000] = ProcInfo(2000, 1, 2000, "Wed Jan  3 00:00:00 2026", f"y {ownership.TOKEN_VAR}={TOKEN}")
-    with pytest.raises(OwnershipError, match="reused"):
-        own.signal(2000, signal.SIGKILL)
-    with pytest.raises(OwnershipError):
-        own.record(2000)
-    assert t.sent == []
+class Forbidden:
+    """os.kill, os.killpg and Popen signalling, patched to fail loudly if anything calls them."""
+
+    def __init__(self, monkeypatch):
+        self.calls = []
+        for mod, name in ((os, "kill"), (os, "killpg")):
+            monkeypatch.setattr(mod, name, self._fail(name))
+        for name in ("send_signal", "terminate", "kill"):
+            monkeypatch.setattr(subprocess.Popen, name, self._fail(f"Popen.{name}"))
+
+    def _fail(self, name):
+        def f(*a, **k):
+            self.calls.append((name, a))
+            raise AssertionError(f"{name} called with {a}")
+        return f
 
 
-def test_a_sleeper_mark_counts_only_with_a_working_directory_inside_the_root(tmp_path):
-    mark = f"python -c loop {ownership.SLEEPER_MARK}:{TOKEN}"
-    t = Table(1000, ProcInfo(2000, 1, 2000, START, mark, cwd="/somewhere/else"),
-              ProcInfo(2001, 1, 2001, START, mark, cwd=str(tmp_path / "work" / "t1")))
-    own = t.owner(tmp_path)
-    with pytest.raises(OwnershipError):
-        own.record(2000)
-    own.record(2001)
-    own.signal(2001, signal.SIGTERM)
-    assert t.sent == [("kill", 2001, signal.SIGTERM)]
+# -- the observer: report only, and a failed scan is an error ---------------------------------------
+
+def _proc(pid, text, ppid=1):
+    return ProcInfo(pid, ppid, pid, START, text)
 
 
-def test_the_harness_and_its_parents_are_never_signalled(tmp_path):
-    t = Table(1000, ProcInfo(900, 1, 900, START, f"zsh {ownership.TOKEN_VAR}={TOKEN}"))
-    t.procs[1000] = ProcInfo(1000, 900, 900, START, f"pytest {ownership.TOKEN_VAR}={TOKEN}")
-    own = t.owner(tmp_path)
-    for pid in (900, 1000):
-        with pytest.raises(OwnershipError, match="harness"):
-            own.record(pid)
-    assert t.sent == []
+def _observer(root, procs, cwds=None, me=1000):
+    rows = [_proc(me, "pytest", ppid=900), _proc(900, "zsh"), *procs]
+    return Observer(root, TOKEN, lister=lambda: rows, cwds=lambda: cwds or {}, me=me)
 
 
-def test_a_group_is_signalled_only_when_every_member_carries_the_evidence(tmp_path):
-    leader = ProcInfo(2000, 1000, 2000, START, "bash orca serve")  # env hidden by the OS: proven by launch
-    member = ProcInfo(2001, 2000, 2000, START, f"node {ownership.TOKEN_VAR}={TOKEN}")
-    stranger = ProcInfo(2002, 1, 2000, START, f"sleep 60 {tmp_path}")
-    t = Table(1000, leader, member, stranger)
-    own = t.owner(tmp_path)
-    own.record_launched(2000)
-    with pytest.raises(OwnershipError, match="2002"):
-        own.signal_group(2000, signal.SIGINT)
-    assert t.sent == []
-    del t.procs[2002]
-    own.signal_group(2000, signal.SIGINT)
-    assert t.sent == [("killpg", 2000, signal.SIGINT)]
+def test_leftovers_are_found_by_token_path_or_working_directory(tmp_path):
+    obs = _observer(tmp_path, [_proc(2000, f"node runtime {ownership.TOKEN_VAR}={TOKEN}"),
+                               _proc(2001, f"sleep 60 {tmp_path}/data"),
+                               _proc(2002, "/bin/sh -c loop"),
+                               _proc(2003, "unrelated")],
+                    cwds={2002: str(tmp_path / "work"), 2003: "/elsewhere", 900: str(tmp_path)})
+    assert [p.pid for p in obs.leftovers()] == [2000, 2001, 2002]  # the observer and its parents excluded
+    assert "pid 2001: sleep 60" in ownership.describe(obs.leftovers())
 
 
-def test_a_group_leader_must_be_our_own_child_and_unchanged(tmp_path):
-    t = Table(1000, ProcInfo(2000, 1, 2000, START, "bash orca serve"))
-    own = t.owner(tmp_path)
-    with pytest.raises(OwnershipError, match="child"):
-        own.record_launched(2000)
-    t.procs[2000] = ProcInfo(2000, 1000, 2000, START, "bash orca serve")
-    own.record_launched(2000)
-    t.procs[2000] = ProcInfo(2000, 1, 2000, "Wed Jan  3 00:00:00 2026", "bash orca serve")
-    with pytest.raises(OwnershipError, match="reused"):
-        own.signal_group(2000, signal.SIGINT)
-    assert t.sent == []
+def _completed(rc=0, out="", err=""):
+    return subprocess.CompletedProcess([], rc, out, err)
 
 
-def test_an_unrecorded_process_is_not_signalled_even_with_the_token(tmp_path):
-    t = Table(1000, ProcInfo(2000, 1, 2000, START, f"x {ownership.TOKEN_VAR}={TOKEN}"))
-    with pytest.raises(OwnershipError, match="never recorded"):
-        t.owner(tmp_path).signal(2000, signal.SIGKILL)
-    assert t.sent == []
+def _ps_line(pid, text="x"):
+    return f"{pid} 1 {pid} {START} {text}"
 
 
-# -- process ownership against the real process table (macOS) --------------------------------------
-
-def _spawn(argv, cwd, env_extra):
-    env = {**os.environ, **env_extra}
-    p = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True)
-    deadline = time.time() + 10
-    while ownership.read_proc(p.pid) is None and time.time() < deadline:
-        time.sleep(0.05)
-    return p
-
-
-@darwin
-def test_a_real_unrelated_process_naming_the_harness_path_is_left_alone(tmp_path):
-    root = Path(os.path.realpath(tmp_path))
-    p = _spawn([sys.executable, "-c", "import time; time.sleep(60)", str(root / "data"),
-                f"{ownership.SLEEPER_MARK}:{OTHER}"], root, {ownership.TOKEN_VAR: OTHER, "HARNESS": str(root)})
-    try:
-        own = Owner(root, TOKEN)
-        with pytest.raises(OwnershipError):
-            own.record(p.pid)
-        with pytest.raises(OwnershipError):
-            own.signal(p.pid, signal.SIGKILL)
-        assert p.pid in [q.pid for q in own.mentions()]
-        assert p.pid not in [q.pid for q in own.owned()]
-        assert p.poll() is None
-    finally:
-        p.kill()
-        p.wait()
+@pytest.mark.parametrize("result, why", [
+    (_completed(1, "", "ps: permission denied"), "failed"),
+    (_completed(0, _ps_line(os.getpid()) + "\n" + _ps_line(1), "warning"), "failed"),
+    (_completed(0, _ps_line(os.getpid()) + "\n" + _ps_line(1) + "\ngarbage line"), "unparsable"),
+    (_completed(0, _ps_line(1)), "incomplete"),
+    (_completed(0, ""), "incomplete"),
+])
+def test_a_failed_or_incomplete_process_scan_raises(result, why):
+    with pytest.raises(ScanError, match=why):
+        ownership.list_procs(run=lambda argv: result)
 
 
-@darwin
-def test_a_real_sleeper_of_this_run_is_proven_and_stopped(tmp_path):
-    root = Path(os.path.realpath(tmp_path))
-    p = _spawn([sys.executable, "-c", "import time; time.sleep(60)", f"{ownership.SLEEPER_MARK}:{TOKEN}"],
-               root, {})
-    try:
-        own = Owner(root, TOKEN)
-        assert p.pid in [q.pid for q in own.owned()]
-        own.record(p.pid)
-        own.signal(p.pid, signal.SIGTERM)
-        assert p.wait(timeout=10) == -signal.SIGTERM
-    finally:
-        if p.poll() is None:
-            p.kill()
-            p.wait()
+def test_a_failed_working_directory_scan_raises():
+    with pytest.raises(ScanError):
+        ownership.list_cwds(run=lambda argv: _completed(1, "", "lsof: no access"))
 
 
-# -- the runtime directory's ownership record --------------------------------------------------------
+def test_a_missing_process_reads_as_none_but_a_failed_query_raises():
+    assert ownership.read_proc(4242, run=lambda argv: _completed(1, "", "")) is None
+    with pytest.raises(ScanError):
+        ownership.read_proc(4242, run=lambda argv: _completed(1, "", "ps: illegal option"))
+
+
+# -- teardown fails closed and never signals --------------------------------------------------------
 
 @pytest.fixture
 def no_ci(monkeypatch):
@@ -196,11 +144,227 @@ def _snapshot(root: Path) -> list[str]:
     return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
 
 
-def test_a_scaffolded_root_passes_its_own_checks(tmp_path, no_ci):
+@pytest.fixture
+def scaffolded(tmp_path, no_ci):
     root = _new_root(tmp_path)
-    rec = runtime.scaffold(root)
-    assert runtime.record(root) == rec
-    assert set(runtime.check_agents(root, system_path=())) == set(runtime.AGENTS)
+    runtime.scaffold(root)
+    return root
+
+
+class FixedObserver:
+    def __init__(self, result):
+        self.result = result
+
+    def leftovers(self):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def test_teardown_reports_leftovers_with_pid_and_command_and_keeps_the_directory(scaffolded, monkeypatch):
+    forbidden = Forbidden(monkeypatch)
+    lease = scaffolded / runtime.LEASES / "agent-1.lease"
+    lease.write_text("1")
+    before = set(_snapshot(scaffolded)) - {str(lease.relative_to(scaffolded))}
+    left = [_proc(2000, "/bin/sh -c sleep-loop malaclaw-fake-sleeper:x")]
+    with pytest.raises(runtime.IsolationError, match=r"none signalled: pid 2000: /bin/sh -c sleep-loop"):
+        runtime.down(scaffolded, obs=FixedObserver(left), settle=0.2)
+    assert set(_snapshot(scaffolded)) == before and not lease.exists()  # leases deleted, nothing else touched
+    assert forbidden.calls == []
+
+
+def test_a_failed_process_scan_never_deletes(scaffolded, monkeypatch):
+    forbidden = Forbidden(monkeypatch)
+    before = _snapshot(scaffolded)
+    with pytest.raises(runtime.IsolationError, match="could not be read completely"):
+        runtime.down(scaffolded, obs=FixedObserver(ScanError("ps failed (exit 1)")), settle=0.2)
+    assert _snapshot(scaffolded) == before
+    assert forbidden.calls == []
+
+
+def test_teardown_deletes_only_when_nothing_is_left(scaffolded, monkeypatch):
+    forbidden = Forbidden(monkeypatch)
+    out = runtime.down(scaffolded, obs=FixedObserver([]), settle=0.2)
+    assert out["remaining_processes"] == [] and not scaffolded.exists()
+    assert forbidden.calls == []
+
+
+# -- the keeper and the runtime identity, with a stand-in Orca CLI ------------------------------------
+
+def _stub_cli(tmp_path: Path, mode: str = "normal") -> Path:
+    cli = tmp_path / f"orca-stub-{mode}"
+    cli.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{STUB}' {mode} \"$@\"\n")
+    cli.chmod(0o755)
+    return cli
+
+
+@pytest.fixture
+def stub_runtime(tmp_path, no_ci, monkeypatch):
+    monkeypatch.setattr(runtime, "ORCA_CLI", str(_stub_cli(tmp_path)))
+    root = _new_root(tmp_path)
+    runtime.scaffold(root)
+    runtime.start_serve(root, timeout=30)
+    runtime._save_meta(root, run="run_000001", coordinator="term_000001", worktree=str(root / "repo"))
+    yield root
+    if root.exists() and runtime.serve_running(root):
+        runtime.stop_serve(root, timeout=30)
+
+
+def _calls(root: Path) -> list[list[str]]:
+    p = root / "data" / "stub-calls.jsonl"
+    return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+
+
+def _reach_another_runtime(root: Path) -> None:
+    (root / "data" / "stub-status-id").write_text("00000000-0000-4000-8000-888888888888")
+
+
+def test_the_keeper_binds_the_runtime_and_stops_it_through_its_handle(stub_runtime):
+    root = stub_runtime
+    b = runtime.check_identity(root)
+    assert b["identity"]["pid"] == b["serve_pid"] == runtime.keeper(root)["serve"]
+    assert {t["kind"] for t in b["identity"]["transports"]} == {"unix", "websocket"}
+    assert "authToken" not in b["identity"] and b["identity"]["authToken_sha256"]
+    done = runtime.stop_serve(root, timeout=30)
+    assert done["asked"] == "stop" and [s[0] for s in done["signals"]] == ["SIGINT"]
+    sigs = (root / "data" / "stub-signals.jsonl").read_text()
+    assert '"SIGINT"' in sigs and not runtime.serve_running(root)
+
+
+def test_a_crash_is_a_sigkill_through_the_keepers_handle(stub_runtime):
+    done = runtime.crash_serve(stub_runtime)
+    assert done["asked"] == "crash" and done["returncode"] == -signal.SIGKILL
+    assert not runtime.serve_running(stub_runtime)
+    with pytest.raises(runtime.IsolationError, match="not running"):
+        runtime.orca(stub_runtime, "orchestration", "worker-list")
+
+
+def test_up_refuses_a_mismatched_runtime_before_any_change(tmp_path, no_ci, monkeypatch):
+    monkeypatch.setattr(runtime, "ORCA_CLI", str(_stub_cli(tmp_path, "mismatch")))
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(tmp))
+    monkeypatch.setattr(runtime, "SYSTEM_PATH", ())
+    with pytest.raises(runtime.IsolationError, match="reaches runtime"):
+        runtime.up()
+    (root,) = tmp.glob("malaclaw-iso.*")
+    assert _calls(root) == []  # no repo add, no terminal create, nothing
+    assert not runtime.serve_running(root)
+
+
+def test_the_wrapper_refuses_a_mismatched_runtime(stub_runtime):
+    _reach_another_runtime(stub_runtime)
+    p = subprocess.run([str(stub_runtime / "mcbin" / "orca"), "orchestration", "worker-start", "--task", "t"],
+                       capture_output=True, text=True, env={**os.environ, "CI": ""})
+    assert p.returncode == 70 and "identity mismatch" in p.stderr
+    assert _calls(stub_runtime) == []
+
+
+def test_the_wrapper_refuses_under_ci_and_after_profile_substitution(stub_runtime):
+    wrapper = str(stub_runtime / "mcbin" / "orca")
+    p = subprocess.run([wrapper, "orchestration", "worker-list"], capture_output=True, text=True,
+                       env={**os.environ, "CI": "true"})
+    assert p.returncode == 70 and "CI is set" in p.stderr
+    data = stub_runtime / "data"
+    data.rename(stub_runtime / "data.real")
+    data.symlink_to(stub_runtime / "data.real")
+    try:
+        p = subprocess.run([wrapper, "orchestration", "worker-list"], capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if k != "CI"})
+        assert p.returncode == 70 and "not a real directory" in p.stderr
+    finally:
+        data.unlink()
+        (stub_runtime / "data.real").rename(data)
+    assert _calls(stub_runtime) == []
+
+
+def test_the_wrapper_passes_calls_through_to_the_bound_runtime(stub_runtime):
+    p = subprocess.run([str(stub_runtime / "mcbin" / "orca"), "orchestration", "worker-list", "--json"],
+                       capture_output=True, text=True, env={k: v for k, v in os.environ.items() if k != "CI"})
+    assert p.returncode == 0, p.stderr
+    assert _calls(stub_runtime) == [["orchestration", "worker-list"]]
+
+
+def test_verify_refuses_a_mismatched_runtime_before_any_change(stub_runtime, monkeypatch):
+    monkeypatch.setattr(runtime, "SYSTEM_PATH", ())
+    _reach_another_runtime(stub_runtime)
+    with pytest.raises(runtime.IsolationError, match="identity mismatch"):
+        runtime.verify(stub_runtime, launch=False)
+    with pytest.raises(runtime.IsolationError, match="identity mismatch"):
+        runtime.orca(stub_runtime, "repo", "add", "--path", "x")
+    assert _calls(stub_runtime) == []
+
+
+def test_a_rewritten_runtime_file_is_a_mismatch(stub_runtime):
+    f = stub_runtime / "data" / "orca-runtime.json"
+    info = json.loads(f.read_text())
+    f.write_text(json.dumps({**info, "transports": [{"kind": "websocket", "endpoint": "ws://127.0.0.1:1"}]}))
+    with pytest.raises(runtime.IsolationError, match=r"\['transports'\] changed"):
+        runtime.check_identity(stub_runtime)
+    assert _calls(stub_runtime) == []
+
+
+def test_down_refuses_a_mismatched_runtime_before_any_change(stub_runtime, monkeypatch):
+    forbidden = Forbidden(monkeypatch)
+    _reach_another_runtime(stub_runtime)
+    before = _snapshot(stub_runtime)
+    with pytest.raises(runtime.IsolationError, match="identity mismatch"):
+        runtime.down(stub_runtime, obs=FixedObserver([]), settle=0.2)
+    assert _calls(stub_runtime) == [] and _snapshot(stub_runtime) == before
+    assert forbidden.calls == []
+
+
+def test_down_stops_workers_and_terminals_through_orca_then_the_keeper(stub_runtime, monkeypatch):
+    seen = {}
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path, *a, **k):
+        seen["calls"], seen["serve_running"] = _calls(Path(path)), runtime.serve_running(path)
+        return real_rmtree(path, *a, **k)
+    monkeypatch.setattr(runtime.shutil, "rmtree", rmtree)
+    out = runtime.down(stub_runtime, obs=FixedObserver([]), settle=0.2)
+    assert seen["calls"] == [["orchestration", "worker-list", "--run", "run_000001", "--terminal-state", "active"],
+                             ["orchestration", "worker-stop", "--dispatch", "ctx_000001"],
+                             ["terminal", "list"], ["terminal", "close", "--terminal", "term_000001"]]
+    assert seen["serve_running"] is False and out["serve"]["asked"] == "stop" and not stub_runtime.exists()
+
+
+def test_bind_refuses_a_runtime_outside_the_keepers_child(tmp_path, no_ci, monkeypatch):
+    monkeypatch.setattr(runtime, "ORCA_CLI", str(_stub_cli(tmp_path)))
+    root = _new_root(tmp_path)
+    runtime.scaffold(root)
+    real_bind = runtime.bind
+
+    def bind_with_foreign_pid(r):
+        f = Path(r) / "data" / "orca-runtime.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), "pid": 1}))
+        return real_bind(r)
+    monkeypatch.setattr(runtime, "bind", bind_with_foreign_pid)
+    with pytest.raises(runtime.IsolationError, match="not the serve process"):
+        runtime.start_serve(root, timeout=30)
+    assert not runtime.serve_running(root)
+
+
+def test_the_direct_launcher_runs_the_installed_runtime_itself(scaffolded):
+    with pytest.raises(runtime.IsolationError, match="no installed runtime"):
+        runtime.launch_command(scaffolded, "direct", 1234)
+    art = scaffolded / "data" / "orcad-artifacts" / "plat"
+    (art / "runtimes" / "node-0" / "bin").mkdir(parents=True)
+    (art / "runtimes" / "node-0" / "bin" / "node").write_text("")
+    (art / "9.9.9").mkdir()
+    (art / "9.9.9" / "orcad-server.js").write_text("")
+    argv, env = runtime.launch_command(scaffolded, "direct", 1234)
+    assert argv[:2] == [str(art / "runtimes" / "node-0" / "bin" / "node"), str(art / "9.9.9" / "orcad-server.js")]
+    assert argv[2:6] == ["--bind", "127.0.0.1", "--port", "1234"] and env["ORCA_VERSION"] == "9.9.9"
+    assert env["ORCA_USER_DATA"] == str(scaffolded / "data") and env[ownership.TOKEN_VAR]
+
+
+# -- the runtime directory's ownership record --------------------------------------------------------
+
+def test_a_scaffolded_root_passes_its_own_checks(scaffolded):
+    rec = runtime.record(scaffolded)
+    assert rec["cli"] == runtime.ORCA_CLI
+    assert set(runtime.check_agents(scaffolded, system_path=())) == set(runtime.AGENTS)
 
 
 def test_a_look_alike_root_without_a_record_is_refused_and_left_intact(tmp_path, no_ci):
@@ -209,7 +373,8 @@ def test_a_look_alike_root_without_a_record_is_refused_and_left_intact(tmp_path,
         (root / d).mkdir()
     (root / "data" / "keep.txt").write_text("not the harness's")
     before = _snapshot(root)
-    for call in (runtime.record, runtime.down, runtime.owner, runtime.clean_env, runtime.meta):
+    for call in (runtime.record, runtime.down, runtime.observer, runtime.clean_env, runtime.meta,
+                 runtime.start_serve, runtime.check_identity):
         with pytest.raises(runtime.IsolationError, match="no ownership record"):
             call(root)
     assert _snapshot(root) == before
@@ -228,28 +393,24 @@ def test_a_copied_record_does_not_make_another_directory_a_runtime(tmp_path, no_
     assert _snapshot(fake) == before
 
 
-def test_a_symlinked_root_or_profile_directory_is_refused(tmp_path, no_ci):
-    root = _new_root(tmp_path)
-    runtime.scaffold(root)
+def test_a_symlinked_root_or_profile_directory_is_refused(scaffolded, tmp_path):
     link = Path(os.path.realpath(tmp_path)) / "malaclaw-iso.link"
-    link.symlink_to(root)
+    link.symlink_to(scaffolded)
     with pytest.raises(runtime.IsolationError, match="symlink"):
         runtime.down(link)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    shutil.rmtree(root / "data")
-    (root / "data").symlink_to(elsewhere)
+    shutil.rmtree(scaffolded / "data")
+    (scaffolded / "data").symlink_to(elsewhere)
     with pytest.raises(runtime.IsolationError, match="not a real directory"):
-        runtime.down(root)
-    assert elsewhere.is_dir() and (root / runtime.OWNER_FILE).is_file()
+        runtime.down(scaffolded)
+    assert elsewhere.is_dir() and (scaffolded / runtime.OWNER_FILE).is_file()
 
 
-def test_a_root_shared_with_other_users_or_misnamed_is_refused(tmp_path, no_ci):
-    root = _new_root(tmp_path)
-    runtime.scaffold(root)
-    root.chmod(0o755)
+def test_a_root_shared_with_other_users_or_misnamed_is_refused(scaffolded, tmp_path):
+    scaffolded.chmod(0o755)
     with pytest.raises(runtime.IsolationError, match="private"):
-        runtime.record(root)
+        runtime.record(scaffolded)
     other = _new_root(tmp_path, "some-dir")
     with pytest.raises(runtime.IsolationError):
         runtime.scaffold(other)
@@ -265,13 +426,6 @@ def test_scaffold_claims_only_a_new_empty_directory(tmp_path, no_ci):
 
 
 # -- the fake agents' identity -------------------------------------------------------------------------
-
-@pytest.fixture
-def scaffolded(tmp_path, no_ci):
-    root = _new_root(tmp_path)
-    runtime.scaffold(root)
-    return root
-
 
 def test_a_substituted_agent_script_is_refused(scaffolded):
     agent = scaffolded / "bin" / "claude"
@@ -309,6 +463,7 @@ def test_the_runtime_environment_is_built_from_scratch(scaffolded, monkeypatch):
     assert not [k for k in env if k.startswith(runtime.CREDENTIAL_PREFIXES)]
     assert env["PATH"].split(":")[0] == str(scaffolded / "bin")
     assert env["ORCA_USER_DATA_PATH"] == str(scaffolded / "data")
+    assert env["FAKE_ORCA_AGENT_LEASES"] == str(scaffolded / runtime.LEASES)
 
 
 # -- the CI gate -----------------------------------------------------------------------------------------
@@ -317,9 +472,11 @@ def test_the_harness_refuses_under_ci_before_anything_else(tmp_path, monkeypatch
     assert runtime.gate({"CI": "true"}) and runtime.gate({}) is None
     monkeypatch.setenv("CI", "true")
     root = _new_root(tmp_path)
-    for call in (runtime.scaffold, runtime.record, runtime.down, runtime.verify):
+    for call in (runtime.scaffold, runtime.record, runtime.down, runtime.verify, runtime.start_serve,
+                 runtime.check_identity, runtime.keeper_main):
         with pytest.raises(runtime.IsolationError, match="CI"):
             call(root)
+    assert runtime.wrapper_main(str(root), ["status"]) == 70
     assert list(root.iterdir()) == []
 
 
@@ -343,53 +500,158 @@ def test_the_isolated_proofs_are_skipped_under_ci_and_by_default():
         assert "skipped" in r.stdout and "passed" not in r.stdout
 
 
-# -- the fake agent's path confinement ------------------------------------------------------------------
+# -- the fake agent: descriptor-relative writes, heartbeat, leases ----------------------------------------
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     root = Path(os.path.realpath(tmp_path)) / "work"
-    root.mkdir()
+    (root / ".leases").mkdir(parents=True)
     monkeypatch.setenv("FAKE_ORCA_AGENT_ROOT", str(root))
+    monkeypatch.setenv("FAKE_ORCA_AGENT_LEASES", str(root / ".leases"))
+    monkeypatch.delenv("FAKE_ORCA_AGENT_LOG", raising=False)
     spec = importlib.util.spec_from_file_location("fake_orca_agent_under_test", HERE / "fakes" / "fake_orca_agent.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod, root
+    outside = Path(os.path.realpath(tmp_path)) / "outside"
+    outside.mkdir()
+    return mod, root, outside
 
 
-def test_the_fake_agent_writes_only_inside_its_root(fake, tmp_path):
-    mod, root = fake
+def test_the_fake_agent_writes_only_inside_its_root(fake):
+    mod, root, outside = fake
     stage = root / "stage" / "out"
-    assert mod.confine(str(root / "counter")) == root / "counter"
-    assert mod.confine("a/b.txt", base=stage) == stage / "a" / "b.txt"
-    for bad in ("/etc/passwd", str(tmp_path / "outside"), str(root / ".." / "x")):
+    mod.write_inside(str(root / "counter"), "1")
+    mod.write_inside("a/b.txt", "x", base=stage)
+    assert (stage / "a" / "b.txt").read_text() == "x" and mod.read_inside(str(root / "counter")) == "1"
+    for bad in ("/etc/passwd", str(outside / "x"), str(root / ".." / "outside" / "x"), "relative"):
         with pytest.raises(mod.Escape):
-            mod.confine(bad)
+            mod.write_inside(bad, "x")
     for bad in ("/abs.txt", "../x", "a/../../x", ""):
         with pytest.raises(mod.Escape):
-            mod.confine(bad, base=stage)
-
-
-def test_the_fake_agent_refuses_symlinks_on_the_way(fake, tmp_path):
-    mod, root = fake
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (root / "link").symlink_to(outside)
-    with pytest.raises(mod.Escape):
-        mod.confine(str(root / "link" / "f.txt"))
-    with pytest.raises(mod.Escape):
-        mod.write_inside(root / "link" / "f.txt", "x")
-    (root / "file-link").symlink_to(outside / "target")
-    with pytest.raises(mod.Escape):
-        mod.confine(str(root / "file-link"))
-    with pytest.raises(OSError):
-        mod.write_inside(root / "file-link", "x")  # O_NOFOLLOW
+            mod.write_inside(bad, "x", base=stage)
     assert list(outside.iterdir()) == []
-    mod.write_inside(root / "d" / "ok.txt", "fine")
-    assert (root / "d" / "ok.txt").read_text() == "fine"
+
+
+def test_a_symlinked_middle_directory_is_refused(fake):
+    mod, root, outside = fake
+    (root / "a").mkdir()
+    (root / "a" / "mid").symlink_to(outside)
+    with pytest.raises(mod.Escape, match="not a real directory"):
+        mod.write_inside(str(root / "a" / "mid" / "deeper" / "f.txt"), "x")
+    with pytest.raises(mod.Escape):
+        mod.write_inside("mid/f.txt", "x", base=root / "a")
+    with pytest.raises(mod.Escape):
+        mod.read_inside(str(root / "a" / "mid" / "f.txt"))
+    assert list(outside.iterdir()) == []
+
+
+def test_a_symlinked_or_hard_linked_target_is_refused_and_left_unchanged(fake):
+    mod, root, outside = fake
+    victim = outside / "victim.txt"
+    victim.write_text("original")
+    (root / "sym.txt").symlink_to(victim)
+    with pytest.raises(mod.Escape):
+        mod.write_inside(str(root / "sym.txt"), "overwritten")
+    inside_victim = root / "own.txt"
+    inside_victim.write_text("original")
+    os.link(inside_victim, root / "hard.txt")
+    with pytest.raises(mod.Escape, match="single link"):
+        mod.write_inside(str(root / "hard.txt"), "overwritten")
+    assert victim.read_text() == "original" and inside_victim.read_text() == "original"
+
+
+def test_a_fifo_target_is_refused_without_blocking(fake):
+    mod, root, _outside = fake
+    os.mkfifo(root / "pipe")
+    result = {}
+
+    def attempt():
+        try:
+            mod.write_inside(str(root / "pipe"), "x")
+            result["outcome"] = "written"
+        except mod.Escape:
+            result["outcome"] = "refused"
+    t = threading.Thread(target=attempt, daemon=True)
+    t.start()
+    t.join(5)
+    assert result.get("outcome") == "refused"
+
+
+def test_the_heartbeat_keeps_its_descriptor_when_the_target_is_replaced(fake):
+    mod, root, outside = fake
+    beat, elsewhere = root / "heartbeat", outside / "redirected"
+    stop = mod.start_heartbeat(str(beat), interval=0.05)
+    try:
+        time.sleep(0.3)
+        beat.rename(root / "heartbeat.moved")
+        beat.symlink_to(elsewhere)  # the path now points outside
+        size = (root / "heartbeat.moved").stat().st_size
+        time.sleep(0.3)
+        assert (root / "heartbeat.moved").stat().st_size > size  # still writing through the first descriptor
+        assert not elsewhere.exists()
+    finally:
+        stop.set()
+
+
+def test_the_heartbeat_refuses_a_target_that_is_a_symlink(fake):
+    mod, root, outside = fake
+    (root / "hb").symlink_to(outside / "hb")
+    with pytest.raises(mod.Escape):
+        mod.start_heartbeat(str(root / "hb"))
+    assert list(outside.iterdir()) == []
+
+
+def test_a_lease_ends_its_holder_when_deleted_or_timed_out(fake):
+    mod, root, _outside = fake
+    ended = []
+    lease = mod.make_lease(str(root / ".leases"), "t.lease")
+    mod.hold_lease(lease, ttl=60, on_end=ended.append, interval=0.05, watch_parent=False)
+    time.sleep(0.2)
+    assert ended == []
+    os.unlink(lease)
+    deadline = time.time() + 2
+    while not ended and time.time() < deadline:
+        time.sleep(0.05)
+    assert ended == ["lease deleted"]
+    lease2 = mod.make_lease(str(root / ".leases"), "t2.lease")
+    mod.hold_lease(lease2, ttl=0.2, on_end=ended.append, interval=0.05, watch_parent=False)
+    time.sleep(0.6)
+    assert ended[-1] == "timeout"
+
+
+def test_a_sleeper_leaves_once_its_lease_is_deleted(fake, monkeypatch):
+    mod, root, _outside = fake
+    monkeypatch.setenv(ownership.TOKEN_VAR, TOKEN)
+    pid = mod.spawn("child", False, str(root / ".leases"))
+    (lease,) = (root / ".leases").glob("child-*.lease")
+    time.sleep(1.5)
+    assert os.waitpid(pid, os.WNOHANG) == (0, 0)  # still running while the lease exists
+    lease.unlink()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        done, _status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        time.sleep(0.1)
+    assert done == pid
 
 
 def test_the_fake_agent_writes_nothing_without_a_root(fake, monkeypatch):
-    mod, root = fake
+    mod, root, _outside = fake
     monkeypatch.delenv("FAKE_ORCA_AGENT_ROOT")
     with pytest.raises(mod.Escape):
-        mod.confine(str(root / "counter"))
+        mod.write_inside(str(root / "counter"), "x")
+
+
+def test_the_agent_also_leaves_when_the_tests_own_lease_is_deleted(fake, monkeypatch):
+    mod, root, _outside = fake
+    ended = []
+    monkeypatch.setattr(mod, "LEAVE", ended.append)
+    test_leases = root / "t1" / "leases"
+    assert mod._follow({"lease_dir": str(test_leases)}, None, None) is True
+    (lease,) = test_leases.glob("agent-*.lease")
+    lease.unlink()
+    deadline = time.time() + 3
+    while not ended and time.time() < deadline:
+        time.sleep(0.05)
+    assert ended == ["lease deleted"]

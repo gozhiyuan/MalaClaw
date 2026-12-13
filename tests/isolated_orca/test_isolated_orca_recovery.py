@@ -224,13 +224,17 @@ def test_worker_tree_survivors_by_ending(proof, ending):
 
 
 def test_runtime_crash_is_reported_truthfully(proof):
+    """The runtime is SIGKILLed while a worker runs, then restarted. The keeper runs the runtime directly as its
+    own child (Orca's bundled node with orcad-server.js), bypassing the `orca serve` launcher, which only
+    re-spawns the runtime and forwards signals. The crash therefore covers the runtime, not the launcher."""
     beat, pf = proof.tmp / "heartbeat", proof.pidfile("crash")
     res = proof.start(proof.job({"files": {"bundle/a.txt": "a"}, "heartbeat": str(beat), "pidfile": str(pf),
                                  "finish": "hang"}, name="crash"))
     run, d = res["run"], res["dispatch"]
     wait_until(lambda: beat.exists(), 60)
     before = proof.show(d).get("result")
-    killed = runtime.kill_runtime(proof.root)
+    runtime_before = runtime.runtime_pid(proof.root)
+    killed = runtime.crash_serve(proof.root)  # the keeper SIGKILLs serve, its own child, through the Popen handle
     t_kill = time.time()
     time.sleep(3)
     beat_during = beat.stat().st_mtime > t_kill + 1
@@ -244,7 +248,8 @@ def test_runtime_crash_is_reported_truthfully(proof):
     beat_after = beat.stat().st_mtime > t_up + 5
     collected = proof.collect(run)
     resume_rc, resume = proof.resume(run)
-    proof.record("runtime_crash", {"killed_runtime_pid": killed, "before": before, "after": shows,
+    proof.record("runtime_crash", {"crashed_serve": killed, "runtime_pid_before": runtime_before,
+                                   "runtime_alive_after_crash": runtime.alive(runtime_before or 0), "before": before, "after": shows,
                                    "heartbeat_while_down": beat_during, "heartbeat_after_restart": beat_after,
                                    "collect": collected, "attempt": proof.attempt(run), "run": proof.run_row(run),
                                    "resume": [resume_rc, resume], "isolation_after_restart": verify})
