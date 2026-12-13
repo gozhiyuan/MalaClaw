@@ -981,3 +981,23 @@ def test_the_keeper_is_matched_by_its_arguments_even_when_the_interpreter_path_c
     assert runtime._is_keeper_command(root, f"/framework/Python.app/Contents/MacOS/Python {tail}", argv)
     assert not runtime._is_keeper_command(root, f"/venv/bin/python {tail}/other", argv)
     assert not runtime._is_keeper_command(root, f"/venv/bin/python {runtime.HERE}/runtime.py keep {root}x", argv)
+
+
+def test_the_keeper_launch_waits_out_a_process_name_shown_during_exec(tmp_path, no_ci, monkeypatch):
+    monkeypatch.setattr(runtime, "ORCA_CLI", str(_stub_cli(tmp_path)))
+    root = _new_root(tmp_path)
+    runtime.scaffold(root)
+    real, seen = runtime._proc_id, []
+
+    def first_name_only(pid):
+        out = real(pid)
+        if out and not seen:
+            seen.append(pid)
+            return out[0], out[1], "(python3)"  # how ps shows a process whose arguments are not readable yet
+        return out
+    monkeypatch.setattr(runtime, "_proc_id", first_name_only)
+    runtime.start_serve(root, timeout=30)
+    try:
+        assert seen and runtime.check_identity(root)["keeper_pid"] == seen[0]
+    finally:
+        runtime.stop_serve(root, timeout=30)

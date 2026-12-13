@@ -619,7 +619,12 @@ def start_serve(root: Path, timeout: float = 120, launcher: str | None = None) -
                           stdout=klog, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=root,
                           start_new_session=True)
     KEEPERS[str(root)] = kp
-    kid = _proc_id(kp.pid)  # our own unreaped child: its pid cannot have been reused
+    # Our own unreaped child, so its pid cannot have been reused. Right after exec, ps may show only the process
+    # name, e.g. "(python3.12)", until the arguments can be read: wait briefly for them.
+    until, kid = time.time() + 10, _proc_id(kp.pid)
+    while kid is not None and not _is_keeper_command(root, kid[2], argv) and time.time() < until:
+        time.sleep(0.05)
+        kid = _proc_id(kp.pid) if kp.poll() is None else None
     if kid is None or not _is_keeper_command(root, kid[2], argv):
         raise IsolationError(f"the keeper exited at once or runs something else ({kid}); see logs/keeper.log")
     # The argv list of the child we opened, kept as a list so spaces inside paths survive.
