@@ -50,7 +50,10 @@ class Proof:
                 "LANG": "en_US.UTF-8", "MALACLAW_HOME": str(self.mc_home),
                 "MALACLAW_ORCA": str(self.root / "mcbin" / "orca"), "MALACLAW_MAX_WORKERS": "16",
                 # malaclaw runs as the Run's coordinator would: inside the coordinator's terminal
-                "ORCA_TERMINAL_HANDLE": self.meta["coordinator"]}
+                "ORCA_TERMINAL_HANDLE": self.meta["coordinator"],
+                # the run token: malaclaw and every `orca` wrapper it starts are provably this run's, so one left
+                # behind (a test kills malaclaw mid-start) can be stopped by `down`
+                runtime.TOKEN_VAR: runtime.record(self.root)["token"]}
 
     def mc(self, *args: str, timeout: float = 240) -> tuple[int, str, str]:
         p = subprocess.run([sys.executable, "-c", MC, *args], env=self.env(), capture_output=True, text=True,
