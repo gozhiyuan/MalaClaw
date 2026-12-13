@@ -210,19 +210,30 @@ class WaitUnavailable(RuntimeError):
     """The validator cannot be waited for, so its exit cannot be told apart from a running process."""
 
 
+# A `ps -o stat=` state: one state letter, then only flag characters. The union of macOS ps(1) (states I R S T U
+# Z; flags + < > A E H L N S V W X s) and Linux procps (states D I R S T t W X Z; flags < N L s l +), since the
+# probe also runs on Linux in the tests. Anything else is not a state.
+PS_STATE = re.compile(r"[DIRSTUWXZt][+<>AEHLNSVWXls]*")
+
+
 def _ps_exited(pid: int) -> bool:
     """Without os.waitid (macOS before Python 3.13), `ps` tells an exited child, a zombie until reaped, from a
-    running one. The child counts as exited only when `ps` succeeds and reports its state as a zombie; a `ps`
-    that cannot be run, exits nonzero or reports nothing usable is an error, never taken to mean it exited."""
+    running one. The child counts as exited only when `ps` succeeds and reports a well-formed zombie state; a
+    `ps` that cannot be run, exits nonzero, or prints anything but one well-formed state is an error, never
+    taken to mean the child exited or is running."""
     need = "on macOS before Python 3.13 it is needed to wait for a validator"
     try:
-        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
                              env={**os.environ, "LC_ALL": "C"}, timeout=10)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise WaitUnavailable(f"`ps` could not be run ({e}); {need}") from e
-    stat = out.stdout.strip()
-    if out.returncode != 0 or not re.fullmatch(r"[A-Za-z][A-Za-z<+]*", stat):
-        detail = out.stderr.strip()[:200] or "no output"
+    detail = out.stderr.decode("utf-8", "replace").strip()[:200] or "no output"
+    try:
+        stat = out.stdout.decode("ascii").strip()
+    except UnicodeDecodeError as e:
+        raise WaitUnavailable(f"`ps` printed undecodable output for the validator (exit {out.returncode}, "
+                              f"stderr: {detail}); {need}") from e
+    if out.returncode != 0 or not PS_STATE.fullmatch(stat):
         raise WaitUnavailable(f"`ps` gave no usable state for the validator (exit {out.returncode}, "
                               f"stdout {stat[:40]!r}, stderr: {detail}); {need}")
     return stat.startswith("Z")

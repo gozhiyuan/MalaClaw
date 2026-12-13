@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -480,21 +482,62 @@ def test_without_waitid_or_ps_the_validator_is_an_error_not_an_exit(out, monkeyp
     assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
 
 
-@pytest.mark.parametrize("code, stdout", [(1, ""), (0, ""), (0, "no state here")])
-def test_without_waitid_a_ps_without_a_usable_state_is_an_error_not_an_exit(out, monkeypatch, fake_bin, tmp_path,
-                                                                            code, stdout):
-    # `ps` exiting 1 ("no such process") or printing nothing usable must never count as the validator exiting.
-    monkeypatch.delattr(os, "waitid", raising=False)
+def _fake_ps(tmp_path, monkeypatch, fake_bin, code, stdout):
     ps_dir = tmp_path / "ps bin"
     ps_dir.mkdir()
-    (ps_dir / "ps").write_text(f"#!/bin/sh\nprintf '%s' '{stdout}'\nexit {code}\n")
+    (ps_dir / "ps").write_text(f"#!/bin/sh\nprintf '{stdout}'\nexit {code}\n")
     (ps_dir / "ps").chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{ps_dir}")
+
+
+@pytest.mark.parametrize("code, stdout", [
+    (1, ""), (0, ""), (0, "no state here"),
+    (0, "Zqx"),       # a zombie letter followed by characters that are not flags
+    (0, "hello"),     # one word, but not a state
+    (0, "Ss Ss"),     # two states
+])
+def test_without_waitid_a_ps_without_a_usable_state_is_an_error_not_an_exit(out, monkeypatch, fake_bin, tmp_path,
+                                                                            code, stdout):
+    # `ps` exiting 1 ("no such process") or printing anything but one state must never count as exited or running.
+    monkeypatch.delattr(os, "waitid", raising=False)
+    _fake_ps(tmp_path, monkeypatch, fake_bin, code, stdout)
     result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
     assert result == "error" and results[0].exit_code is None
     assert any("`ps` gave no usable state" in p and f"exit {code}" in p for p in results[0].problems), \
         results[0].problems
     assert not (out.parent / "reports" / "mrmaliang.validate-bundle.json").exists()  # stopped, never finished
+
+
+@pytest.mark.parametrize("stat, exited", [
+    ("Ss", False), ("R+", False), ("S<s", False), ("SN", False), ("Sl", False), ("D", False), ("I", False),
+    ("U", False), ("T", False), ("t", False), ("Z", True), ("Z+", True), ("Zs", True),
+])
+def test_ps_states_parse_as_running_or_zombie(monkeypatch, stat, exited):
+    from malaclaw import accept as accept_mod
+
+    done = subprocess.CompletedProcess([], 0, f"{stat}\n".encode(), b"")
+    monkeypatch.setattr(accept_mod.subprocess, "run", lambda *a, **k: done)
+    assert accept_mod._ps_exited(12345) is exited
+
+
+def test_without_waitid_undecodable_ps_output_is_an_error_and_the_validator_is_reaped(out, monkeypatch, fake_bin,
+                                                                                    tmp_path):
+    monkeypatch.delattr(os, "waitid", raising=False)
+    _fake_ps(tmp_path, monkeypatch, fake_bin, 0, "\\377\\376Z")
+    started = []
+
+    class Recording(subprocess.Popen):
+        def __init__(self, argv, *a, **k):
+            super().__init__(argv, *a, **k)
+            if Path(argv[0]).name == "mrmaliang":
+                started.append(self)
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    result, results = run(out, monkeypatch, {"validate-bundle": {"sleep": 30}}, GATE)
+    assert result == "error" and results[0].exit_code is None
+    assert any("`ps` printed undecodable output" in p for p in results[0].problems), results[0].problems
+    assert len(started) == 1 and started[0].returncode == -signal.SIGKILL  # stopped and waited for
+    with pytest.raises(ProcessLookupError):  # reaped: the pid no longer exists, not even as a zombie
+        os.kill(started[0].pid, 0)
 
 # -- producer output must match its report byte for byte -----------------------------------------------
 
