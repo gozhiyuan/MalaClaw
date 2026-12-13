@@ -8,7 +8,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -42,6 +41,8 @@ class Proof:
         w.chmod(0o755)
         self.pidfiles: list[Path] = []
         self.dispatches: list[str] = []
+        self.stop_file = tmp / ".stop-sleepers"  # the sleepers of this test's scenarios exit once it exists
+        self.starts: dict[int, str] = {}
 
     # -- MalaClaw ----------------------------------------------------------------------------------
     def env(self) -> dict:
@@ -64,6 +65,7 @@ class Proof:
             outputs: tuple[str, ...] = ("bundle/s.txt",)) -> Path:
         from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
 
+        scenario = {"stop_file": str(self.stop_file), **scenario}
         prompt = f"Offline proof job {name}.\n\nFAKE-AGENT: {json.dumps(scenario)}\n"
         spec = JobSpec(app="proofs", job_type=name, version="1", inputs={"n": str(time.time_ns())},
                        adapter="orca", prompt=prompt, outputs=list(outputs), limits=Limits(wall_seconds=wall),
@@ -178,19 +180,31 @@ class Proof:
         self.pidfiles.append(p)
         return p
 
-    def pids(self, pidfile: Path) -> dict:
-        return json.loads(pidfile.read_text()) if pidfile.exists() else {}
-
     def survivors(self, pids: dict) -> dict:
-        return {k: v for k, v in pids.items() if v > 0 and runtime.alive(v)}
+        """Which recorded processes still run: observation only. A PID counts only while its start time is the
+        one first seen for it, so a reused PID is never reported as a survivor."""
+        from ownership import read_proc
+
+        out = {}
+        for k, v in pids.items():
+            info = read_proc(v) if v > 0 else None
+            if info is None:
+                continue
+            first = self.starts.setdefault(v, info.start)
+            if first == info.start and runtime.alive(v):
+                out[k] = v
+        return out
+
+    def pids(self, pidfile: Path) -> dict:
+        pids = json.loads(pidfile.read_text()) if pidfile.exists() else {}
+        self.survivors(pids)  # note each start time as early as possible
+        return pids
 
     def cleanup(self) -> None:
+        """No signals: Orca stops this test's dispatches, and its sleepers exit on their stop file."""
         self.faults()
-        for d in self.dispatches:  # stop whatever a failed test left running, in the isolated runtime only
+        for d in self.dispatches:
             show = (self.show(d).get("result") or {})
             if show.get("liveness") not in (None, "exited") or show.get("terminalState") == "active":
                 runtime.orca(self.root, "orchestration", "worker-stop", "--dispatch", d)
-        for pf in self.pidfiles:
-            for pid in self.pids(pf).values():
-                if pid > 0 and runtime.alive(pid) and runtime.owns(self.root, pid):
-                    runtime.signal_owned(self.root, pid, signal.SIGKILL)
+        self.stop_file.touch()

@@ -32,10 +32,18 @@ OK_STATES, FAILED_STATES = {"succeeded", "completed", "done"}, {"failed", "cance
 PENDING_STATES, RUNNING_STATES = {"pending", "queued", "starting"}, {"ready", "running", "working"}
 FAILURE_KEYS = {"lastFailure", "terminationReason", "stopReason"}
 # An agent that stops on a provider limit says so on its terminal, while Orca only records that it exited. The
-# terminal is free text, so only these provider messages count, and only in its last lines.
-TAIL_QUOTA_RE = re.compile(r"usage limit (?:reached|exceeded)|hit your usage limit|rate limit (?:reached|exceeded)"
-                           r"|quota exceeded|out of credits", re.I)
+# terminal is free text, so only complete provider messages that were actually observed count: each pattern must
+# match a whole line (after stripping terminal escapes and surrounding blanks), and only in the last lines.
+TAIL_QUOTA_LINES = (
+    # Claude Code, as recorded from a worker's terminal (tests/fixtures/orca/worker-read-usage-limit-tail.json)
+    re.compile(r"Claude usage limit reached\. Your limit will reset at \d{1,2}(?::\d{2})?\s?(?:am|pm) \([^()]+\)\."),
+)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 TAIL_LINES = 6
+
+
+def tail_says_quota(lines: list[str]) -> bool:
+    return any(rx.fullmatch(ANSI_RE.sub("", ln).strip()) for ln in lines for rx in TAIL_QUOTA_LINES)
 # worker-start errors that Orca (1.4.306) returns before it creates a dispatch, as observed against a real
 # runtime; any other error may follow a dispatch and is reconciled by dispatch.
 PRE_DISPATCH_CODES = {"invalid_argument", "task_not_found", "task_not_startable", "run_not_found", "run_required",
@@ -238,7 +246,7 @@ class OrcaBackend:
         # never end a lost or still-live dispatch.
         if obs == "reported_failed" and liveness == "exited" and not limit:
             tail = self._tail(h)
-            limit = any(TAIL_QUOTA_RE.search(line) for line in tail)
+            limit = tail_says_quota(tail)
             if limit:
                 failure = (failure + " " + " | ".join(tail)).strip()
         return Observation(obs, liveness, limit, failure[:500])

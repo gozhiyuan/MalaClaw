@@ -315,9 +315,38 @@ def test_failed_worker_without_a_limit_message_stays_failed(env):
     assert env.store.get_run(res["run"])["reason"] == "worker_failed"
 
 
+LIMIT_LINE = "Claude usage limit reached. Your limit will reset at 3pm (UTC)."
+
+
+def _failed_with_tail(env, tail):
+    res = env.start()
+    env.script(tail={res["dispatch"]: tail})
+    fake_orca.report(env.state_path, res["dispatch"], state_="failed", lastFailure="The worker's agent exited")
+    return env.collect(res["run"])
+
+
+def test_limit_message_quoted_by_the_worker_is_an_ordinary_failure(env):
+    assert _failed_with_tail(env, ["Reproduced the bug report:", f'"{LIMIT_LINE}"', "Tests failed."]) \
+        == {"result": "failed"}
+
+
+def test_negated_limit_message_is_an_ordinary_failure(env):
+    assert _failed_with_tail(env, [f"Not a provider problem: {LIMIT_LINE}", "Exiting."]) == {"result": "failed"}
+
+
+def test_limit_message_in_assertion_output_is_an_ordinary_failure(env):
+    assert _failed_with_tail(env, [f"E       AssertionError: {LIMIT_LINE}", "1 failed in 0.1s"]) \
+        == {"result": "failed"}
+
+
+def test_complete_limit_line_with_terminal_escapes_blocks(env):
+    assert _failed_with_tail(env, ["Working...", f"\x1b[31m{LIMIT_LINE}\x1b[0m  ", "$ "]) \
+        == {"result": "provider_quota"}
+
+
 def test_limit_message_scrolled_out_of_the_last_lines_does_not_count(env):
     res = env.start()
-    tail = ["Claude usage limit reached."] + [f"line {i}" for i in range(orca_backend.TAIL_LINES)]
+    tail = [LIMIT_LINE] + [f"line {i}" for i in range(orca_backend.TAIL_LINES)]
     env.script(tail={res["dispatch"]: tail})
     fake_orca.report(env.state_path, res["dispatch"], state_="failed", lastFailure="The worker's agent exited")
     assert env.collect(res["run"]) == {"result": "failed"}
@@ -326,7 +355,7 @@ def test_limit_message_scrolled_out_of_the_last_lines_does_not_count(env):
 def test_limit_text_on_the_terminal_of_a_lost_worker_does_not_end_the_attempt(env):
     res = env.start()
     d = res["dispatch"]
-    env.script(tail={d: ["Claude usage limit reached."]})
+    env.script(tail={d: [LIMIT_LINE]})
     fake_orca.update(env.state_path, lambda s: next(x for x in s["dispatches"] if x["dispatchId"] == d).update(
         liveness="unverifiable"))
     assert env.collect(res["run"]) == {"result": "uncertain"}

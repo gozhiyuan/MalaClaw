@@ -71,8 +71,9 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 - The wall limit is soft: `collect` stops a dispatch past its deadline when it runs. Usage is one known
   invocation with unknown tokens; budgets stay native-only.
 - `cancel` and the soft deadline stop the dispatch with `worker-stop`. Orca ends the agent and its direct
-  children; processes the agent detached (backgrounded, `nohup`, `setsid`) can keep running. Nothing from an
-  ended attempt is published afterwards. After `worker_done`, Orca keeps the agent idle until it releases the
+  children; processes the agent detached (backgrounded, `nohup`, `setsid`) can keep running. The fence refuses
+  later publication under the ended attempt's identity, but it does not stop such a survivor from writing
+  through the stage path (see the fallback note below). After `worker_done`, Orca keeps the agent idle until it releases the
   terminal on its own (about two minutes); a resume waits for that.
 - A usage limit is also recognised from the provider's message in the last lines of the worker's terminal,
   because Orca itself records only that the agent exited.
@@ -106,7 +107,9 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
 - A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
   re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.
   The previous contents move aside to `<stage>.prev-<attempt>` (recorded as that attempt's workdir) and stay
-  until you delete them.
+  until you delete them. A process the previous worker detached can still write through the stage path once
+  the resume has recreated it, and those files are then accepted as the new attempt's output: the fence does
+  not cover that. Check that no detached process of an ended attempt survives before resuming.
 - A resume never sends a fresh `worker-start` for an attempt that may have dispatched. Without a confirmed
   dispatch, it starts the Task afresh only when the previous attempt provably never sent `worker-start`
   (refused, lost before the start, preparation failed, or cancelled while reserved). An attempt that reached

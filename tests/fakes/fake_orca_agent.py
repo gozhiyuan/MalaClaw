@@ -24,11 +24,20 @@ Scenario keys (all optional):
   delete     list of relative paths removed from out/ before `files` are written
   turns, counter  a list of scenarios and a counter file: the n-th turn for the Task uses turns[n] (the last
              one repeats), merged over the other keys
+  stop_file  absolute path: the sleepers of this scenario exit once it exists
+  probe      a nonce: logged with this process's own path and content hash (the harness's launch check)
+
+Every path the brief names (the stage, and pidfile, heartbeat, listing, counter, stop_file) must lie inside
+FAKE_ORCA_AGENT_ROOT, a directory the test owns; `files` and `delete` entries must be relative paths inside the
+stage's out/. Absolute paths there, `..`, and symlinks anywhere along a path are refused, and nothing is written
+when FAKE_ORCA_AGENT_ROOT is unset. Sleepers carry `malaclaw-fake-sleeper:<MALACLAW_ISO_TOKEN>` as their last
+argument and exit by themselves once FAKE_ORCA_AGENT_STOP or their stop_file exists (or after 30 minutes).
 Hook events are delivered by running the commands of the hook plugin Orca names in ORCA_CLAUDE_HOOK_PLUGIN_DIR,
 as the real agent would.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -101,20 +110,78 @@ def orca(*args: str) -> int:
     return p.returncode
 
 
-def spawn(kind: str, ignore: bool) -> int:
-    trap = "trap '' TERM HUP INT; " if ignore else ""
-    sleeper = f"{trap}while :; do sleep 1; done"
-    mark = "malaclaw-fake-sleeper"  # $0 of every sleeper, so a harness can find leftovers
+class Escape(ValueError):
+    """A path from the brief points outside the directory the test owns."""
+
+
+def allowed_root() -> Path:
+    root = os.environ.get("FAKE_ORCA_AGENT_ROOT")
+    if not root or not os.path.isabs(root):
+        raise Escape("FAKE_ORCA_AGENT_ROOT is not set to an absolute directory")
+    return Path(os.path.realpath(root))
+
+
+def confine(path: str, base: Path | None = None) -> Path:
+    """`path` (absolute, or relative to `base`) as a path inside the allowed root with no symlink on the way."""
+    root = allowed_root()
+    if base is None:
+        if not os.path.isabs(path):
+            raise Escape(f"{path!r} is not absolute")
+        p = Path(os.path.normpath(path))
+    else:
+        if os.path.isabs(path) or ".." in Path(path).parts or not path:
+            raise Escape(f"{path!r} must be a relative path inside the stage")
+        p = Path(os.path.normpath(base / path))
+    p = Path(str(p).replace("/var/", "/private/var/", 1)) if str(p).startswith("/var/") else p
+    if p != root and root not in p.parents:
+        raise Escape(f"{path!r} is outside {root}")
+    cur = root
+    for part in p.relative_to(root).parts:  # every existing component, the last one included, must be real
+        cur = cur / part
+        if os.path.islink(cur):
+            raise Escape(f"{cur} is a symlink")
+    return p
+
+
+def write_inside(p: Path, body: str) -> None:
+    root = allowed_root()
+    cur = root
+    for part in p.parent.relative_to(root).parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            raise Escape(f"{cur} is a symlink")
+        if not cur.exists():
+            cur.mkdir()
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(body)
+
+
+SLEEP_LOOP = ('n=0; while [ "$n" -lt 1800 ] && [ ! -e "$FAKE_STOP_ALL" ] && [ ! -e "$FAKE_STOP_TEST" ]; '
+              'do sleep 1; n=$((n+1)); done')
+
+
+def spawn(kind: str, ignore: bool, stop_file: str) -> int:
+    loop = ("trap '' TERM HUP INT; " if ignore else "") + SLEEP_LOOP
+    mark = f"malaclaw-fake-sleeper:{os.environ.get('MALACLAW_ISO_TOKEN', 'none')}"  # last argv word of each sleeper
+    env = {**os.environ, "FAKE_STOP_ALL": os.environ.get("FAKE_ORCA_AGENT_STOP") or "/nonexistent/stop",
+           "FAKE_STOP_TEST": stop_file or "/nonexistent/stop", "FAKE_LOOP": loop, "FAKE_MARK": mark}
     if kind == "child":
-        return subprocess.Popen(["/bin/sh", "-c", sleeper, mark]).pid
-    inner = {"bg": f"/bin/sh -c \"{sleeper}\" {mark} >/dev/null 2>&1 & echo $!",
-             "nohup": f"nohup /bin/sh -c \"{sleeper}\" {mark} >/dev/null 2>&1 & echo $!",
+        return subprocess.Popen(["/bin/sh", "-c", loop, mark], env=env).pid
+    inner = {"bg": '/bin/sh -c "$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!',
+             "nohup": 'nohup /bin/sh -c "$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!',
              "setsid": "/usr/bin/python3 -c 'import os,sys; os.setsid(); "
                        "os.execv(\"/bin/sh\", [\"sh\", \"-c\", sys.argv[1], sys.argv[2]])' "
-                       f"\"{sleeper}\" {mark} >/dev/null 2>&1 & echo $!"}[kind]
+                       '"$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!'}[kind]
     # A shell starts the grandchild in the background and exits, so the grandchild's parent is gone.
-    out = subprocess.run(["/bin/sh", "-c", inner], capture_output=True, text=True).stdout.split()
+    out = subprocess.run(["/bin/sh", "-c", inner], capture_output=True, text=True, env=env).stdout.split()
     return int(out[-1]) if out else -1
+
+
+def self_identity() -> dict:
+    exe = os.path.realpath(sys.argv[0])
+    with open(exe, "rb") as f:
+        return {"exe": exe, "sha256": hashlib.sha256(f.read()).hexdigest()}
 
 
 def run_turn(text: str) -> bool:
@@ -126,34 +193,54 @@ def run_turn(text: str) -> bool:
     stage = re.search(r"^MALACLAW-STAGE: (.+?)\s*$", text, re.M)
     m = re.search(r"^FAKE-AGENT: (\{.*\})\s*$", text, re.M)
     scenario = json.loads(m.group(1)) if m else {}
+    if scenario.get("probe"):
+        log(probe=str(scenario["probe"]), **self_identity())
+    try:
+        return _follow(scenario, ids, stage)
+    except Escape as e:  # refuse the whole scenario: report failure, write nothing more
+        log(refused=str(e))
+        if ids:
+            frm, task, dispatch = ids.groups()
+            orca("send", "--from", frm, "--type", "worker_done", "--subject", "fake refused its scenario",
+                 "--body", f"A scenario path was refused: {e}. Nothing was written there. Nothing is left.",
+                 "--task-id", task, "--dispatch-id", dispatch, "--outcome", "failed")
+        hook("Stop", stop_hook_active=False)
+        return True
+
+
+def _follow(scenario: dict, ids, stage) -> bool:
     if scenario.get("turns") and scenario.get("counter"):  # the Task's n-th dispatch follows turns[n]
-        counter = Path(scenario["counter"])
+        counter = confine(scenario["counter"])
         n = int(counter.read_text()) if counter.exists() else 0
-        counter.write_text(str(n + 1))
+        write_inside(counter, str(n + 1))
         scenario = {**scenario, **scenario["turns"][min(n, len(scenario["turns"]) - 1)]}
     log(turn=True, ids=ids.groups() if ids else None, stage=stage.group(1) if stage else None, scenario=scenario)
+    paths = {k: confine(scenario[k]) for k in ("pidfile", "heartbeat", "listing", "stop_file") if scenario.get(k)}
     ignore = bool(scenario.get("ignore_signals"))
     if ignore:
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(s, signal.SIG_IGN)
     if stage:
-        out = Path(stage.group(1)) / "out"
-        if scenario.get("listing"):
-            Path(scenario["listing"]).write_text(json.dumps(sorted(
-                str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())))
+        out = confine(stage.group(1)) / "out"
+        confine(str(out))
+        if "listing" in paths:
+            write_inside(paths["listing"], json.dumps(sorted(
+                str(p.relative_to(out)) for p in out.rglob("*") if p.is_file() and not p.is_symlink())))
         for rel in scenario.get("delete", []):
-            (out / rel).unlink(missing_ok=True)
+            p = confine(rel, out)
+            if p.exists():
+                p.unlink()
         for rel, body in scenario.get("files", {}).items():
-            p = Path(stage.group(1)) / "out" / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(body)
+            write_inside(confine(rel, out), body)
+    elif scenario.get("files") or scenario.get("delete"):
+        raise Escape("files or delete without a MALACLAW-STAGE line")
     pids = {"agent": os.getpid()}
     for kind in scenario.get("spawn", []):
-        pids[kind] = spawn(kind, ignore)
-    if scenario.get("pidfile"):
-        Path(scenario["pidfile"]).write_text(json.dumps(pids))
-    if scenario.get("heartbeat"):
-        def beat(path=scenario["heartbeat"]):
+        pids[kind] = spawn(kind, ignore, str(paths.get("stop_file", "")))
+    if "pidfile" in paths:
+        write_inside(paths["pidfile"], json.dumps(pids))
+    if "heartbeat" in paths:
+        def beat(path=paths["heartbeat"]):
             while True:
                 with open(path, "a") as f:
                     f.write(f"{time.time()}\n")

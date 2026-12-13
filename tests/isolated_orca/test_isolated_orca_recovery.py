@@ -235,6 +235,7 @@ def test_runtime_crash_is_reported_truthfully(proof):
     time.sleep(3)
     beat_during = beat.stat().st_mtime > t_kill + 1
     runtime.start_serve(proof.root)
+    verify = runtime.verify(proof.root)  # the restarted runtime is proven isolated before anything else runs
     t_up = time.time()
     shows = []
     for _ in range(10):
@@ -243,7 +244,6 @@ def test_runtime_crash_is_reported_truthfully(proof):
     beat_after = beat.stat().st_mtime > t_up + 5
     collected = proof.collect(run)
     resume_rc, resume = proof.resume(run)
-    verify = runtime.verify(proof.root)
     proof.record("runtime_crash", {"killed_runtime_pid": killed, "before": before, "after": shows,
                                    "heartbeat_while_down": beat_during, "heartbeat_after_restart": beat_after,
                                    "collect": collected, "attempt": proof.attempt(run), "run": proof.run_row(run),
@@ -262,7 +262,7 @@ def test_cli_killed_between_start_and_reply_recovers_by_dispatch(proof):
     proof.faults(hold_start_reply=60)
     p = proof.mc_popen("orca", "start", str(proof.job({"files": {"bundle/s.txt": "ok"}}, name="clikill")))
     assert wait_until(held.exists, 90)
-    p.send_signal(signal.SIGKILL)  # MalaClaw's own process, between the start request and its reply
+    p.send_signal(signal.SIGKILL)  # our own unreaped child (MalaClaw), between the start request and its reply
     p.wait()
     proof.faults()
     with proof._db() as c:

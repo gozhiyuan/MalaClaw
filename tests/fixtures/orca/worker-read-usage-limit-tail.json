@@ -8,7 +8,7 @@
    "handle": "term_000001",
    "status": "running",
    "tail": [
-    "567dbd2e58/orca-agent-view' '--dangerously-skip-permissions'",
+    "<launch-command-placeholder> '--dangerously-skip-permissions'",
     "\u2733 Claude Code (fake, offline)",
     "",
     "\u276f\u00a0",
@@ -72,7 +72,7 @@
    },
    "resource": {
     "state": "owned",
-    "id": "wtr_03cdbecf2388",
+    "id": "wtr_000001",
     "ownerDispatchId": "ctx_000001",
     "releaseState": "not_requested",
     "terminalState": "reclaimable"
