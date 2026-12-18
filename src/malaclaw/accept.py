@@ -484,16 +484,18 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
 
 def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path, spec: JobSpec,
            contract: Contract, guard: dict | None = None, staged: Path | None = None,
-           binding: dict | None = None, check=None) -> Verdict:
+           binding: dict | None = None, check=None, finalize=None) -> Verdict:
     """Decide and publish (fenced). Raises artifacts.StaleFence if the attempt is no longer current;
-    nothing is published then. Ending the attempt is the caller's job.
+    nothing is published then.
 
     `guard` is the baseline guard manifest recorded at staging; pass it from storage the worker cannot
     write. Validators and the publish run on a private snapshot of out/, never on the live stage. With `staged`,
     that snapshot was already taken (a folder holding `out/`, owned by the caller, and consumed here); `binding`
     then ties it to the attempt and dispatch: it is written into the validation reports with the digest of the
-    snapshot, and the snapshot must still match that digest when it is published. `check` is passed to every
-    publish and runs inside its transaction (see artifacts.publish)."""
+    snapshot, and the snapshot must still match that digest when it is published. The validation reports and
+    the output publish in one transaction (artifacts.publish_set); `check(conn)` runs inside it first, and
+    `finalize(conn, outcome, run_status)`, if given, runs inside it last, so a caller can end the attempt in the
+    same commit that makes the output visible. Without `finalize`, ending the attempt is the caller's job."""
     _require_current(store, run_id, attempt_id, fence)
     before = guard if guard is not None else json.loads((workdir / GUARD_FILE).read_text())
     private = staged or home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
@@ -505,15 +507,15 @@ def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path,
                        "out_manifest_sha256": artifacts.manifest_sha(artifacts.manifest_for(private / "out"))}
         if guard_manifest(workdir, spec) != before:
             return _publish(store, home, run_id, attempt_id, fence, private, "workspace_violation", [],
-                            ["files outside out/ changed"], binding, check)
+                            ["files outside out/ changed"], binding, check, finalize)
         missing = [o for o in spec.outputs if not (private / "out" / o).exists()]
         if missing:
             return _publish(store, home, run_id, attempt_id, fence, private, "invalid_output", [],
-                            [f"missing output: {m}" for m in missing], binding, check)
+                            [f"missing output: {m}" for m in missing], binding, check, finalize)
         outcome, results = evaluate(contract, private / "out", private / "reports", private / "produced")
         problems = [f"{r.name}: {p}" for r in results for p in r.problems]
         return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems, binding,
-                        check)
+                        check, finalize)
     finally:  # reports stay available as the published `validation` artifact
         shutil.rmtree(private, ignore_errors=True)
 
@@ -544,7 +546,7 @@ def _require_current(store, run_id: str, attempt_id: str, fence: int) -> None:
 
 
 def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str, results, problems,
-             binding: dict | None = None, check=None) -> Verdict:
+             binding: dict | None = None, check=None, finalize=None) -> Verdict:
     out, reports = workdir / "out", workdir / "reports"
     kind = {"completed": "complete", "partial_delivery": "partial"}.get(outcome, "rejected")
     reports.mkdir(exist_ok=True)
@@ -556,10 +558,11 @@ def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str
         if artifacts.manifest_sha(artifacts.manifest_for(out)) != binding["out_manifest_sha256"]:
             raise artifacts.UnsafeArtifact("the staged copy changed after it was bound to the attempt")
         (reports / "binding.json").write_text(json.dumps(binding, indent=1, sort_keys=True))
-    artifacts.publish(store, home, run_id, attempt_id, reports, "validation", fence=fence, check=check)
     has_files = out.exists() and any(p.is_file() for p in out.rglob("*"))
-    sha = artifacts.publish(store, home, run_id, attempt_id, out, kind, fence=fence, check=check) \
-        if has_files else None
-    if sha is None and kind == "complete":
-        outcome, kind = "invalid_output", None
+    if not has_files and kind == "complete":
+        outcome = "invalid_output"
+    items = [(reports, "validation"), *([(out, kind)] if has_files else [])]
+    fin = (lambda c: finalize(c, outcome, RUN_STATUS[outcome])) if finalize is not None else None
+    shas = artifacts.publish_set(store, home, run_id, attempt_id, items, fence=fence, check=check, finalize=fin)
+    sha = shas[1] if has_files else None
     return Verdict(outcome, RUN_STATUS[outcome], kind if sha else None, sha, results, problems)

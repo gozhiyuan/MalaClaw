@@ -154,11 +154,14 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT.get(run["exec_status"], 4)
     if args.cmd == "artifacts":
         with store.read() as c:
-            rows = c.execute("SELECT sha256, kind, attempt_id, created_at FROM artifacts WHERE run_id=? "
-                             "ORDER BY created_at", (args.run,)).fetchall()
+            rows = c.execute("SELECT sha256, kind, attempt_id, created_at, attempt_id IN (SELECT attempt_id "
+                             "FROM quarantines) AS held FROM artifacts WHERE run_id=? ORDER BY created_at",
+                             (args.run,)).fetchall()
         for r in rows:
             ok = artifacts.verify(home, r["sha256"])
-            print(f"{r['kind']:9} {r['sha256']} {'ok' if ok else 'CORRUPT'} {artifacts.artifact_path(home, r['sha256'])}")
+            held = " (from a quarantined attempt; never reused)" if r["held"] else ""
+            print(f"{r['kind']:9} {r['sha256']} {'ok' if ok else 'CORRUPT'} "
+                  f"{artifacts.artifact_path(home, r['sha256'])}{held}")
         return 0
     if args.cmd == "accept-usage":
         jobs.accept_usage(store, args.attempt, args.by)

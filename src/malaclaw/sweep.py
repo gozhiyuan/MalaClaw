@@ -12,8 +12,11 @@ attempt, never reused). The marker proves the root only: macOS withholds the env
 Environments are read in memory only to extract the marker (KERN_PROCARGS2 on macOS, /proc/<pid>/environ on
 Linux, both bounded). Nothing else from an environment is kept, logged, stored or put into an error.
 
-While an attempt runs, a detached watcher polls every second and records the root, every attempt-owned process
-with its group and session, and the (device, inode) of every object in the attempt's folder. When the attempt
+From the write-ahead record (before worker-start is sent) until the attempt ends or is quarantined, a detached
+watcher polls every second and records the root, every attempt-owned process with its group and session, and the
+(device, inode) of every object in the attempt's folder. Until the reply names the terminal handle, polls buffer
+this user's processes that started after the send (parents, groups, sessions and the digest of the marker, never
+its value) and link them once the handle is known. The first poll is measured from the send. When the attempt
 ends, a complete inventory is taken: the owned processes by every signal above (and the marker, for processes
 whose environment is readable), and every open handle on the machine that refers to one of those objects (open
 files, working directories and memory mappings, matched by device and inode so renamed files still count, and
@@ -23,7 +26,7 @@ The result is one of:
 - clean: no survivor observed. Containment is still unverified: a descendant that starts a new session or
   daemonises between two polls, and holds nothing open in the folder, is not detected.
 - known survivor: an attempt-owned process is still alive, or something holds a handle into the folder.
-- observation gap: anything unknown. A missed or late poll; no terminal handle, a reused one, or no process
+- observation gap: anything unknown. A missed or late poll (the first one included); no terminal handle, a reused one, or no process
   carrying its marker; a root without a single controlling terminal; a terminal, process group or session
   shared with an older process or another open attempt; a process-table, handle or folder scan that failed, was
   denied, timed out, was cut short or is unsupported on this platform; a process id seen with a different start
@@ -59,6 +62,9 @@ MAX_OUTPUT = 32 << 20        # bytes of scanner output; more is treated as trunc
 MAX_TREE_ENTRIES = 200_000   # objects recorded from one attempt folder
 WATCH_AFTER_DEADLINE = 6 * 3600  # a watcher of an attempt nobody collects stops this long after its deadline
 MAX_ENV_BYTES = 4 << 20      # one process's argument and environment block; more is unreadable
+MAX_PENDING = 10_000         # processes buffered before the terminal handle is known; more is a gap
+# An attempt is observed from the write-ahead record (before worker-start is sent) until it ends or is quarantined.
+OBSERVED_PHASES = ("dispatching", "uncertain", "running")
 PS_ARGV = ["ps", "-A", "-o", "pid=,ppid=,pgid=,uid=,tty=,lstart=,stat="]
 LSTART = "%a %b %d %H:%M:%S %Y"
 NO_TTY = {"??", "?", "-"}
@@ -497,6 +503,18 @@ def gaps(c, attempt_id: str) -> list[str]:
     return json.loads(r["gaps_json"])
 
 
+def version(c, attempt_id: str) -> str | None:
+    """Inside a transaction: a digest of the attempt's whole observation record, or None without one. Any poll that
+    records something changes it."""
+    r = c.execute("SELECT * FROM observations WHERE attempt_id=?", (attempt_id,)).fetchone()
+    return None if r is None else evidence_digest({k: r[k] for k in r.keys()})
+
+
+def phase(c, attempt_id: str) -> str | None:
+    r = c.execute("SELECT phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+    return r["phase"] if r else None
+
+
 def _open_records(c, attempt_id: str) -> list[Record]:
     """Observation records of other attempts that may still own processes: not ended, or quarantined and not
     settled."""
@@ -506,25 +524,132 @@ def _open_records(c, attempt_id: str) -> list[Record]:
     return [r for r in (Record.load(c, row["attempt_id"]) for row in rows) if r is not None and r.root]
 
 
-def begin(store, attempt_id: str, dispatch: str, terminal: str | None, began_at: float, interval: float,
-          why: str | None = None) -> None:
-    """Record the attempt's launch provenance: the dispatch, its terminal handle (from Orca's receipts) and when
-    the attempt began. The agent root is found later, by the marker that equals the handle. Without a handle, or
-    with one another attempt already used (one terminal per attempt, never reused), provenance is a gap."""
+def prepare(c, attempt_id: str, began_at: float, interval: float) -> None:
+    """Inside the write-ahead transaction, before worker-start is sent: open the attempt's observation. Until the
+    reply names the terminal handle, polls buffer this user's processes that started after `began_at` (with the
+    digest of their marker, never its value); attach() then links them to the agent root. The first poll is
+    measured from `began_at`, the recorded send intent: a late one is a gap."""
+    Record(attempt_id, interval, {"dispatch": None, "terminal": None, "began_at": began_at, "roots": {},
+                                  "tty": None, "pgids": [], "sids": [], "pending": {},
+                                  "from_send": True},
+           {}, [], [], [], None, None, 0).save(c)
+
+
+def attach(store, attempt_id: str, dispatch: str, terminal: str | None, began_at: float, interval: float,
+           why: str | None = None, now: Callable[[], float] = time.time) -> bool:
+    """Name the dispatch and its terminal handle on the attempt's observation, and link what was buffered since
+    the send. Without a prepared observation (an attempt recorded by an earlier version), observation begins only
+    now, which is a gap when the start was sent more than two intervals ago. True when an observation had been
+    prepared (its watcher already runs)."""
     with store.tx() as c:
-        rec = Record(attempt_id, interval, {"dispatch": dispatch, "terminal": terminal, "began_at": began_at,
-                                            "roots": {}, "tty": None, "pgids": [], "sids": []},
-                     {}, [], [], [], None, None, 0)
+        rec = Record.load(c, attempt_id)
+        if rec is None or not rec.root or "pending" not in rec.root:
+            begin_in(c, attempt_id, dispatch, terminal, began_at, interval, why)
+            t = now()
+            if t - began_at > 2 * interval:
+                rec = Record.load(c, attempt_id)
+                rec.gap(f"late_first_observation: observation began at adoption, {t - began_at:.1f}s after the "
+                        f"start was sent (limit {2 * interval:.1f}s)")
+                rec.save(c)
+            return False
+        prov = rec.root
+        prov["dispatch"], prov["terminal"] = dispatch, terminal
+        pending = prov.pop("pending")
         if terminal is None:
             rec.gap(f"missing_provenance: no single terminal handle for dispatch {dispatch}"
                     + (f" ({why})" if why else ""))
         else:
-            prior = c.execute("SELECT attempt_id, root_json FROM observations WHERE attempt_id!=?",
-                              (attempt_id,)).fetchall()
-            for row in prior:
-                if row["root_json"] and json.loads(row["root_json"]).get("terminal") == terminal:
-                    rec.gap(f"terminal_reused: terminal {terminal} already belonged to attempt {row['attempt_id']}")
+            _reused(c, rec, terminal)
+            _link_pending(rec, pending, terminal)
         rec.save(c)
+    return True
+
+
+def _reused(c, rec: Record, terminal: str) -> None:
+    for row in c.execute("SELECT attempt_id, root_json FROM observations WHERE attempt_id!=?",
+                         (rec.attempt_id,)).fetchall():
+        if row["root_json"] and json.loads(row["root_json"]).get("terminal") == terminal:
+            rec.gap(f"terminal_reused: terminal {terminal} already belonged to attempt {row['attempt_id']}")
+
+
+def _marker_digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _buffer(rec: Record, procs: dict[int, Proc], scanner: Scanner, me: int) -> None:
+    """Before the handle is known: remember this user's processes that started after the attempt began, every
+    parent, process group and session seen for each, its terminal, and the digest of its marker."""
+    pending, began, uid = rec.root["pending"], rec.root["began_at"], os.getuid()
+    for p in procs.values():
+        if p.pid in (1, me) or p.zombie or p.uid not in (-1, uid) or not _after(p, began):
+            continue
+        key = f"{p.pid}|{p.start}"
+        e = pending.get(key)
+        if e is None:
+            if len(pending) >= MAX_PENDING:
+                rec.gap(f"inventory_incomplete: more than {MAX_PENDING} processes started before the terminal "
+                        "handle was known")
+                return
+            read = scanner.marker(p.pid)
+            e = pending[key] = {"ppids": [], "pgids": [], "sids": [], "tty": p.tty,
+                                "marker": _marker_digest(read.value) if read.value is not None else None}
+        for field, value in (("ppids", p.ppid), ("pgids", p.pgid), ("sids", p.sid)):
+            if value not in e[field]:
+                e[field].append(value)
+
+
+def _link_pending(rec: Record, pending: dict, terminal: str) -> None:
+    """Once the handle is known: the buffered processes whose marker digest matches are the agent root; every
+    buffered process with a linked parent that started no later than it is linked too, to a fixpoint. Linked
+    processes are tracked, with their process groups, sessions and the root's terminal."""
+    prov, want = rec.root, _marker_digest(terminal)
+    entries = {k: (int(k.split("|", 1)[0]), k.split("|", 1)[1], e) for k, e in pending.items()}
+    roots = {k for k, (_pid, _start, e) in entries.items() if e["marker"] == want}
+    if not roots:
+        return
+    linked = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        starts = {pid: _epoch(start) for k, (pid, start, _e) in entries.items() if k in linked}
+        for k, (pid, start, e) in entries.items():
+            if k not in linked and any(pp in starts and starts[pp] <= _epoch(start) for pp in e["ppids"]):
+                linked.add(k)
+                changed = True
+    prov["roots"] = {str(entries[k][0]): entries[k][1] for k in sorted(roots)}
+    ttys = {entries[k][2]["tty"] for k in roots}
+    if len(ttys) != 1 or not next(iter(ttys)):
+        rec.gap(f"root_terminal_unknown: the agent root has {'no terminal' if ttys == {''} else 'several'} "
+                "controlling terminal(s), so its detached descendants cannot be followed")
+    else:
+        prov["tty"] = next(iter(ttys))
+    for k in sorted(linked):
+        pid, start, e = entries[k]
+        rec.tracked.setdefault(str(pid), start)
+        for field in ("pgids", "sids"):
+            prov[field] = sorted({*prov[field], *(v for v in e[field] if v > 1)})
+
+
+def begin(store, attempt_id: str, dispatch: str, terminal: str | None, began_at: float, interval: float,
+          why: str | None = None) -> None:
+    with store.tx() as c:
+        begin_in(c, attempt_id, dispatch, terminal, began_at, interval, why)
+
+
+def begin_in(c, attempt_id: str, dispatch: str, terminal: str | None, began_at: float, interval: float,
+             why: str | None = None) -> None:
+    """Record the attempt's launch provenance: the dispatch, its terminal handle (from Orca's receipts) and when
+    the attempt began. The agent root is found later, by the marker that equals the handle. Without a handle, or
+    with one another attempt already used (one terminal per attempt, never reused), provenance is a gap."""
+    rec = Record(attempt_id, interval, {"dispatch": dispatch, "terminal": terminal, "began_at": began_at,
+                                        "roots": {}, "tty": None, "pgids": [], "sids": []},
+                 {}, [], [], [], None, None, 0)
+    if terminal is None:
+        rec.gap(f"missing_provenance: no single terminal handle for dispatch {dispatch}"
+                + (f" ({why})" if why else ""))
+    else:
+        _reused(c, rec, terminal)
+    rec.save(c)
 
 
 def _after(p: Proc, began: float) -> bool:
@@ -619,14 +744,19 @@ def _check_collisions(c, rec: Record, procs: dict[int, Proc], me: int) -> None:
 
 def _poll(c, rec: Record, scanner: Scanner, folder: Path, now: float, me: int | None = None) -> None:
     me = os.getpid() if me is None else me
+    prov = rec.root
     if rec.last_poll_at is not None and now - rec.last_poll_at > 2 * rec.interval:
         rec.gap(f"missed_poll: {now - rec.last_poll_at:.1f}s since the last poll (limit {2 * rec.interval:.1f}s)")
+    elif rec.last_poll_at is None and prov and prov.get("from_send") and now - prov["began_at"] > 2 * rec.interval:
+        rec.gap(f"late_first_observation: the first poll came {now - prov['began_at']:.1f}s after the start was "
+                f"sent (limit {2 * rec.interval:.1f}s)")
     procs = None
     try:
         procs = scanner.processes()
     except ScanError as e:
         rec.gap(f"process_scan_failed: {e}")
-    prov = rec.root
+    if procs is not None and prov and "pending" in prov:
+        _buffer(rec, procs, scanner, me)
     if procs is not None and prov and prov.get("terminal"):
         if not prov.get("roots"):
             _discover(rec, procs, scanner, me)
@@ -653,11 +783,14 @@ def _poll(c, rec: Record, scanner: Scanner, folder: Path, now: float, me: int | 
 
 
 def poll(store, attempt_id: str, scanner: Scanner, folder: Path, now: Callable[[], float] = time.time) -> list[str]:
-    """One observation poll. Returns the gaps recorded so far."""
+    """One observation poll, recorded only while the attempt is still observed (checked in the same
+    transaction). Returns the gaps recorded so far."""
     with store.tx() as c:
         rec = Record.load(c, attempt_id)
         if rec is None:
             return [f"missing_provenance: no observation record for attempt {attempt_id}"]
+        if phase(c, attempt_id) not in OBSERVED_PHASES:
+            return list(rec.gaps)  # ended or quarantined meanwhile: its observation is closed
         _poll(c, rec, scanner, folder, now())
         rec.save(c)
         return list(rec.gaps)
@@ -730,12 +863,16 @@ def inventory(store, attempt_id: str, scanner: Scanner, folders: list[Path],
         if rec is None:
             rec = Record(attempt_id, DEFAULT_INTERVAL, None, {}, [], [], [], None, None, 0)
             rec.gap("missing_provenance: the attempt was never observed")
+        observed = phase(c, attempt_id) in OBSERVED_PHASES
         for folder in folders[:1]:
             _poll(c, rec, scanner, folder, t)
         if rec.root and rec.root.get("terminal") and not rec.root.get("roots"):
             rec.gap(f"missing_provenance: no process carried the marker of terminal {rec.root['terminal']}, so the "
                     "agent root and its descendants were never observed")
-        rec.save(c)
+        if rec.root and "pending" in rec.root:
+            rec.gap("missing_provenance: the dispatch's terminal handle was never attached to the observation")
+        if observed:
+            rec.save(c)  # a closed observation (ended or quarantined) is never changed
     objects = {tuple(o) for o in rec.objects}
     survivors, hits, gaps = scan_clean(scanner, rec.root, rec.tracked, objects, folders)
     notes = [f"cwd: pid {h['pid']} works in {h['name']}" for h in hits if h["fd"] == "cwd"]
@@ -768,7 +905,7 @@ def watch(store, attempt_id: str, scanner: Scanner | None = None, sleep: Callabl
     scanner = scanner or default_scanner()
     while True:
         a = store.get_attempt(attempt_id)
-        if a is None or a["phase"] != "running" or not a["workdir"]:
+        if a is None or a["phase"] not in OBSERVED_PHASES or not a["workdir"]:
             return
         if a["deadline_at"] and now() > a["deadline_at"] + WATCH_AFTER_DEADLINE:
             return  # nobody collected it: the next poll is late, which is recorded as a gap

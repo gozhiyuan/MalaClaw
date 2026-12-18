@@ -107,6 +107,24 @@ RESCAN_RESOLVES = ("inventory_incomplete:", "handle_holder_unknown:", "stop_unco
                    "survivor:", "open handle:")
 
 
+def _needs_restart(q: dict, recorded: list[str], booted_at) -> str:
+    """The effective class, from every piece of gap evidence (the quarantine's reasons and the observation's recorded
+    gaps), whatever class the quarantine was saved with. Raises SettlementRefused when a gap a re-scan cannot answer
+    has no evidence resolving it (a machine restart after the quarantine was recorded)."""
+    evidence = [*q["reasons"], *recorded]
+    gap = q["class"] == GAP or bool(recorded) or any(not r.startswith(("survivor:", "open handle:")) for r in evidence)
+    if not all(r.startswith(RESCAN_RESOLVES) for r in evidence):
+        boot = booted_at()
+        if boot is None:
+            raise SettlementRefused("an observation gap needs evidence that resolves it, and the machine's boot "
+                                    "time could not be read")
+        if boot <= q["created_at"]:
+            raise SettlementRefused("this observation gap means something may have run unobserved, so a later "
+                                    "scan cannot clear it; it needs evidence that resolves its cause for this "
+                                    "attempt, such as a machine restart after the quarantine was recorded")
+    return GAP if gap else SURVIVOR
+
+
 def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref: str, evidence_sha256: str,
            fence: int, reason: str, scanner: sweep.Scanner | None = None, booted_at=boot_time) -> dict:
     """Record an approved settlement and release the slot, only after a fresh clean inventory. Raises
@@ -125,23 +143,17 @@ def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref:
                                 f"(current digest {q['evidence_sha256']})")
     if fence != q["fence"]:
         raise SettlementRefused(f"stale approval: the run's fence is {q['fence']}, the approval names {fence}")
-    with store.read() as c:  # the observation's own gaps count too, whatever reason the quarantine recorded
-        recorded = sweep.gaps(c, attempt_id)
-    if q["class"] == GAP and not all(r.startswith(RESCAN_RESOLVES) for r in [*q["reasons"], *recorded]):
-        boot = booted_at()
-        if boot is None:
-            raise SettlementRefused("an observation gap needs evidence that resolves it, and the machine's boot "
-                                    "time could not be read")
-        if boot <= q["created_at"]:
-            raise SettlementRefused("this observation gap means something may have run unobserved, so a later "
-                                    "scan cannot clear it; it needs evidence that resolves its cause for this "
-                                    "attempt, such as a machine restart after the quarantine was recorded")
+    with store.read() as c:
+        recorded, seen = sweep.gaps(c, attempt_id), sweep.version(c, attempt_id)
+    _needs_restart(q, recorded, booted_at)  # early; decided again, authoritatively, in the transaction
     ev = q["evidence"]
     identities = dict(ev.get("tracked") or {})
     for s in ev.get("survivors", []):
         identities[str(s["pid"])] = s["start"]
     with store.read() as c:
         rec = sweep.Record.load(c, attempt_id)
+        if sweep.version(c, attempt_id) != seen:
+            raise SettlementRefused("stale inventory: the attempt's observation changed while settling")
     objects = {tuple(o) for o in rec.objects} if rec else set()
     if rec:
         identities.update(rec.tracked)
@@ -160,10 +172,15 @@ def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref:
             raise SettlementRefused(f"attempt {attempt_id} was already settled")
         if cur["evidence_sha256"] != evidence_sha256 or run_fence != fence:
             raise SettlementRefused("stale approval: the quarantine changed while the inventory was taken")
+        if sweep.version(c, attempt_id) != seen:
+            raise SettlementRefused("stale inventory: the attempt's observation changed while the inventory was "
+                                    "taken; approve and settle again")
+        cls = _needs_restart({**q, "reasons": json.loads(cur["reasons_json"])}, sweep.gaps(c, attempt_id),
+                             booted_at)
         now = time.time()
         c.execute("INSERT INTO settlements(attempt_id, operator, approval_ref, reason, class, evidence_sha256,"
                   " inventory_sha256, fence, at) VALUES(?,?,?,?,?,?,?,?,?)",
-                  (attempt_id, operator, approval_ref, reason, cur["class"], evidence_sha256, inv_sha, fence, now))
+                  (attempt_id, operator, approval_ref, reason, cls, evidence_sha256, inv_sha, fence, now))
         c.execute("UPDATE quarantines SET cleared_at=? WHERE attempt_id=?", (now, attempt_id))
         store.set_attempt(c, attempt_id, phase="ended", outcome="quarantine_settled", reason="quarantine_settled",
                           ended_at=now, disposition_by=operator, disposition_at=now)
@@ -171,7 +188,7 @@ def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref:
             store.set_run(c, a["run_id"], exec_status="interrupted", reason="quarantine_settled", next_action=(
                 f"The quarantine of attempt {attempt_id} was settled (no survivor observed; containment "
                 f"unverified). To continue, `malaclaw orca start --resume {a['run_id']}`; it gets a new folder."))
-    return {"result": "settled", "attempt": attempt_id, "class": cur["class"], "evidence_sha256": evidence_sha256,
+    return {"result": "settled", "attempt": attempt_id, "class": cls, "evidence_sha256": evidence_sha256,
             "inventory_sha256": inv_sha, "fence": fence, "containment": "unverified"}
 
 

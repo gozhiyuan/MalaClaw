@@ -392,37 +392,60 @@ class OrcaBackend:
         """End an attempt; the run follows only if the attempt is still current. With `expect`, only from one of
         those phases (a compare-and-transition in the same transaction). With `observed`, only while the
         attempt's observation still has that many gaps; a gap recorded since then quarantines it instead."""
-        status, reason, nxt = run_status
         with self.store.tx() as c:
-            a = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
-            if a["phase"] in ("ended", QUARANTINED) or (expect is not None and a["phase"] not in expect):
-                return False
             if observed is not None:
+                a = c.execute("SELECT phase FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
                 gaps = sweep.gaps(c, h.attempt_id)
-                if len(gaps) != observed:
+                if a["phase"] not in ("ended", QUARANTINED) and len(gaps) != observed:
                     self._put_quarantine(c, h, GAP, gaps)
                     return False
-            rows = UNKNOWN_ROWS if dispatched else [("invocations", 0, True)]
-            for kind, value, known in rows:
-                self.store.add_usage(c, h.attempt_id, kind, value, known)
-            self.store.set_attempt(c, h.attempt_id, phase="ended", outcome=outcome, reason=reason,
-                                   backend_handle=h.to_json(), ended_at=time.time(),
-                                   dispatch="dispatched" if dispatched else "known_not_dispatched")
-            r = c.execute("SELECT current_fence FROM runs WHERE id=?", (h.run_id,)).fetchone()
-            if a["fence"] == r["current_fence"]:
-                self.store.set_run(c, h.run_id, exec_status=status, reason=reason, next_action=nxt)
-                if bump_fence:  # nothing from this dispatch may publish again
-                    self.store.set_run(c, h.run_id, current_fence=r["current_fence"] + 1)
+            return self._end_in(c, h, outcome, run_status, dispatched=dispatched, bump_fence=bump_fence,
+                                expect=expect)
+
+    def _end_in(self, c, h: Handle, outcome: str, run_status: tuple, *, dispatched: bool = True,
+                bump_fence: bool = False, expect: tuple[str, ...] | None = None) -> bool:
+        """Inside a transaction: end the attempt, unless it already ended, is quarantined, or (with `expect`) is
+        in another phase."""
+        status, reason, nxt = run_status
+        a = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
+        if a["phase"] in ("ended", QUARANTINED) or (expect is not None and a["phase"] not in expect):
+            return False
+        rows = UNKNOWN_ROWS if dispatched else [("invocations", 0, True)]
+        for kind, value, known in rows:
+            self.store.add_usage(c, h.attempt_id, kind, value, known)
+        self.store.set_attempt(c, h.attempt_id, phase="ended", outcome=outcome, reason=reason,
+                               backend_handle=h.to_json(), ended_at=time.time(),
+                               dispatch="dispatched" if dispatched else "known_not_dispatched")
+        r = c.execute("SELECT current_fence FROM runs WHERE id=?", (h.run_id,)).fetchone()
+        if a["fence"] == r["current_fence"]:
+            self.store.set_run(c, h.run_id, exec_status=status, reason=reason, next_action=nxt)
+            if bump_fence:  # nothing from this dispatch may publish again
+                self.store.set_run(c, h.run_id, current_fence=r["current_fence"] + 1)
         return True
 
-    def _uncertain(self, h: Handle, why: str, token: str | None = None) -> bool:
+    def _finalize(self, h: Handle, **kw):
+        """A finalize for a publish transaction: the attempt ends in the commit that makes its output visible,
+        or the publish is refused and nothing is recorded."""
+        check = self._observed(h)
+
+        def fin(c, outcome: str, run_status: tuple) -> None:
+            check(c)  # again after the rows: nothing may slip in between the publish check and the end
+            if not self._end_in(c, h, outcome, run_status, **kw):
+                raise artifacts.StaleFence(f"attempt {h.attempt_id} ended or was quarantined meanwhile")
+        return fin
+
+    def _uncertain(self, h: Handle, why: str, token: str | None = None,
+                   expect: tuple[str, ...] | None = None) -> bool:
         nxt = (f"The Orca dispatch of attempt {h.attempt_id} is not confirmed ({why}). Run `malaclaw orca collect "
                f"{h.run_id}` to reconcile it by dispatch. Zero, several or an incomplete inventory quarantines the "
                "attempt; no new start is ever sent for it.")
         with self.store.tx() as c:
-            a = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
+            a = c.execute("SELECT phase, fence, backend_handle FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
             if a["phase"] in ("ended", QUARANTINED) or not self._holds(c, h.attempt_id, token):
                 return False
+            if expect is not None and (a["phase"] not in expect
+                                       or Handle.from_json(a["backend_handle"]).dispatch_id is not None):
+                return False  # adopted (or otherwise moved on) meanwhile: never written back over
             self.store.set_attempt(c, h.attempt_id, phase="uncertain", dispatch="uncertain",
                                    reason="dispatch_uncertain", backend_handle=h.to_json())
             r = c.execute("SELECT current_fence FROM runs WHERE id=?", (h.run_id,)).fetchone()
@@ -456,15 +479,23 @@ class OrcaBackend:
 
     # -- observation --------------------------------------------------------------------------------
     def _observe(self, h: Handle, reply_terminal: str | None = None) -> None:
-        """Record the attempt's launch provenance (its terminal handle), take the first poll and start the
-        watcher."""
+        """Attach the attempt's launch provenance (its terminal handle) to its observation and poll. An attempt
+        with no observation prepared before its send (recorded by an earlier version) starts one now, late."""
         try:
             terminal, why = _terminal(self.cli.call("worker-show", "--dispatch", h.dispatch_id, "--full"),
                                       reply_terminal)
         except OrcaError as e:
             terminal, why = None, f"worker-show failed: {e}"
         began = self.store.get_attempt(h.attempt_id)["started_at"] or time.time()
-        sweep.begin(self.store, h.attempt_id, h.dispatch_id, terminal, began, self.home.observe_interval(), why)
+        prepared = sweep.attach(self.store, h.attempt_id, h.dispatch_id, terminal, began,
+                                self.home.observe_interval(), why)
+        if prepared:
+            sweep.poll(self.store, h.attempt_id, self._scanner(), Path(h.stage))
+        else:
+            self._watch(h)
+
+    def _watch(self, h: Handle) -> None:
+        """Take a poll now and start the attempt's watcher."""
         sweep.poll(self.store, h.attempt_id, self._scanner(), Path(h.stage))
         try:
             sweep.spawn_watcher(self.home, h.attempt_id)
@@ -539,6 +570,8 @@ class OrcaBackend:
                       (attempt_id, token, pid, procs.start_time(pid), now))
             self.store.set_attempt(c, attempt_id, phase="dispatching", sup_pid=pid, sup_start=procs.start_time(pid),
                                    started_at=now, backend_handle=h.to_json())
+            sweep.prepare(c, attempt_id, now, self.home.observe_interval())
+        self._watch(h)  # observed from before the send: whatever starts after it is buffered until the reply
         try:
             with self.store.tx() as c:  # the send is fenced on owning the claim, not only the release
                 if not self._holds(c, attempt_id, token):
@@ -753,12 +786,10 @@ class OrcaBackend:
         if q:
             return q
         if obs.state == "reported_failed":
-            self._publish_partial(h)
-            if not self._finish(h, "worker_failed", ("failed", "worker_failed", f"The worker reported failure "
-                                f"({obs.detail or 'no detail'}). Partial files saved; to retry, "
-                                f"{resume_hint(run_id)}."), observed=0):
-                return self._settled(h)
-            return {"result": "failed"}
+            return self._publish_partial_and_end(
+                h, "worker_failed", ("failed", "worker_failed", f"The worker reported failure "
+                                     f"({obs.detail or 'no detail'}). Partial files saved; to retry, "
+                                     f"{resume_hint(run_id)}."), {"result": "failed"})
         spec = JobSpec.from_json(self.store.get_run(run_id)["spec_json"])
         c = h.job["contract"]
         try:
@@ -772,10 +803,12 @@ class OrcaBackend:
             v = accept(self.store, self.home, run_id, a["id"], a["fence"], Path(h.stage), spec,
                        Contract.load(c["validators"], c["checks"], Path("/")), guard=h.job["guard"],
                        staged=private, binding={"dispatch_id": h.dispatch_id, "request_id": h.request_id},
-                       check=self._observed(h))
+                       check=self._observed(h), finalize=self._finalize(h))
         except artifacts.ObservationChanged as e:
             return self._quarantine(h, GAP, [f"observation_changed: {e}"])
         except artifacts.StaleFence as e:
+            if self.store.get_attempt(h.attempt_id)["phase"] in ("ended", QUARANTINED):
+                return self._settled(h)
             return {"result": "refused", "why": str(e)}
         except artifacts.UnsafeArtifact as e:
             if not self._finish(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to publish "
@@ -784,8 +817,6 @@ class OrcaBackend:
             return {"result": "unsafe_output"}
         finally:
             shutil.rmtree(private, ignore_errors=True)
-        if not self._finish(h, v.outcome, v.run_status, observed=0):
-            return self._settled(h)
         result = {"result": v.outcome, "problems": v.problems, "sha": v.sha}
         return {**result, "delivery": v.delivery} if v.delivery else result
 
@@ -798,22 +829,36 @@ class OrcaBackend:
                     "evidence_sha256": q["evidence_sha256"]}
         return {"result": "already_collected", "outcome": a["outcome"]}
 
-    def _publish_partial(self, h: Handle) -> None:
-        """Publish what the attempt left in out/, from a staged copy, while the fence and quarantine allow it."""
+    def _publish_partial_and_end(self, h: Handle, outcome: str, run_status: tuple, result: dict,
+                                 bump_fence: bool = False) -> dict:
+        """Publish what the attempt left in out/ (from a staged copy) and end the attempt in one transaction,
+        fenced on the observation staying gap-free. Output that is unsafe, or absent, is not published; the
+        attempt still ends."""
+        fin = self._finalize(h, bump_fence=bump_fence)
+        private = None
         try:
             spec = JobSpec.from_json(self.store.get_run(h.run_id)["spec_json"])
             private, files = self._stage_copy(h, spec)
         except (artifacts.UnsafeArtifact, OSError):
-            return
+            files = []
         try:
             if files:
                 a = self.store.get_attempt(h.attempt_id)
                 artifacts.publish(self.store, self.home, h.run_id, h.attempt_id, private / "out", "partial",
-                                  fence=a["fence"], check=self._observed(h))
+                                  fence=a["fence"], check=self._observed(h),
+                                  finalize=lambda c: fin(c, outcome, run_status))
+                return result
+        except artifacts.ObservationChanged as e:
+            return self._quarantine(h, GAP, [f"observation_changed: {e}"])
         except (artifacts.StaleFence, artifacts.UnsafeArtifact, OSError):
-            pass
+            if self.store.get_attempt(h.attempt_id)["phase"] in ("ended", QUARANTINED):
+                return self._settled(h)
         finally:
-            shutil.rmtree(private, ignore_errors=True)
+            if private is not None:
+                shutil.rmtree(private, ignore_errors=True)
+        if not self._finish(h, outcome, run_status, bump_fence=bump_fence, observed=0):
+            return self._settled(h)
+        return result
 
     def _stop_and_end(self, h: Handle, outcome: str, run_status: tuple, bump_fence: bool = False) -> dict:
         if self._stop(h) != "stopped":
@@ -821,10 +866,7 @@ class OrcaBackend:
         q = self._inventory(h, STOP_GRACE)
         if q:
             return q
-        self._publish_partial(h)
-        if not self._finish(h, outcome, run_status, bump_fence=bump_fence, observed=0):
-            return self._settled(h)
-        return {"result": outcome}
+        return self._publish_partial_and_end(h, outcome, run_status, {"result": outcome}, bump_fence=bump_fence)
 
     def _stop(self, h: Handle) -> CancelResult:
         """The only way MalaClaw stops a worker: Orca's worker-stop. MalaClaw never signals a worker process."""
@@ -864,8 +906,17 @@ class OrcaBackend:
         if a["phase"] in ("dispatching", *LEGACY_START_PHASES) and not h.dispatch_id:
             if procs.liveness(a["sup_pid"], a["sup_start"]) != "dead":
                 return "start_in_flight: nothing changed; cancel again once `malaclaw orca start` returns"
-            if a["phase"] == "dispatching":
-                self._uncertain(h, "cancel found a start that never recorded its reply")
+            if a["phase"] != "dispatching":
+                return "uncertain"
+            token = self._claim(a["id"], "cancel")
+            if token is None:  # reconciliation (or another recovery) owns the attempt now
+                return "start_in_flight: another recovery holds the attempt; nothing changed, check it again"
+            try:
+                if not self._uncertain(h, "cancel found a start that never recorded its reply", token,
+                                       expect=("dispatching",)):
+                    return "start_in_flight: the start was adopted meanwhile; nothing changed, cancel again"
+            finally:
+                self._release(a["id"], token)
             return "uncertain"
         if a["phase"] in ("uncertain", *LEGACY_START_PHASES) or not h.dispatch_id:
             return "uncertain"
@@ -875,11 +926,8 @@ class OrcaBackend:
         if res == "stopped":
             if self._inventory(h, STOP_GRACE):
                 return QUARANTINED
-            self._publish_partial(h)
-            if not self._finish(h, "cancelled", ("cancelled", "cancelled", "Cancelled; partial files saved."),
-                                observed=0):
-                return self._settled(h)["result"]
-            return "cancelled"
+            return self._publish_partial_and_end(h, "cancelled", ("cancelled", "cancelled",
+                                                 "Cancelled; partial files saved."), {"result": "cancelled"})["result"]
         self._quarantine(h, GAP, ["stop_unconfirmed: worker-stop could not confirm the stop"])
         return QUARANTINED
 

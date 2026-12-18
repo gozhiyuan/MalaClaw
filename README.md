@@ -73,12 +73,14 @@ read or write anywhere that user can, including the attempt folder, the store an
   `$MALACLAW_HOME/stages/<run>/attempt-<n>-<request id>/`, created with mode 0700 by an exclusive mkdir (an
   existing folder is refused, never reused). The Task's brief names that folder and carries the attempt and
   request ids. A retry gets a new Task and a new folder seeded from the newest verified snapshot in the store;
-  an earlier attempt's folder is never collected, moved or reused. Folder permissions prevent accidents, not a
+  an earlier attempt's folder is never collected, moved or reused, and an artifact of an attempt that was ever
+  quarantined (settled or not) is never a seed or reused. Folder permissions prevent accidents, not a
   writer running as the same user.
 - Write-ahead start record. Before `worker-start`, one transaction records the request id (a UUIDv4), the exact
   argv and its SHA-256, the runtime identity (resolved `orca` executable and its SHA-256, and the profile), the
-  Task and the expected predecessor, and moves the attempt to `dispatching`. Only then is
-  `worker-start --retry-request <id>` sent with exactly those arguments.
+  Task and the expected predecessor, moves the attempt to `dispatching` and opens its observation. A first poll
+  is taken and the watcher started; only then is `worker-start --retry-request <id>` sent with exactly those
+  arguments.
 - Recovery. A lost or unparseable start reply makes the attempt `uncertain`. Recovery is serialized by a
   durable claim in the store. A second process finds it `locked` and changes nothing, and so does one that
   cannot tell whether the holder is alive (a failed or inconclusive process probe never counts as "gone").
@@ -90,7 +92,8 @@ read or write anywhere that user can, including the attempt folder, the store an
   every row) must show exactly one new dispatch of the attempt's own Task. That dispatch's detail must name
   the same dispatch, Run and Task, be linked to no other dispatch, carry no other request id, and its brief
   must carry the attempt's MALACLAW-ATTEMPT and MALACLAW-REQUEST lines. Zero or several new dispatches, an
-  incomplete inventory, or any mismatch quarantines the attempt. MalaClaw never mints a new request id and
+  incomplete inventory, or any mismatch quarantines the attempt. Cancelling a start that never recorded its reply
+  takes the same claim and changes the attempt only while it is still `dispatching` with no dispatch adopted. MalaClaw never mints a new request id and
   never sends a fresh `worker-start` for an attempt that may have dispatched. An attempt an earlier version
   left `starting` (it has no start record) is quarantined the same way, never replayed.
 - Observation (observe only). Orca sets `ORCA_TERMINAL_HANDLE` in each worker terminal's environment, and its
@@ -101,8 +104,14 @@ read or write anywhere that user can, including the attempt folder, the store an
   processes, so descendants are linked by the parent chain while attached, by the root's controlling terminal
   (a process on it that started after the attempt began, even once reparented), and by the process groups and
   sessions recorded for every attempt-owned process. An unreadable environment on a descendant is not a gap. A
-  detached watcher polls every second (`observe_interval` or `MALACLAW_OBSERVE_INTERVAL`) and records all of
-  this plus the device and inode of everything in the folder.
+  detached watcher polls every second (`observe_interval` or `MALACLAW_OBSERVE_INTERVAL`) from before
+  `worker-start` is sent until the attempt ends or is quarantined, and records all of this plus the device and
+  inode of everything in the folder. Until the reply names the terminal handle, polls keep this user's
+  processes that started after the send, each with every parent, process group and session seen and the digest
+  (never the value) of its marker; once the handle is known, the root and its descendants among them are
+  linked. The first poll is measured from the recorded send: one more than twice the interval later is a gap,
+  as is an attempt (recorded by an earlier version) that is first observed only when it is adopted. A watcher
+  keeps polling while a start reply is lost, so a later reconciliation inherits that coverage.
 - Environments hold credentials. They are read in memory only to extract the marker (`KERN_PROCARGS2` on
   macOS, `/proc/<pid>/environ` on Linux, both bounded, and only for this user's processes started after the
   attempt began); nothing else from an environment is kept, logged, stored, printed, or put into a receipt,
@@ -114,9 +123,11 @@ read or write anywhere that user can, including the attempt folder, the store an
   and `maps` on Linux), matched by device and inode so renamed files count, and by path so unlinked files
   count. Memory mappings count. After `worker_done`, Orca keeps the agent until it releases the terminal on its
   own (about two minutes); until Orca shows it exited, `collect` answers `awaiting_exit`. After a confirmed
-  stop, the processes Orca closed get up to 10 seconds to exit before the inventory decides. A gap recorded
-  after a clean inventory refuses every later publish and the finish (each checks it in its own
-  transaction) and quarantines the attempt instead.
+  stop, the processes Orca closed get up to 10 seconds to exit before the inventory decides. The validation
+  reports, the output and the attempt's end are committed in one transaction, which checks that the observation
+  has recorded no gap since the clean inventory both before the rows and after them; a gap refuses the whole
+  commit and quarantines the attempt, so no output of it is visible. A poll never records anything on an attempt
+  that has ended or is quarantined (it checks in its own transaction).
 - Quarantine. An attempt-owned process still alive, or any handle into the folder, is a **known survivor**.
   Anything unknown is an **observation gap**: no terminal handle, a reused one, or no process carrying its
   marker; a root without a single controlling terminal; a terminal, process group or session shared with an
@@ -131,7 +142,10 @@ read or write anywhere that user can, including the attempt folder, the store an
   stop, a lost worker, or an end-of-attempt scan that failed are settled by that re-scan. A gap that means
   something may have run unobserved (a missed poll, a failed scan during the attempt, missing provenance, a
   collision) is never cleared by a later scan: it also needs evidence that resolves its cause, which today
-  means the machine restarted after the quarantine was recorded (its boot time is later). The command needs an
+  means the machine restarted after the quarantine was recorded (its boot time is later). That rule follows
+  every piece of gap evidence (the quarantine's reasons and the observation's recorded gaps), whatever class
+  the quarantine was saved with, and is decided again in the settlement transaction. If the observation changed
+  while the inventory was taken, the settlement is refused as stale. The command needs an
   approval reference from a channel workers cannot reach; that approval names the attempt, the evidence digest
   and the current fence, and the command refuses any that do not match (a stale approval). Typing the attempt
   id again (`--confirm`, or at the prompt) only confirms intent; it is not authentication. The record

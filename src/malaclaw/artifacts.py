@@ -87,14 +87,25 @@ def _make_readonly(root: Path) -> None:
 
 
 def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_dir: Path, kind: str,
-            fence: int | None = None, check=None) -> str:
+            fence: int | None = None, check=None, finalize=None) -> str:
     """Stage, then rename into the store and record the row in one transaction, only while the attempt is the
-    run's current, live attempt and is not quarantined. `check(conn)` runs in that transaction too and refuses
-    by raising StaleFence. A refused publish leaves nothing in the store."""
-    sha, tmp = stage(home, src_dir)
-    target = artifact_path(home, sha)
+    run's current, live attempt and is not quarantined. See publish_set for `check` and `finalize`."""
+    return publish_set(store, home, run_id, attempt_id, [(src_dir, kind)], fence=fence, check=check,
+                       finalize=finalize)[0]
+
+
+def publish_set(store: Store, home: Home, run_id: str, attempt_id: str | None, items: list[tuple[Path, str]],
+                fence: int | None = None, check=None, finalize=None) -> list[str]:
+    """Publish several folders as one unit: every row, and the attempt's final disposition, commit in one
+    transaction or none of them do. `check(conn)` runs first in that transaction and refuses by raising
+    StaleFence; `finalize(conn)` runs last, after every row is written, and may refuse the same way. A refused
+    publish records nothing (a folder already renamed into the store stays unreferenced until scan_orphans)."""
+    staged: list[tuple[str, Path, str]] = []
     try:
-        _make_readonly(tmp)
+        for src_dir, kind in items:
+            sha, tmp = stage(home, src_dir)
+            staged.append((sha, tmp, kind))
+            _make_readonly(tmp)
         with store.tx() as c:
             if attempt_id is not None:
                 a = c.execute("SELECT fence, phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
@@ -106,24 +117,29 @@ def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_d
                     raise StaleFence(f"attempt {attempt_id} may not publish to run {run_id}")
                 if check is not None:
                     check(c)
-            elif kind != "input":
+            elif any(kind != "input" for _sha, _tmp, kind in staged):
                 raise StaleFence("only input artifacts may be published without an attempt")
-            try:
-                os.rename(tmp, target)
-            except OSError:
-                if not target.exists():
-                    raise
-            c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",
-                      (sha, run_id, attempt_id, kind, time.time()))
-            if kind == "complete":
-                store.set_run(c, run_id, artifact_status="complete")
-            elif kind == "partial":
-                c.execute("UPDATE runs SET artifact_status='partial' WHERE id=? AND artifact_status='none'",
-                          (run_id,))
+            for sha, tmp, kind in staged:
+                target = artifact_path(home, sha)
+                try:
+                    os.rename(tmp, target)
+                except OSError:
+                    if not target.exists():
+                        raise
+                c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",
+                          (sha, run_id, attempt_id, kind, time.time()))
+                if kind == "complete":
+                    store.set_run(c, run_id, artifact_status="complete")
+                elif kind == "partial":
+                    c.execute("UPDATE runs SET artifact_status='partial' WHERE id=? AND artifact_status='none'",
+                              (run_id,))
+            if finalize is not None:
+                finalize(c)
     finally:
-        if tmp.exists():
-            _clear_tmp(tmp)  # refused, or identical content already stored
-    return sha
+        for _sha, tmp, _kind in staged:
+            if tmp.exists():
+                _clear_tmp(tmp)  # refused, or identical content already stored
+    return [sha for sha, _tmp, _kind in staged]
 
 
 def _clear_tmp(tmp: Path) -> None:
@@ -141,9 +157,14 @@ def verify(home: Home, sha: str) -> bool:
         return False
 
 
+# An artifact from an attempt that was ever quarantined (settled or not) is never eligible for reuse or as a seed.
+ELIGIBLE = "(attempt_id IS NULL OR attempt_id NOT IN (SELECT attempt_id FROM quarantines))"
+
+
 def latest(store: Store, run_id: str, kinds: tuple[str, ...]) -> str | None:
+    """The newest eligible artifact of one of `kinds` for the run (see ELIGIBLE)."""
     q = f"SELECT sha256 FROM artifacts WHERE run_id=? AND kind IN ({','.join('?' * len(kinds))}) " \
-        "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        f"AND {ELIGIBLE} ORDER BY created_at DESC, rowid DESC LIMIT 1"
     with store.read() as c:
         r = c.execute(q, (run_id, *kinds)).fetchone()
     return r["sha256"] if r else None

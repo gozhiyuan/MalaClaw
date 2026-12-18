@@ -447,3 +447,64 @@ def test_an_earlier_observation_gap_keeps_the_restart_requirement_behind_a_resca
     with pytest.raises(quarantine.SettlementRefused, match="a later scan cannot clear it"):
         quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
     assert quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] + 1))
+
+
+def survivor_quarantine(env):
+    res = with_survivor(env)
+    got = env.collect(res["run"])
+    assert got["class"] == "known_survivor", got
+    del env.scanner.procs[7001]  # the survivor is gone
+    return res, env.attempt(res["run"])["id"]
+
+
+def record_gap(env, att, why="missed_poll: 9.0s since the last poll (limit 2.0s)"):
+    with env.store.tx() as c:
+        rec = sweep.Record.load(c, att)
+        rec.gap(why)
+        rec.save(c)
+
+
+def test_a_gap_on_a_survivor_quarantine_needs_a_restart_whatever_class_was_saved(env):
+    """The class is derived from every piece of gap evidence at settlement, not from the class saved with the
+    quarantine: a gap the observation holds (recorded before a version that closed the observation) counts."""
+    res, att = survivor_quarantine(env)
+    record_gap(env, att)
+    q = quarantine.get(env.store, att)
+    assert q["class"] == "known_survivor"
+    with pytest.raises(quarantine.SettlementRefused, match="a later scan cannot clear it"):
+        quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
+    assert env.attempt(res["run"])["phase"] == "quarantined"
+    done = quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] + 1))
+    assert done["class"] == "observation_gap"
+    assert quarantine.settlements(env.store, att)[0]["class"] == "observation_gap"
+
+
+def test_a_gap_recorded_while_settling_refuses_the_stale_inventory(env):
+    res, att = survivor_quarantine(env)
+    q = quarantine.get(env.store, att)
+    real = env.scanner.handles
+
+    def handles_while_a_gap_lands():
+        record_gap(env, att, "process_scan_failed: ps: operation not permitted")
+        return real()
+
+    env.scanner.handles = handles_while_a_gap_lands
+    with pytest.raises(quarantine.SettlementRefused, match="stale inventory"):
+        quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] + 1))
+    assert quarantine.settlements(env.store) == [] and env.attempt(res["run"])["phase"] == "quarantined"
+
+
+def test_a_late_watcher_poll_never_changes_a_quarantined_observation(env):
+    res, att = survivor_quarantine(env)
+    with env.store.read() as c:
+        before = sweep.version(c, att)
+
+    class Failing(OrcaStateScanner):
+        def processes(self):
+            raise sweep.ScanError("ps: operation not permitted")
+
+    gaps = sweep.poll(env.store, att, Failing(env.state_path), Path(env.handle(res["run"])["stage"]))
+    assert not any(g.startswith("process_scan_failed") for g in gaps)
+    with env.store.read() as c:
+        assert sweep.version(c, att) == before
+    assert quarantine.settle(env.store, att, **settle_args(env, att))["class"] == "known_survivor"  # no restart

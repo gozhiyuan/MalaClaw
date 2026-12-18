@@ -212,23 +212,196 @@ def test_a_scan_failure_between_the_final_sweep_and_the_commit_publishes_nothing
     assert env.attempt(res["run"])["phase"] == "quarantined"
 
 
-def test_a_gap_after_the_last_publish_quarantines_instead_of_finishing(env, monkeypatch):
+def rows(env, run):
+    with env.store.read() as c:
+        return [dict(r) for r in c.execute("SELECT kind, attempt_id FROM artifacts WHERE run_id=?", (run,))]
+
+
+def test_a_gap_between_the_final_rows_and_the_disposition_commits_neither(env, monkeypatch):
+    """The output rows and the attempt's end commit together: a gap that lands after the last artifact row is
+    written, and before the attempt is ended, leaves no row, no complete status and no seed."""
     res = env.start()
     fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
-    real = orca_backend.accept
+    real = OrcaBackend._finalize
 
-    def gap_after_publish(*a, **kw):
-        v = real(*a, **kw)
-        with env.store.tx() as c:
-            rec = sweep.Record.load(c, res["attempt"])
+    def gap_before_the_end(self, h, **kw):
+        fin = real(self, h, **kw)
+
+        def wrapped(c, outcome, run_status):
+            assert {r["kind"] for r in c.execute("SELECT kind FROM artifacts")} >= {"validation", "complete"}
+            rec = sweep.Record.load(c, h.attempt_id)  # the watcher's poll lands here
             rec.gap("missed_poll: 9.0s since the last poll (limit 2.0s)")
             rec.save(c)
-        return v
+            fin(c, outcome, run_status)
+        return wrapped
 
-    monkeypatch.setattr(orca_backend, "accept", gap_after_publish)
+    monkeypatch.setattr(OrcaBackend, "_finalize", gap_before_the_end)
     out = env.collect(res["run"])
-    assert out["result"] == "quarantined" and any(r.startswith("missed_poll") for r in out["reasons"]), out
-    assert env.store.get_run(res["run"])["exec_status"] != "completed"
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    assert any(r.startswith("observation_changed") for r in out["reasons"]), out
+    run = env.store.get_run(res["run"])
+    assert rows(env, res["run"]) == [] and run["artifact_status"] == "none"
+    assert (run["exec_status"], run["reason"]) == ("blocked", "quarantined")
+    # Once settled, the resume seeds nothing from the quarantined attempt.
+    att = env.attempt(res["run"])["id"]
+    q = quarantine.get(env.store, att)
+    quarantine.settle(env.store, att, confirm=att, operator="operator", approval_ref="approval-0002",
+                      evidence_sha256=q["evidence_sha256"], fence=q["fence"], reason="restarted",
+                      scanner=env.scanner, booted_at=lambda: q["created_at"] + 1)
+    seeds, real_prepare = [], orca_backend.prepare_workdir
+
+    def recording(*a, **kw):
+        seeds.append(kw.get("seed_dir"))
+        return real_prepare(*a, **kw)
+
+    monkeypatch.setattr(orca_backend, "prepare_workdir", recording)
+    nxt = env.resume(res["run"])
+    assert nxt["result"] == "running" and seeds == [None]
+
+
+def test_a_watcher_poll_after_the_final_commit_never_reopens_the_ended_attempt(env):
+    res = env.start()
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    assert env.collect(res["run"])["result"] == "completed"
+    with env.store.read() as c:
+        before = sweep.version(c, res["attempt"])
+
+    class Failing(OrcaStateScanner):
+        def processes(self):
+            raise sweep.ScanError("ps: operation not permitted")
+
+    sweep.poll(env.store, res["attempt"], Failing(env.state_path), Path(env.handle(res["run"])["stage"]))
+    with env.store.read() as c:
+        assert sweep.version(c, res["attempt"]) == before and sweep.gaps(c, res["attempt"]) == []
+    assert env.attempt(res["run"])["phase"] == "ended"
+    assert env.store.get_run(res["run"])["artifact_status"] == "complete"
+    assert {r["kind"] for r in rows(env, res["run"])} == {"validation", "complete"}
+
+
+def test_artifacts_of_an_attempt_that_was_ever_quarantined_are_never_a_seed_or_reused(env, tmp_path):
+    """Rows an earlier version left for a quarantined attempt stay listed, but are never eligible."""
+    res = env.start()
+    a = env.attempt(res["run"])
+    src = tmp_path / "left"
+    (src / "bundle").mkdir(parents=True)
+    (src / "bundle" / "s.txt").write_text("from a quarantined attempt")
+    sha = artifacts.publish(env.store, env.home, res["run"], a["id"], src, "partial", fence=a["fence"])
+    assert artifacts.latest(env.store, res["run"], ("partial",)) == sha
+    with env.store.tx() as c:
+        quarantine.put(env.store, c, a["id"], "known_survivor", ["survivor: pid 7001 (process_group)"], {})
+        c.execute("UPDATE quarantines SET cleared_at=? WHERE attempt_id=?", (time.time(), a["id"]))  # settled
+        c.execute("UPDATE attempts SET phase='ended' WHERE id=?", (a["id"],))
+    assert artifacts.latest(env.store, res["run"], ("partial", "rejected", "complete")) is None
+    assert rows(env, res["run"]) == [{"kind": "partial", "attempt_id": a["id"]}]  # still listed
+    status = __import__("malaclaw.jobs", fromlist=["status"]).status(env.store, env.home, res["run"])
+    assert [x["from_quarantined"] for x in status["artifacts"]] == [True]
+
+
+# -- cancel against a concurrent adoption ---------------------------------------------------------------------------
+
+def unconfirmed(env):
+    """A started attempt rewound to `dispatching` with no dispatch adopted and a starter that is gone."""
+    res = env.start()
+    h = orca_backend.Handle.from_json(env.attempt(res["run"])["backend_handle"])
+    adopted = h.to_json()
+    h.dispatch_id = None
+    with env.store.tx() as c:
+        c.execute("UPDATE attempts SET phase='dispatching', backend_handle=?, sup_start='no longer running' "
+                  "WHERE id=?", (h.to_json(), res["attempt"]))
+    return res, adopted
+
+
+def test_cancel_never_writes_back_over_an_adoption_that_won_after_its_read(env, monkeypatch):
+    res, adopted = unconfirmed(env)
+    real = env.store.live_attempt
+
+    def read_then_reconcile_adopts(run_id):
+        row = real(run_id)  # cancel has read `dispatching` with no dispatch ...
+        with env.store.tx() as c:  # ... and reconciliation adopts the dispatch before cancel writes
+            c.execute("UPDATE attempts SET phase='running', dispatch='dispatched', backend_handle=? WHERE id=?",
+                      (adopted, res["attempt"]))
+            env.store.set_run(c, res["run"], exec_status="running", reason=None, next_action=None)
+        return row
+
+    monkeypatch.setattr(env.store, "live_attempt", read_then_reconcile_adopts)
+    out = OrcaBackend(env.store, env.home).cancel_run(res["run"])
+    assert out.startswith("start_in_flight"), out
+    a = env.attempt(res["run"])
+    assert a["phase"] == "running" and a["backend_handle"] == adopted
+    assert env.store.get_run(res["run"])["exec_status"] == "running"
+    with env.store.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM recovery_claims").fetchone()[0] == 0  # its claim was released
+
+
+def test_cancel_leaves_an_attempt_another_recovery_holds(env):
+    res, _adopted = unconfirmed(env)
+    me = os.getpid()
+    with env.store.tx() as c:
+        c.execute("INSERT INTO recovery_claims VALUES(?,?,?,?,?)",
+                  (res["attempt"], "reconcile:held", me, procs.start_time(me), time.time()))
+    out = OrcaBackend(env.store, env.home).cancel_run(res["run"])
+    assert out.startswith("start_in_flight: another recovery holds"), out
+    assert env.attempt(res["run"])["phase"] == "dispatching"
+
+
+def test_cancel_marks_an_unconfirmed_start_uncertain_when_nothing_raced(env):
+    res, _adopted = unconfirmed(env)
+    assert OrcaBackend(env.store, env.home).cancel_run(res["run"]) == "uncertain"
+    assert env.attempt(res["run"])["phase"] == "uncertain"
+
+
+# -- the first observation is measured from the send -----------------------------------------------------------------
+
+def lost_reply_recovered_late(env, rewind):
+    """The start reply is lost; reconciliation adopts the dispatch two minutes later, with the agent root
+    visible. `rewind` sets up what observed the attempt meanwhile."""
+    env.script(start="drop")
+    res = env.start()
+    assert res["result"] == "uncertain"
+    t = time.time() - 120
+    with env.store.tx() as c:
+        c.execute("UPDATE attempts SET started_at=? WHERE id=?", (t, res["attempt"]))
+        rewind(c, res["attempt"], t)
+    assert env.collect(res["run"]) == {"result": "running"}
+    with env.store.read() as c:
+        rec = sweep.Record.load(c, res["attempt"])
+    assert rec.root["roots"], "the agent root is visible"
+    return res, rec
+
+
+def test_a_first_poll_long_after_the_send_is_a_gap_even_with_the_root_visible(env):
+    def never_polled(c, attempt, t):  # the start command died before its first poll, and no watcher ran
+        rec = sweep.Record.load(c, attempt)
+        rec.root["began_at"], rec.interval = t, 1.0
+        rec.first_poll_at = rec.last_poll_at = None
+        rec.polls = 0
+        rec.save(c)
+
+    res, rec = lost_reply_recovered_late(env, never_polled)
+    assert any(g.startswith("late_first_observation") for g in rec.gaps), rec.gaps
+    fake_orca.report(env.state_path, env.handle(res["run"])["dispatch_id"], files={"bundle/s.txt": "final"})
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    assert rows(env, res["run"]) == []
+
+
+def test_an_attempt_observed_only_from_its_adoption_is_a_gap(env, monkeypatch):
+    def unobserved(c, attempt, t):  # recorded by an earlier version: no observation before the send
+        c.execute("DELETE FROM observations WHERE attempt_id=?", (attempt,))
+
+    monkeypatch.setenv("MALACLAW_OBSERVE_INTERVAL", "1")
+    _res, rec = lost_reply_recovered_late(env, unobserved)
+    assert any(g.startswith("late_first_observation: observation began at adoption") for g in rec.gaps), rec.gaps
+
+
+def test_a_watcher_that_kept_polling_since_the_send_covers_a_late_recovery(env):
+    def watched(c, attempt, t):  # the detached watcher kept polling while the reply was lost
+        rec = sweep.Record.load(c, attempt)
+        rec.root["began_at"] = t
+        rec.save(c)
+
+    _res, rec = lost_reply_recovered_late(env, watched)
+    assert rec.gaps == [] and rec.polls >= 2
 
 
 @pytest.mark.parametrize("reply", [{}, {"ok": True}, {"dispatchId": "ctx_other", "state": "stopped"},

@@ -600,3 +600,73 @@ def test_a_watcher_of_an_attempt_nobody_collects_stops_after_a_bound(store, fold
     sweep.begin(store, att, "ctx_f", TERM, BEGAN, 5.0)
     clock = Clock(1000.0 + sweep.WATCH_AFTER_DEADLINE + 1)
     sweep.watch(store, att, agent_scanner(), sleep=lambda s: pytest.fail("must not keep polling"), now=clock)
+
+
+# -- observed from before the send ---------------------------------------------------------------------------------
+
+def prepared(store, began=BEGAN, interval=5.0, phase="dispatching"):
+    att = _attempt(store)
+    with store.tx() as c:
+        c.execute("UPDATE attempts SET phase=? WHERE id=?", (phase, att))
+        sweep.prepare(c, att, began, interval)
+    return att
+
+
+def test_a_descendant_that_detached_before_the_reply_is_linked_from_the_buffer(store, folder):
+    """Before worker-start answers, the agent starts a child that calls setsid at once and is reparented to init by
+    the time the handle is known. The buffer saw its parent, so it is linked, and its new session is recorded."""
+    att = prepared(store)
+    scanner = agent_scanner()
+    scanner.procs[4200] = proc(4200, AGENT, tty="", sid=4200, pgid=4200)  # setsid before any handle is known
+    assert sweep.poll(store, att, scanner, folder, Clock(BEGAN + 1)) == []
+    with store.read() as c:
+        raw = c.execute("SELECT root_json FROM observations WHERE attempt_id=?", (att,)).fetchone()[0]
+    assert TERM not in raw  # only digests of markers are buffered
+    scanner.procs[4200] = proc(4200, 1, tty="", sid=4200, pgid=4200)  # reparented
+    del scanner.procs[AGENT]  # and the agent has exited by the time the reply arrives
+    assert sweep.attach(store, att, "ctx_1", TERM, BEGAN, 5.0) is True
+    scanner.procs[4300] = proc(4300, 1, tty="", sid=4200, pgid=4300)  # a later process in that session
+    gaps = sweep.poll(store, att, scanner, folder, Clock(BEGAN + 2))
+    with store.read() as c:
+        rec = sweep.Record.load(c, att)
+    assert gaps == [] and rec.root["roots"] == {str(AGENT): START} and rec.root["tty"] == TTY
+    assert "4200" in rec.tracked and 4200 in rec.root["sids"] and "pending" not in rec.root
+    owned = sweep.owned(scanner.processes(), rec.root, rec.tracked, ME)
+    assert {4200, 4300} <= set(owned)  # 4300 only through the session the buffer recorded
+
+
+def test_an_unrelated_process_in_the_buffer_is_never_linked(store, folder):
+    att = prepared(store)
+    scanner = agent_scanner()
+    scanner.procs[4500] = proc(4500, 1, tty="", sid=4500, pgid=4500)  # someone else's, started meanwhile
+    scanner.markers[4500] = MarkerRead(True, "term_other")
+    sweep.poll(store, att, scanner, folder, Clock(BEGAN + 1))
+    sweep.attach(store, att, "ctx_1", TERM, BEGAN, 5.0)
+    with store.read() as c:
+        rec = sweep.Record.load(c, att)
+    assert "4500" not in rec.tracked and 4500 not in rec.root["sids"]
+
+
+@pytest.mark.parametrize("delay, late", [(1.0, False), (10.0, False), (10.1, True), (120.0, True)])
+def test_the_first_poll_is_measured_from_the_send(store, folder, delay, late):
+    att = prepared(store)
+    gaps = sweep.poll(store, att, agent_scanner(), folder, Clock(BEGAN + delay))
+    assert any(g.startswith("late_first_observation") for g in gaps) is late, gaps
+
+
+def test_a_handle_never_attached_is_missing_provenance_at_the_inventory(store, folder):
+    att = prepared(store, phase="running")
+    inv = sweep.inventory(store, att, agent_scanner(), [folder], Clock(BEGAN + 1))
+    assert inv.cls == GAP and any("never attached" in r for r in inv.reasons), inv.reasons
+
+
+@pytest.mark.parametrize("phase", ["ended", "quarantined", "reserved"])
+def test_a_poll_records_nothing_once_the_attempt_is_not_observed(store, folder, phase):
+    att = prepared(store, phase=phase)
+    with store.read() as c:
+        before = sweep.version(c, att)
+    failing = FakeScanner({})
+    failing.processes = lambda: (_ for _ in ()).throw(ScanError("ps: operation not permitted"))
+    assert sweep.poll(store, att, failing, folder, Clock(BEGAN + 500)) == []
+    with store.read() as c:
+        assert sweep.version(c, att) == before
