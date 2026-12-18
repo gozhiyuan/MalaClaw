@@ -125,7 +125,9 @@ def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref:
                                 f"(current digest {q['evidence_sha256']})")
     if fence != q["fence"]:
         raise SettlementRefused(f"stale approval: the run's fence is {q['fence']}, the approval names {fence}")
-    if q["class"] == GAP and not all(r.startswith(RESCAN_RESOLVES) for r in q["reasons"]):
+    with store.read() as c:  # the observation's own gaps count too, whatever reason the quarantine recorded
+        recorded = sweep.gaps(c, attempt_id)
+    if q["class"] == GAP and not all(r.startswith(RESCAN_RESOLVES) for r in [*q["reasons"], *recorded]):
         boot = booted_at()
         if boot is None:
             raise SettlementRefused("an observation gap needs evidence that resolves it, and the machine's boot "

@@ -889,7 +889,7 @@ def wrapper_main(root: str, args: list[str]) -> int:
     t0 = time.time()
     p = subprocess.run([record(real)["cli"], *args], env=env, capture_output=True, text=True,
                        stdin=subprocess.DEVNULL)
-    start = args[:2] == ["orchestration", "worker-start"] and "--retry-request" not in args
+    start = args[:2] == ["orchestration", "worker-start"]  # every start carries its request id
     with open(real / "logs" / "mc-orca-calls.jsonl", "a") as f:
         f.write(json.dumps({"t0": t0, "t1": time.time(), "args": args, "rc": p.returncode,
                             "out": p.stdout[-2000:]}) + "\n")

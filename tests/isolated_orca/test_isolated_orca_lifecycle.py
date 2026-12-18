@@ -31,7 +31,8 @@ def test_fake_agent_goes_through_the_agent_launch_path(proof):
     assert launch["argv"][0].endswith("/bin/claude")
     assert hooks[:3] == ["SessionStart", "UserPromptSubmit", "Stop"]
     assert show["state"] == "succeeded"
-    assert collected["result"] == "completed" and again == {"result": "already_collected", "outcome": "completed"}
+    assert collected["result"] == "completed" and again == {"result": "already_collected", "outcome": "completed",
+                                                                  "containment": "unverified"}
 
 
 def test_worker_that_exits_without_report(proof):
@@ -69,8 +70,9 @@ def test_abandon_fences_without_stopping(proof):
                              "alive_after_stop": proof.survivors(proof.pids(pf))})
     assert rc == 0 and data.get("ok"), data
     assert alive, "abandon is documented not to stop the process"
-    assert collected["result"] == "uncertain"  # still running, so not a reported failure
-    assert proof.attempt(res["run"])["phase"] == "uncertain"
+    # abandoned but still running: a lost worker, quarantined as an observation gap, never a reported failure
+    assert collected["result"] == "quarantined" and collected["class"] == "observation_gap", collected
+    assert proof.attempt(res["run"])["phase"] == "quarantined"
 
 
 def test_worker_list_pages_with_next_cursor(proof):

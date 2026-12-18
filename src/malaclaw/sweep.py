@@ -62,6 +62,7 @@ MAX_ENV_BYTES = 4 << 20      # one process's argument and environment block; mor
 PS_ARGV = ["ps", "-A", "-o", "pid=,ppid=,pgid=,uid=,tty=,lstart=,stat="]
 LSTART = "%a %b %d %H:%M:%S %Y"
 NO_TTY = {"??", "?", "-"}
+UNKNOWN_STATE = re.compile(r"\?[+<>AEHLNSVWXls]*")
 # The marker Orca sets in each terminal's environment; its value is the terminal's handle. Only this key is ever
 # extracted from an environment, and only a value shaped like a handle is kept.
 MARKER_KEY = "ORCA_TERMINAL_HANDLE"
@@ -137,10 +138,10 @@ def parse_ps(text: str, me: int | None = None) -> dict[int, Proc]:
             time.strptime(start, LSTART)
         except ValueError:
             raise ScanError(f"process table line {n} has no valid start time: {line[:120]!r}") from None
-        # `?` is how ps reports a process whose state it could not read at that instant (one starting or
-        # exiting). Its identity columns are complete, so it is kept and treated as alive; anything else that is
-        # not a state is an error.
-        if parts[10] != "?" and not PS_STATE.fullmatch(parts[10]):
+        # `?` (with the usual flags, e.g. `?E` while exiting) is how ps reports a process whose run state it could
+        # not read at that instant. Its identity columns are complete, so it is kept and treated as alive;
+        # anything else that is not a state is an error.
+        if not (PS_STATE.fullmatch(parts[10]) or UNKNOWN_STATE.fullmatch(parts[10])):
             raise ScanError(f"process table line {n} has no valid state: {line[:120]!r}")
         pid = int(parts[0])
         if pid in rows:

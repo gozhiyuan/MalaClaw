@@ -44,6 +44,7 @@ class Proof:
         self.lease_dir = tmp / "leases"  # this test's sleepers hold their leases here and leave once deleted
         self.starts: dict[int, str] = {}
         self.tracked: dict[str, int] = {}  # every process a scenario reported, checked again at cleanup
+        self.subproofs: list["Proof"] = []  # proofs under their own MalaClaw homes, cleaned up with this one
 
     # -- MalaClaw ----------------------------------------------------------------------------------
     def env(self) -> dict:
@@ -66,7 +67,9 @@ class Proof:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def job(self, scenario: dict, *, wall: int = 600, name: str = "proof",
-            outputs: tuple[str, ...] = ("bundle/s.txt",)) -> Path:
+            outputs: tuple[str, ...] = ("bundle",)) -> Path:
+        """A job file for one scenario. Only declared outputs are ever staged; `bundle` declares every file the
+        scenarios write under it, so partial files are kept too."""
         from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
 
         scenario = {"lease_dir": str(self.lease_dir), **scenario}
@@ -231,6 +234,8 @@ class Proof:
     def cleanup(self) -> None:
         """No signals: Orca stops this test's dispatches and its sleepers leave once their leases are deleted.
         A reported process that is still alive afterwards fails the test; it is named, never killed."""
+        for sub in self.subproofs:
+            sub.cleanup()
         self.faults()
         for d in self.dispatches:
             show = (self.show(d).get("result") or {})

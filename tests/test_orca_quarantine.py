@@ -426,3 +426,24 @@ def test_a_gap_a_complete_rescan_answers_settles_without_a_restart(env):
     fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="exited"))
     done = quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
     assert done["result"] == "settled" and env.attempt(res["run"])["phase"] == "ended"
+
+
+def test_an_earlier_observation_gap_keeps_the_restart_requirement_behind_a_rescan_answerable_reason(env):
+    """The quarantine names only an unconfirmed stop, but the watcher had missed a poll earlier: that gap still
+    needs a restart."""
+    res = env.start()
+    with env.store.tx() as c:
+        rec = sweep.Record.load(c, res["attempt"])
+        rec.gap("missed_poll: 9.0s since the last poll (limit 2.0s)")
+        rec.save(c)
+    env.script(stop="unknown")
+    with env.store.tx() as c:
+        c.execute("UPDATE attempts SET deadline_at=?", (time.time() - 1,))
+    env.collect(res["run"])
+    att = env.attempt(res["run"])["id"]
+    q = quarantine.get(env.store, att)
+    assert all(r.startswith("stop_unconfirmed") for r in q["reasons"]), q["reasons"]
+    fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="exited"))
+    with pytest.raises(quarantine.SettlementRefused, match="a later scan cannot clear it"):
+        quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
+    assert quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] + 1))

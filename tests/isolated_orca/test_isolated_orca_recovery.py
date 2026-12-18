@@ -20,18 +20,25 @@ def p95(values):
 
 
 def test_soft_deadline_overrun_is_measured(proof):
-    """Workers that never finish, with the enforcing collect delayed past the deadline by 0..18 s."""
+    """Workers that never finish, with the enforcing collect delayed past the deadline by 0..18 s. One Orca
+    attempt is live at a time per MalaClaw home, so each trial runs under its own home."""
+    from proofs import Proof
+
     trials = []
     for i in range(TRIALS):
-        pf = proof.pidfile(f"deadline{i}")
-        res = proof.start(proof.job({"files": {"bundle/a.txt": f"partial {i}"}, "pidfile": str(pf),
-                                     "finish": "hang"}, wall=WALL, name=f"deadline{i}"))
+        (proof.tmp / f"trial{i}").mkdir()
+        own = Proof(proof.root, proof.tmp / f"trial{i}", proof.record)
+        proof.subproofs.append(own)
+        pf = own.pidfile(f"deadline{i}")
+        res = own.start(own.job({"files": {"bundle/a.txt": f"partial {i}"}, "pidfile": str(pf),
+                                 "finish": "hang"}, wall=WALL, name=f"deadline{i}"))
         assert res["result"] == "running", res
-        trials.append({"i": i, "run": res["run"], "dispatch": res["dispatch"], "pidfile": pf,
-                       "delay": 2 * i, "deadline": proof.attempt(res["run"])["deadline_at"]})
-    assert all(wait_until(lambda t=t: proof.pids(t["pidfile"]), 90) for t in trials)
+        trials.append({"i": i, "proof": own, "run": res["run"], "dispatch": res["dispatch"], "pidfile": pf,
+                       "delay": 2 * i, "deadline": own.attempt(res["run"])["deadline_at"]})
+    assert all(wait_until(lambda t=t: t["proof"].pids(t["pidfile"]), 90) for t in trials)
 
     def enforce(t):
+        proof = t["proof"]
         agent = proof.pids(t["pidfile"])["agent"]
         while time.time() < t["deadline"] + t["delay"]:
             time.sleep(0.05)
@@ -54,13 +61,13 @@ def test_soft_deadline_overrun_is_measured(proof):
         th.join()
     rows = []
     for t in trials:
-        run = proof.run_row(t["run"])
+        run = t["proof"].run_row(t["run"])
         rows.append({"trial": t["i"], "enforce_delay_s": t["delay"],
                      "first_collect_minus_deadline_s": round(t["first_collect"] - t["deadline"], 3),
                      "stop_minus_deadline_s": round(t["stopped"] - t["deadline"], 3),
                      "stop_latency_s": round(t["stopped"] - t["first_collect"], 3),
                      "collect": t["collect"], "run": f"{run['exec_status']}/{run['reason']}",
-                     "partial": any(a["kind"] == "partial" for a in proof.artifacts(t["run"])),
+                     "partial": any(a["kind"] == "partial" for a in t["proof"].artifacts(t["run"])),
                      "agent_alive_after": t["agent_alive_after"]})
     over = [r["stop_minus_deadline_s"] for r in rows]
     latency = [r["stop_latency_s"] for r in rows]
@@ -140,21 +147,23 @@ def test_fallback_links_new_dispatch_to_failed_one(proof):
     res = proof.start(proof.job(scenario, name="fallback"))
     run, first = res["run"], res["dispatch"]
     wait_until(lambda: (proof.show(first).get("result") or {}).get("state") == "failed", 60)
-    failed = proof.collect(run)
-    refused = proof.resume(run, agent="codex")  # the failed worker's agent is still idle at its prompt
+    waiting = proof.collect(run)  # the failed worker's agent is still idle at its prompt: no inventory yet
+    refused = proof.resume(run, agent="codex")  # so the attempt is still live and a resume is refused
     t = time.time()
     wait_until(lambda: (proof.show(first).get("result") or {}).get("liveness") == "exited", 300, 2)
     released_after = round(time.time() - t, 1)
+    failed = proof.collect_until(run)
     rc, again = proof.resume(run, agent="codex")
     second = again["dispatch"]
     wait_until(lambda: (proof.show(second).get("result") or {}).get("state") == "succeeded", 60)
     full = proof.show(second, full=True)["result"]
     done = proof.collect_until(run)
-    proof.record("fallback", {"failed": failed, "resume_before_release": refused,
+    proof.record("fallback", {"before_release": waiting, "failed": failed, "resume_before_release": refused,
                               "auto_release_after_s": released_after, "resume": again, "second_dispatch": full["dispatch"],
                               "second_agent": full["worker"]["startOptions"]["launch"],
                               "first_dispatch": proof.show(first, full=True)["result"]["dispatch"],
                               "handle": proof.handle(run), "collect": done, "attempts": proof.attempts(run)})
+    assert waiting["result"] == "awaiting_exit" and refused[0] != 0
     assert failed["result"] == "failed" and rc == 0
     assert full["dispatch"]["retryOfDispatchId"] is None and proof.handle(run)["predecessor"] == first
     assert proof.handle(run)["dispatch_id"] == second
@@ -220,11 +229,13 @@ def test_worker_tree_survivors_by_ending(proof, ending):
     final = proof.collect_until(res["run"]) if ending != "cancel" else None
     caught = {int(s["pid"]) for s in json.loads(proof.quarantine_row(res["run"])["evidence_json"])["survivors"]} \
         if proof.quarantine_row(res["run"]) else set()
-    by_kind = {k: ("caught" if v in caught else "escaped") for k, v in pids.items() if k in after}
+    at_inventory = proof.survivors(pids)  # a kind gone by the final inventory exited; it did not escape
+    by_kind = {k: ("caught" if v in caught else "escaped" if k in at_inventory else "exited")
+               for k, v in pids.items() if k in after}
     proof.record(f"tree_{ending}", {"pids": pids, "collect": done, "alive_before": alive_before,
                                     "ended_after_s": round(time.time() - t, 1),
                                     "stop": {"rc": rc, "reply": stop, "stderr": err}, "alive_after": after,
-                                    "final": final, "survivors_by_kind": by_kind,
+                                    "alive_at_inventory": at_inventory, "final": final, "survivors_by_kind": by_kind,
                                     "show": proof.show(res["dispatch"]).get("result"),
                                     "run": proof.run_row(res["run"])})
     assert rc == 0 and (done is None or done["result"] == "awaiting_exit"), done

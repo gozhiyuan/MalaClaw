@@ -104,8 +104,11 @@ def test_ps_table_refuses_any_line_it_cannot_parse(bad):
 
 
 def test_an_unreadable_state_is_kept_and_counts_as_alive():
-    rows = sweep.parse_ps(PS_OK + f"  4300  4100  4100   501 ttys001  {START}     ?\n", me=ME)
-    assert rows[4300].stat == "?" and not rows[4300].zombie
+    rows = sweep.parse_ps(PS_OK + f"  4300  4100  4100   501 ttys001  {START}     ?\n"
+                                  f"  4301  4100  4100   501 ttys001  {START}     ?E\n", me=ME)
+    assert rows[4300].stat == "?" and not rows[4300].zombie and not rows[4301].zombie
+    with pytest.raises(ScanError):
+        sweep.parse_ps(PS_OK + f"  4302  4100  4100   501 ttys001  {START}     ?Q\n", me=ME)
 
 
 def test_ps_table_without_pid_1_or_this_process_is_incomplete():
