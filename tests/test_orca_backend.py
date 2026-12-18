@@ -65,7 +65,8 @@ class Env:
         return fake_orca.state(self.state_path)
 
     def calls(self, cmd=None):
-        lines = Path(os.environ["FAKE_ORCA_LOG"]).read_text().splitlines()
+        log = Path(os.environ["FAKE_ORCA_LOG"])
+        lines = log.read_text().splitlines() if log.exists() else []
         return [c for c in map(json.loads, lines) if cmd is None or c[1] == cmd]
 
     def fresh_starts(self):
@@ -252,16 +253,12 @@ def test_a_dispatch_that_does_not_correlate_with_the_attempt_is_not_adopted(env,
     assert env.handle(run)["dispatch_id"] is None and len(env.fresh_starts()) == 1
 
 
-def test_replay_inside_a_configured_window_returns_the_same_dispatch(env, monkeypatch):
-    monkeypatch.setenv("MALACLAW_ORCA_REPLAY_WINDOW", "600")
-    env.script(start="drop", hide_from=0)  # the inventory alone could not prove it
-    run = env.start()["run"]
-    created = env.state()["dispatches"][-1]["dispatchId"]
-    assert cli.main(["orca", "reconcile", run]) == 0
-    assert env.handle(run)["dispatch_id"] == created
-    starts = env.calls("worker-start")
-    assert len(starts) == 2 and starts[1] == starts[0]  # the stored arguments, request id included
-    assert len(env.fresh_starts()) == 1 and len(env.state()["dispatches"]) == 1
+@pytest.mark.parametrize("value", ["600", "nan", "inf", "-1", "soon"])
+def test_any_replay_window_setting_is_refused_before_orca_is_asked(env, monkeypatch, value):
+    monkeypatch.setenv("MALACLAW_ORCA_REPLAY_WINDOW", value)
+    with pytest.raises(Refused, match="replay"):
+        env.start()
+    assert env.calls() == [] and env.store.list_runs() == []
 
 
 def test_default_window_is_zero_so_recovery_never_replays(env):
@@ -273,27 +270,20 @@ def test_default_window_is_zero_so_recovery_never_replays(env):
     assert len(env.calls("worker-start")) == 1  # adopted from the inventory, nothing replayed
 
 
-@pytest.mark.parametrize("why", ["expired", "runtime", "profile", "argv"])
-def test_replay_outside_its_window_or_scope_is_not_sent(env, monkeypatch, why):
-    monkeypatch.setenv("MALACLAW_ORCA_REPLAY_WINDOW", "600")
-    env.script(start="drop", hide_from=0)
+def test_a_changed_runtime_behind_an_unchanged_executable_is_never_replayed_into(env):
+    """The executable (and so its digest) is the same, but the runtime behind it no longer shows the dispatch:
+    recovery reconciles by dispatch and quarantines; it never resends the stored request."""
+    env.script(start="drop")
     res = env.start()
-    with env.store.tx() as c:
-        if why == "expired":
-            c.execute("UPDATE start_records SET first_send_at=? WHERE attempt_id=?", (time.time() - 601,
-                                                                                      res["attempt"]))
-        elif why in ("runtime", "profile"):
-            rec = json.loads(c.execute("SELECT runtime_json FROM start_records").fetchone()[0])
-            rec["sha256" if why == "runtime" else "profile"] = "something else"
-            c.execute("UPDATE start_records SET runtime_json=?", (json.dumps(rec),))
-        else:
-            c.execute("UPDATE start_records SET argv_sha256=?", ("0" * 64,))
-    assert env.collect(res["run"])["result"] == "quarantined"  # reconciled by dispatch: zero visible
+    rec = OrcaBackend(env.store, env.home).start_record(res["attempt"])
+    assert rec["runtime"] == OrcaBackend(env.store, env.home).runtime_identity(env.job()["orca"])
+    env.script(hide_from=0)  # e.g. another runtime now answers behind the same CLI
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined" and any("unresolved_dispatch" in r for r in out["reasons"]), out
     assert len(env.calls("worker-start")) == 1
 
 
-def test_expired_request_record_falls_back_to_reconcile_and_never_starts_again(env, monkeypatch):
-    monkeypatch.setenv("MALACLAW_ORCA_REPLAY_WINDOW", "600")
+def test_expired_request_record_falls_back_to_reconcile_and_never_starts_again(env):
     env.script(start="drop")
     run = env.start()["run"]
     env.script(expire_requests=True)  # Orca no longer knows the request

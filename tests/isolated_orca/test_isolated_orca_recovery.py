@@ -88,7 +88,7 @@ def test_resume_seeds_snapshot_and_keeps_deletions(proof):
         steps.append(proof.resume(run))
     wait_until(lambda: l3.exists() and (proof.show(steps[-1][1]["dispatch"]).get("result") or {}).get("state")
                == "succeeded", 60)
-    steps.append(proof.collect(run))
+    steps.append(proof.collect_until(run))
     dispatches = [json.loads(a["backend_handle"]).get("dispatch_id") for a in proof.attempts(run)]
     links = [(proof.show(d, full=True).get("result") or {}).get("dispatch", {}).get("retryOfDispatchId")
              for d in dispatches]
@@ -98,7 +98,9 @@ def test_resume_seeds_snapshot_and_keeps_deletions(proof):
                                      "run": proof.run_row(run)})
     assert json.loads(l2.read_text()) == ["bundle/a.txt", "bundle/b.txt"]
     assert json.loads(l3.read_text()) == ["bundle/a.txt", "bundle/c.txt"]  # b stays deleted
-    assert links == [None, dispatches[0], dispatches[1]]
+    assert links == [None, None, None]  # each attempt has its own Task; MalaClaw records the predecessor
+    assert [json.loads(a["backend_handle"]).get("predecessor") for a in proof.attempts(run)] == \
+        [None, dispatches[0], dispatches[1]]
     assert steps[-1]["result"] == "completed"
 
 
@@ -147,14 +149,15 @@ def test_fallback_links_new_dispatch_to_failed_one(proof):
     second = again["dispatch"]
     wait_until(lambda: (proof.show(second).get("result") or {}).get("state") == "succeeded", 60)
     full = proof.show(second, full=True)["result"]
-    done = proof.collect(run)
+    done = proof.collect_until(run)
     proof.record("fallback", {"failed": failed, "resume_before_release": refused,
                               "auto_release_after_s": released_after, "resume": again, "second_dispatch": full["dispatch"],
                               "second_agent": full["worker"]["startOptions"]["launch"],
                               "first_dispatch": proof.show(first, full=True)["result"]["dispatch"],
                               "handle": proof.handle(run), "collect": done, "attempts": proof.attempts(run)})
     assert failed["result"] == "failed" and rc == 0
-    assert full["dispatch"]["retryOfDispatchId"] == first and proof.handle(run)["dispatch_id"] == second
+    assert full["dispatch"]["retryOfDispatchId"] is None and proof.handle(run)["predecessor"] == first
+    assert proof.handle(run)["dispatch_id"] == second
     assert full["worker"]["startOptions"]["launch"]["effective"]["agent"] == "codex"
     assert done["result"] == "completed"
 
@@ -170,7 +173,7 @@ def test_lost_start_reply_is_reconciled_by_dispatch(proof):
     h = proof.handle(run)
     proof.dispatches.append(h.get("dispatch_id"))
     wait_until(lambda: (proof.show(h["dispatch_id"]).get("result") or {}).get("state") == "succeeded", 60)
-    done = proof.collect(run)
+    done = proof.collect_until(run)
     starts = [c for c in proof.orca_calls(t0) if c["args"][1] == "worker-start"]
     proof.record("lost_reply", {"start": res, "phase_after_start": uncertain, "reconcile": rec, "handle": h,
                                 "worker_starts": len(starts), "task_dispatches": proof.task_dispatches(h["task_id"]),
@@ -181,16 +184,18 @@ def test_lost_start_reply_is_reconciled_by_dispatch(proof):
 
 # What Orca leaves running, by how a worker ends. These record the installed Orca's behaviour; a change in it
 # fails the expectation and should be re-read, not silently accepted.
-TREE = ["child", "bg", "nohup", "setsid"]
+TREE = ["child", "bg", "nohup", "setsid", "doublefork"]
 TREE_SURVIVORS = {
-    "stop-after-report": {"agent", "child", "bg", "nohup", "setsid"},  # a settled dispatch: stop does nothing
-    "auto-release": {"bg", "nohup", "setsid"},  # the terminal closes: only the agent and its child go
-    "cancel": {"bg", "nohup", "setsid"},  # worker-stop of a running dispatch: the same, detached ones survive
+    "stop-after-report": {"agent", "child", "bg", "nohup", "setsid", "doublefork"},  # settled: stop does nothing
+    "auto-release": {"bg", "nohup", "setsid", "doublefork"},  # the terminal closes: only the agent and its child go
+    "cancel": {"bg", "nohup", "setsid", "doublefork"},  # worker-stop of a running dispatch: the same
 }
 
 
 @pytest.mark.parametrize("ending", list(TREE_SURVIVORS))
 def test_worker_tree_survivors_by_ending(proof, ending):
+    """Orca's behaviour, and MalaClaw's answer to it: every ending with survivors is quarantined, never
+    collected. Which survivors the inventory caught (and which escaped) is recorded by kind."""
     pf = proof.pidfile("tree")
     finish = "hang" if ending == "cancel" else "done"
     res = proof.start(proof.job({"files": {"bundle/s.txt": "ok"}, "spawn": TREE, "pidfile": str(pf),
@@ -201,7 +206,7 @@ def test_worker_tree_survivors_by_ending(proof, ending):
     rc, err = 0, ""
     if ending != "cancel":
         wait_until(lambda: (proof.show(res["dispatch"]).get("result") or {}).get("state") == "succeeded", 60)
-        done = proof.collect(res["run"])
+        done = proof.collect(res["run"])  # the agent has not exited yet: no inventory, nothing collected
     alive_before = proof.survivors(pids)
     t = time.time()
     if ending == "stop-after-report":
@@ -212,15 +217,23 @@ def test_worker_tree_survivors_by_ending(proof, ending):
         stop = proof.cancel(res["run"])
     time.sleep(5)
     after = proof.survivors(pids)
+    final = proof.collect_until(res["run"]) if ending != "cancel" else None
+    caught = {int(s["pid"]) for s in json.loads(proof.quarantine_row(res["run"])["evidence_json"])["survivors"]} \
+        if proof.quarantine_row(res["run"]) else set()
+    by_kind = {k: ("caught" if v in caught else "escaped") for k, v in pids.items() if k in after}
     proof.record(f"tree_{ending}", {"pids": pids, "collect": done, "alive_before": alive_before,
                                     "ended_after_s": round(time.time() - t, 1),
                                     "stop": {"rc": rc, "reply": stop, "stderr": err}, "alive_after": after,
+                                    "final": final, "survivors_by_kind": by_kind,
                                     "show": proof.show(res["dispatch"]).get("result"),
                                     "run": proof.run_row(res["run"])})
-    assert rc == 0 and (done is None or done["result"] == "completed")
+    assert rc == 0 and (done is None or done["result"] == "awaiting_exit"), done
     if ending == "cancel":
-        assert stop == "cancelled"
+        assert stop == "quarantined"
+    else:
+        assert final["result"] == "quarantined" and final["class"] == "known_survivor", final
     assert set(after) == TREE_SURVIVORS[ending], after
+    assert {"bg", "nohup"} <= {k for k, v in by_kind.items() if v == "caught"}, by_kind
 
 
 def test_runtime_crash_is_reported_truthfully(proof):
@@ -260,7 +273,7 @@ def test_runtime_crash_is_reported_truthfully(proof):
     final = shows[-1] or {}
     assert beat_during and beat_after  # the worker kept running through the crash and after the restart
     assert final.get("liveness") == "unverifiable", final  # the new runtime cannot vouch for it, and says so
-    assert collected["result"] == "uncertain" and resume_rc == 3, (collected, resume)
+    assert collected["result"] == "quarantined" and resume_rc == 3, (collected, resume)
 
 
 def test_cli_killed_between_start_and_reply_recovers_by_dispatch(proof):
@@ -281,7 +294,7 @@ def test_cli_killed_between_start_and_reply_recovers_by_dispatch(proof):
     proof.dispatches.append(h.get("dispatch_id"))
     wait_until(lambda: h.get("dispatch_id") and (proof.show(h["dispatch_id"]).get("result") or {}).get("state")
                == "succeeded", 60)
-    done = proof.collect(run)
+    done = proof.collect_until(run)
     starts = [c for c in proof.orca_calls(t0) if c["args"][1] == "worker-start"]
     proof.record("cli_killed", {"phase_after_kill": phase, "collect_reconciles": first, "handle": h,
                                 "worker_starts": len(starts), "task_dispatches": proof.task_dispatches(h["task_id"]),
@@ -313,4 +326,4 @@ def test_usage_limit_exit_without_report(proof):
                       handle=proof.handle(run), attempts=proof.attempts(run), collect_second=proof.collect(run),
                       usage=proof.usage(run))
     proof.record("usage_limit", record)
-    assert collected["result"] in ("provider_quota", "uncertain"), collected
+    assert collected["result"] in ("provider_quota", "quarantined"), collected

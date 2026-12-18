@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from fakes import fake_orca
-from fakes.fake_scan import START, OrcaStateScanner, proc
+from fakes.fake_scan import OrcaStateScanner, lstart, proc
 from malaclaw import artifacts, cli, quarantine, sweep
 from malaclaw.backends import orca as orca_backend
 from malaclaw.backends.orca import OrcaBackend, Refused
@@ -58,6 +58,10 @@ def env(home, store, tmp_path, fake_bin, monkeypatch, signals):
     assert len(e.fresh_starts()) == len({c[c.index("--retry-request") + 1] for c in e.calls("worker-start")})
 
 
+def now() -> str:
+    return lstart(time.time() + 1)  # a worker's descendants start after the attempt began
+
+
 def agent_pid(env, dispatch):
     return next(d for d in env.state()["dispatches"] if d["dispatchId"] == dispatch)["agentPid"]
 
@@ -65,9 +69,10 @@ def agent_pid(env, dispatch):
 def with_survivor(env, pid=7001):
     """Start, let the agent spawn a background child that the collect poll records, then report done."""
     res = env.start()
-    env.scanner.procs[pid] = proc(pid, agent_pid(env, res["dispatch"]))
+    started = now()
+    env.scanner.procs[pid] = proc(pid, agent_pid(env, res["dispatch"]), start=started)
     assert env.collect(res["run"]) == {"result": "running"}  # this poll records the child
-    env.scanner.procs[pid] = proc(pid, 1)  # reparented once the agent exits
+    env.scanner.procs[pid] = proc(pid, 1, start=started)  # reparented once the agent exits
     fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
     return res
 
@@ -92,13 +97,13 @@ def test_detached_survivor_quarantines_and_nothing_is_collected(env):
     with pytest.raises(AlreadyActive):
         env.resume(res["run"])
     q = quarantine.get(env.store, a["id"])
-    assert q["evidence"]["survivors"] == [{"pid": 7001, "start": START}] and q["containment"] == "unverified"
+    assert q["evidence"]["survivors"] == [{"pid": 7001, "start": env.scanner.procs[7001].start, "via": "process_group"}] and q["containment"] == "unverified"
 
 
 @pytest.mark.parametrize("ending", ["cancel", "deadline", "quota"])
 def test_survivors_quarantine_after_every_kind_of_ending(env, ending):
     res = env.start()
-    env.scanner.procs[7002] = proc(7002, agent_pid(env, res["dispatch"]))
+    env.scanner.procs[7002] = proc(7002, agent_pid(env, res["dispatch"]), start=now())
     assert env.collect(res["run"]) == {"result": "running"}
     if ending == "cancel":
         assert OrcaBackend(env.store, env.home).cancel_run(res["run"]) == "quarantined"
@@ -214,7 +219,7 @@ def test_observation_gap_is_never_cleared_by_a_later_empty_scan(env):
     att = env.attempt(res["run"])["id"]
     q = quarantine.get(env.store, att)
     for _ in range(3):  # however clean the machine looks now
-        with pytest.raises(quarantine.SettlementRefused, match="never cleared by a later scan"):
+        with pytest.raises(quarantine.SettlementRefused, match="a later scan cannot clear it"):
             quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
     with pytest.raises(quarantine.SettlementRefused, match="boot time could not be read"):
         quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: None))
@@ -402,3 +407,22 @@ def test_undeclared_file_in_out_is_unsafe(env):
     res = env.start()
     fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final", "extra.txt": "?"})
     assert env.collect(res["run"])["result"] == "unsafe_output"
+
+
+def test_a_gap_a_complete_rescan_answers_settles_without_a_restart(env):
+    """Orca could not confirm the stop: once a complete re-scan by every signal finds nothing, the approved
+    settlement needs no restart. Gaps that mean something ran unobserved still do (see above)."""
+    res = env.start()
+    env.script(stop="unknown")
+    with env.store.tx() as c:
+        c.execute("UPDATE attempts SET deadline_at=?", (time.time() - 1,))
+    got = env.collect(res["run"])
+    assert got["result"] == "quarantined" and got["class"] == "observation_gap"
+    att = env.attempt(res["run"])["id"]
+    q = quarantine.get(env.store, att)
+    assert all(r.startswith("stop_unconfirmed") for r in q["reasons"]), q["reasons"]
+    with pytest.raises(quarantine.SettlementRefused, match="not clean"):  # the agent still runs
+        quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
+    fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="exited"))
+    done = quarantine.settle(env.store, att, **settle_args(env, att, booted_at=lambda: q["created_at"] - 3600))
+    assert done["result"] == "settled" and env.attempt(res["run"])["phase"] == "ended"

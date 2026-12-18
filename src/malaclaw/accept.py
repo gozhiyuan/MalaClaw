@@ -478,7 +478,7 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
 
 def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path, spec: JobSpec,
            contract: Contract, guard: dict | None = None, staged: Path | None = None,
-           binding: dict | None = None) -> Verdict:
+           binding: dict | None = None, check=None) -> Verdict:
     """Decide and publish (fenced). Raises artifacts.StaleFence if the attempt is no longer current;
     nothing is published then. Ending the attempt is the caller's job.
 
@@ -486,7 +486,8 @@ def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path,
     write. Validators and the publish run on a private snapshot of out/, never on the live stage. With `staged`,
     that snapshot was already taken (a folder holding `out/`, owned by the caller, and consumed here); `binding`
     then ties it to the attempt and dispatch: it is written into the validation reports with the digest of the
-    snapshot, and the snapshot must still match that digest when it is published."""
+    snapshot, and the snapshot must still match that digest when it is published. `check` is passed to every
+    publish and runs inside its transaction (see artifacts.publish)."""
     _require_current(store, run_id, attempt_id, fence)
     before = guard if guard is not None else json.loads((workdir / GUARD_FILE).read_text())
     private = staged or home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
@@ -498,14 +499,15 @@ def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path,
                        "out_manifest_sha256": artifacts.manifest_sha(artifacts.manifest_for(private / "out"))}
         if guard_manifest(workdir, spec) != before:
             return _publish(store, home, run_id, attempt_id, fence, private, "workspace_violation", [],
-                            ["files outside out/ changed"], binding)
+                            ["files outside out/ changed"], binding, check)
         missing = [o for o in spec.outputs if not (private / "out" / o).exists()]
         if missing:
             return _publish(store, home, run_id, attempt_id, fence, private, "invalid_output", [],
-                            [f"missing output: {m}" for m in missing], binding)
+                            [f"missing output: {m}" for m in missing], binding, check)
         outcome, results = evaluate(contract, private / "out", private / "reports", private / "produced")
         problems = [f"{r.name}: {p}" for r in results for p in r.problems]
-        return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems, binding)
+        return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems, binding,
+                        check)
     finally:  # reports stay available as the published `validation` artifact
         shutil.rmtree(private, ignore_errors=True)
 
@@ -536,7 +538,7 @@ def _require_current(store, run_id: str, attempt_id: str, fence: int) -> None:
 
 
 def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str, results, problems,
-             binding: dict | None = None) -> Verdict:
+             binding: dict | None = None, check=None) -> Verdict:
     out, reports = workdir / "out", workdir / "reports"
     kind = {"completed": "complete", "partial_delivery": "partial"}.get(outcome, "rejected")
     reports.mkdir(exist_ok=True)
@@ -548,9 +550,10 @@ def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str
         if artifacts.manifest_sha(artifacts.manifest_for(out)) != binding["out_manifest_sha256"]:
             raise artifacts.UnsafeArtifact("the staged copy changed after it was bound to the attempt")
         (reports / "binding.json").write_text(json.dumps(binding, indent=1, sort_keys=True))
-    artifacts.publish(store, home, run_id, attempt_id, reports, "validation", fence=fence)
+    artifacts.publish(store, home, run_id, attempt_id, reports, "validation", fence=fence, check=check)
     has_files = out.exists() and any(p.is_file() for p in out.rglob("*"))
-    sha = artifacts.publish(store, home, run_id, attempt_id, out, kind, fence=fence) if has_files else None
+    sha = artifacts.publish(store, home, run_id, attempt_id, out, kind, fence=fence, check=check) \
+        if has_files else None
     if sha is None and kind == "complete":
         outcome, kind = "invalid_output", None
     return Verdict(outcome, RUN_STATUS[outcome], kind if sha else None, sha, results, problems)

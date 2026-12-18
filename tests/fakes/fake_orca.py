@@ -16,8 +16,13 @@ State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to
   show: {dispatch_id: receipt path} served verbatim by worker-show (recorded receipts)
   Request ids: worker-start --retry-request ID creates a dispatch under ID the first time and replays it after;
   expire_requests: a known ID is no longer found (request_not_found), and a new dispatch is NOT created.
-  Each dispatch gets a synthetic agentPid (shown by worker-show --full) unless no_pid is set; full_request_id:
-  false hides requestId from worker-show --full.
+  Each dispatch gets a terminal handle (term_<seq>), named in the start reply and in worker-show --full, and a
+  synthetic agentPid that only the fake process table (fakes/fake_scan.py) uses; Orca itself reports no pid.
+  terminal: ok | none (no receipt names one) | conflict (worker-show names another);  no_pid: no agent process.
+  full_request_id: false hides requestId from worker-show --full;  detail: {field: value} overrides fields of
+  worker-show --full's dispatch;  scope_run: force scope.run;  drop_task_id: worker-list rows lack taskId.
+  stop_reply: replaces the worker-stop reply (e.g. {} or another dispatch);  brief: ok | missing_marker | error
+  for `brief --dispatch` (the Task's brief, which carries the MALACLAW-* lines).
 The helper functions at the bottom let tests read and change the state.
 """
 from __future__ import annotations
@@ -66,6 +71,15 @@ def _concise(d):
     return {k: d.get(k) for k in ("dispatchId", "taskId", "runId", "state", "liveness", "terminalState")}
 
 
+def _terminal_of(d, script, where):
+    mode = script.get("terminal", "ok")
+    if mode == "none":
+        return None
+    if mode == "conflict" and where == "show":
+        return d["terminal"] + "x"
+    return d["terminal"]
+
+
 def _run_worker(state, d, script):
     """Simulate the worker: write files into the stage named in the Task brief, then report."""
     brief = state["tasks"][d["taskId"]]["brief"]
@@ -112,6 +126,8 @@ def main(argv: list[str]) -> int:
              "retryOfDispatchId": _opt(args, "--retry-of"), "agent": _opt(args, "--agent")}
         rid = rid or _new_id(state, "req")
         d["requestId"] = rid
+        d["terminal"] = f"term_{state['seq']:06d}"
+        d["createdAt"] = time.time()
         if not script.get("no_pid"):
             d["agentPid"] = 50000 + state["seq"]
         state["requests"][rid] = d["dispatchId"]
@@ -127,6 +143,8 @@ def main(argv: list[str]) -> int:
             return 0
         reply = {"dispatchId": d["dispatchId"], "taskId": task, "runId": d["runId"], "state": d["state"],
                  "agent": d["agent"], "mode": "terminal"}
+        if _terminal_of(d, script, "start"):
+            reply["terminal"] = _terminal_of(d, script, "start")
         if script.get("request_ids"):
             reply["requestId"] = rid
         return _ok(reply)
@@ -153,6 +171,11 @@ def main(argv: list[str]) -> int:
             return _err("cursor_expired", "the cursor expired")
         chunk = rows[page * size:(page + 1) * size]
         result = {"workers": [_concise(d) for d in chunk], "scope": {"source": script.get("scope", source)}}
+        if source == "flag":
+            result["scope"]["run"] = script.get("scope_run", _opt(args, "--run"))
+        if script.get("drop_task_id"):
+            for w in result["workers"]:
+                w.pop("taskId")
         if script.get("list") == "incomplete" and page > 0:
             del result["workers"]
         if (page + 1) * size < len(rows):
@@ -172,11 +195,24 @@ def main(argv: list[str]) -> int:
                          "retryOfDispatchId": d["retryOfDispatchId"], "lastFailure": d.get("lastFailure")}
             if script.get("full_request_id", True) and d.get("requestId"):
                 dispatch_["requestId"] = d["requestId"]
+            dispatch_.update(script.get("detail", {}))
             worker = {"dispatchId": d["dispatchId"], "state": d["state"]}
-            if d.get("agentPid"):
-                worker["agentPid"] = d["agentPid"]
-            return _ok({"dispatch": dispatch_, "worker": worker})
+            full = {"dispatch": dispatch_, "worker": worker}
+            term = _terminal_of(d, script, "show")
+            if term:
+                worker["agentTerminalHandle"] = term
+                full["terminal"] = {"handle": term}
+                full["terminalResource"] = {"terminalHandle": term}
+            return _ok(full)
         return _ok({**_concise(d), "lastFailure": d.get("lastFailure")})
+    if cmd == "brief":
+        mode = script.get("brief", "ok")
+        if mode == "error":
+            return _err("runtime_unavailable", "brief unavailable")
+        text = state["tasks"][d["taskId"]]["brief"]
+        if mode == "missing_marker":
+            text = re.sub(r"^MALACLAW-ATTEMPT: .*$", "", text, flags=re.M)
+        return _ok({"dispatchId": dispatch, "brief": {"preamble": "Orca worker preamble.", "task": text}})
     if cmd == "worker-read":
         receipt = script.get("read", {}).get(dispatch)
         if receipt:
@@ -187,6 +223,8 @@ def main(argv: list[str]) -> int:
     if cmd == "worker-stop":
         if script.get("stop") == "unknown":
             return _err("stop_unknown", "the agent exit was not proven")
+        if "stop_reply" in script:
+            return _ok(script["stop_reply"])
         settled = d["state"] in ("succeeded", "failed", "stopped", "abandoned")
         if not settled:
             d["state"] = "stopped"

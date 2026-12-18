@@ -102,7 +102,7 @@ def _copy_file(src_dir: int, name: str, before: os.stat_result, dst: Path, rel: 
                 if budget.total > budget.limits.max_total:
                     raise UnsafeArtifact(f"out/ is larger than {budget.limits.max_total} bytes")
                 h.update(chunk)
-                os.write(out, chunk)
+                _write_all(out, chunk, rel)
         finally:
             os.close(out)
         after = os.fstat(fd)
@@ -111,6 +111,40 @@ def _copy_file(src_dir: int, name: str, before: os.stat_result, dst: Path, rel: 
         return h.hexdigest()
     finally:
         os.close(fd)
+
+
+def _write_all(fd: int, data: bytes, rel: str) -> None:
+    """Write every byte: a short write continues from where it stopped, and a write that makes no progress is an
+    error."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise UnsafeArtifact(f"could not write the staged copy of {rel}")
+        view = view[n:]
+
+
+def verify(dest: Path, manifest: dict[str, str]) -> None:
+    """The staged copy holds exactly the files of `manifest` (relative path -> SHA-256 of the source bytes as
+    read), with the same content. Anything else, including a short or failed write, is an UnsafeArtifact."""
+    found: dict[str, str] = {}
+    for dirpath, dirs, files in os.walk(dest):
+        for name in dirs + files:
+            path = Path(dirpath) / name
+            st = os.lstat(path)
+            rel = path.relative_to(dest).as_posix()
+            if stat.S_ISDIR(st.st_mode):
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise UnsafeArtifact(f"the staged copy has an unexpected entry: {rel}")
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(CHUNK), b""):
+                    h.update(chunk)
+            found[rel] = h.hexdigest()
+    if found != manifest:
+        bad = sorted(set(found) ^ set(manifest) | {k for k in found if manifest.get(k) != found[k]})
+        raise UnsafeArtifact(f"the staged copy does not match what was read: {', '.join(bad[:5])}")
 
 
 def _walk(src: int, dst: Path, prefix: str, declared, budget: _Budget, out: dict[str, str]) -> None:

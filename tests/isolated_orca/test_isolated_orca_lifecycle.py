@@ -20,7 +20,7 @@ def test_fake_agent_goes_through_the_agent_launch_path(proof):
     events = proof.agent_log(t0)
     launch = next(e for e in events if "argv" in e and "--plugin-dir" in e["argv"])
     hooks = [e["hook"] for e in events if e.get("pid") == launch["pid"] and "hook" in e]
-    collected = proof.collect(res["run"])
+    collected = proof.collect_until(res["run"])
     again = proof.collect(res["run"])
     proof.record("fidelity", {"start": res, "show": show, "full_worker": full["worker"],
                               "full_dispatch": full["dispatch"], "agent_argv": launch["argv"][1:], "hooks": hooks,
@@ -49,7 +49,7 @@ def test_worker_that_exits_without_report(proof):
     proof.record("exit_without_report", {"start": res, "timeline": seen, "final": show,
                                          "full": proof.show(res["dispatch"], full=True).get("result"),
                                          "collect": collected, "run": proof.run_row(res["run"])})
-    assert collected["result"] in ("failed", "uncertain", "running"), collected
+    assert collected["result"] in ("failed", "awaiting_exit", "quarantined", "running"), collected
 
 
 def test_abandon_fences_without_stopping(proof):
@@ -139,5 +139,5 @@ def test_cancel_of_worker_that_ignores_signals(proof):
                                      "show": proof.show(res["dispatch"]).get("result"),
                                      "resume_after": second,
                                      "stop_call": [c for c in proof.orca_calls(t) if c["args"][1] == "worker-stop"]})
-    # Either Orca confirms a stop that really ended the tree, or MalaClaw parks the attempt as uncertain.
-    assert (out == "cancelled" and not survivors) or out == "uncertain", (out, survivors)
+    # Either Orca confirms a stop that really ended the tree, or MalaClaw quarantines the attempt.
+    assert (out == "cancelled" and not survivors) or out == "quarantined", (out, survivors)

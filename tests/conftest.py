@@ -62,6 +62,9 @@ def _never_real_sweep(monkeypatch):
 
     monkeypatch.setattr(sweep, "default_scanner", refuse)
     monkeypatch.setattr(sweep, "spawn_watcher", refuse)
+    from malaclaw.backends import orca
+
+    monkeypatch.setattr(orca, "STOP_GRACE", 0.0)  # mocked processes never exit by themselves
 
 
 def _wrapper(bin_dir: Path, name: str, target: Path) -> None:

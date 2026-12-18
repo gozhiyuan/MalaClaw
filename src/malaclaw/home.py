@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_MAX_WORKERS = 3
-DEFAULT_OBSERVE_INTERVAL = 5.0
+DEFAULT_OBSERVE_INTERVAL = 1.0
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,7 @@ class Home:
         return max(1, int(self.config().get("max_workers", DEFAULT_MAX_WORKERS)))
 
     def observe_interval(self) -> float:
-        """Seconds between process-table polls of a live Orca attempt (default 5)."""
+        """Seconds between process-table polls of a live Orca attempt (default 1)."""
         env = os.environ.get("MALACLAW_OBSERVE_INTERVAL")
         value = float(env) if env else float(self.config().get("observe_interval", DEFAULT_OBSERVE_INTERVAL))
         if value <= 0:
@@ -73,12 +74,21 @@ class Home:
         return value
 
     def replay_window(self) -> float:
-        """Seconds after the first send in which a lost Orca start may be replayed with its stored request id.
-        Zero (the default) means never: set it only once Orca's request retention has been proven for the
-        installed version and profile."""
+        """Always 0: a lost Orca start is never replayed. Orca does not report the runtime identity, version,
+        routed profile and request retention a replay would have to match, so a configured window is refused
+        rather than ignored, and so is a value that is not a finite, non-negative number."""
         env = os.environ.get("MALACLAW_ORCA_REPLAY_WINDOW")
-        value = float(env) if env else float(self.config().get("orca_replay_window_seconds", 0))
-        return max(0.0, value)
+        raw = env if env else self.config().get("orca_replay_window_seconds", 0)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"orca replay window must be a number, not {raw!r}") from None
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"orca replay window must be a finite, non-negative number, not {raw!r}")
+        if value > 0:
+            raise ValueError("replaying a lost Orca start is disabled in this version; remove the replay window "
+                             "setting (recovery reconciles by dispatch)")
+        return 0.0
 
 
 def get_home() -> Home:

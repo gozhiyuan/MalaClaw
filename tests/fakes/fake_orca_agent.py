@@ -13,7 +13,7 @@ What it does, in order:
 
 Scenario keys (all optional):
   files      {relative path: text} written under the stage's out/ (the stage comes from `MALACLAW-STAGE:`)
-  spawn      list of "child" | "bg" | "nohup" | "setsid": long sleepers started before finishing
+  spawn      list of "child" | "bg" | "nohup" | "setsid" | "doublefork": long sleepers started before finishing
   pidfile    absolute path: {"agent": pid, "<kind>": pid, ...} written after spawning
   heartbeat  absolute path: a timestamp appended every 0.2 s until the agent dies
   ignore_signals  true: the agent and its sleepers ignore SIGTERM, SIGHUP and SIGINT
@@ -400,7 +400,13 @@ def spawn(kind: str, ignore: bool, lease_dir: str) -> int:
              "nohup": 'nohup /bin/sh -c "$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!',
              "setsid": "/usr/bin/python3 -c 'import os,sys; os.setsid(); "
                        "os.execv(\"/bin/sh\", [\"sh\", \"-c\", sys.argv[1], sys.argv[2]])' "
-                       '"$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!'}[kind]
+                       '"$FAKE_LOOP" "$FAKE_MARK" >/dev/null 2>&1 & echo $!',
+             # daemonise: new session, fork again so the sleeper is not a session leader, parent exits
+             "doublefork": "/usr/bin/python3 -c 'import os,sys\nos.setsid()\npid = os.fork()\nif pid:\n"
+                           "    print(pid, flush=True); os._exit(0)\n"
+                           "os.dup2(os.open(\"/dev/null\", os.O_RDWR), 1)\n"
+                           "os.execv(\"/bin/sh\", [\"sh\", \"-c\", sys.argv[1], sys.argv[2]])' "
+                           '"$FAKE_LOOP" "$FAKE_MARK" 2>/dev/null </dev/null'}[kind]
     # A shell starts the grandchild in the background and exits, so the grandchild's parent is gone.
     out = subprocess.run(["/bin/sh", "-c", inner], capture_output=True, text=True, env=env).stdout.split()
     return int(out[-1]) if out else -1

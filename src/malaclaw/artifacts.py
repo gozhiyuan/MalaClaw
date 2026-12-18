@@ -26,6 +26,10 @@ class StaleFence(Exception):
     """The publishing attempt is no longer the run's current, live attempt."""
 
 
+class ObservationChanged(StaleFence):
+    """The attempt's observation recorded something new (a gap) after the inventory that cleared it."""
+
+
 class UnsafeArtifact(Exception):
     """The source directory contains something other than regular files and directories."""
 
@@ -83,9 +87,10 @@ def _make_readonly(root: Path) -> None:
 
 
 def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_dir: Path, kind: str,
-            fence: int | None = None) -> str:
+            fence: int | None = None, check=None) -> str:
     """Stage, then rename into the store and record the row in one transaction, only while the attempt is the
-    run's current, live attempt and is not quarantined. A refused publish leaves nothing in the store."""
+    run's current, live attempt and is not quarantined. `check(conn)` runs in that transaction too and refuses
+    by raising StaleFence. A refused publish leaves nothing in the store."""
     sha, tmp = stage(home, src_dir)
     target = artifact_path(home, sha)
     try:
@@ -99,6 +104,8 @@ def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_d
                 if a is None or r is None or a["phase"] in ("ended", "quarantined") or q is not None \
                         or a["fence"] != r["current_fence"] or (fence is not None and fence != a["fence"]):
                     raise StaleFence(f"attempt {attempt_id} may not publish to run {run_id}")
+                if check is not None:
+                    check(c)
             elif kind != "input":
                 raise StaleFence("only input artifacts may be published without an attempt")
             try:

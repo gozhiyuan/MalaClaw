@@ -5,13 +5,14 @@ one-live-attempt limit and blocks resume of its run, across restarts. Its folder
 validated.
 
 Two classes:
-- known survivor: a recorded process was seen alive, or something held a handle into the attempt's folder.
-  It is resolved when a fresh complete inventory shows each recorded identity gone and no handle open.
-- observation gap: something could not be observed (missing provenance, a missed poll, a failed, denied,
-  partial, truncated, timed-out or unsupported scan, a conflicting identity, an unresolved dispatch). A later
-  empty scan never clears it, because it cannot show what was missed. It clears only with evidence that resolves
-  the cause for this attempt: here, that the machine restarted after the quarantine was recorded (the boot time
-  is later), together with a fresh complete inventory.
+- known survivor: an attempt-owned process was seen alive, or something held a handle into the attempt's
+  folder. It is resolved when a fresh complete inventory, by every ownership signal, shows none.
+- observation gap: something could not be observed or decided. When the gap itself is only that the
+  end-of-attempt scan failed, that Orca could not confirm a stop, or that Orca lost the worker, a fresh complete
+  inventory answers it. Any other gap (missing provenance, a missed poll, a failed scan during the attempt, a
+  collision, a conflicting identity, an unresolved dispatch) means something may have run unobserved, so a later
+  empty scan never clears it: it clears only with evidence that resolves the cause for this attempt (here, that
+  the machine restarted after the quarantine was recorded), together with a fresh complete inventory.
 
 Settlement also needs an operator approval reference from a channel workers cannot reach. The approval names the
 attempt, the evidence digest and the current fence, and the command checks all three, so an approval for older
@@ -98,6 +99,14 @@ def boot_time(run=subprocess.run, platform: str | None = None, proc_stat: Path =
     return None
 
 
+# Gaps that a complete re-scan answers: the end-of-attempt scan itself failed, or Orca could not confirm a stop or
+# lost the worker. The re-scan covers every signal (recorded identities, process groups, sessions, the terminal,
+# the marker and open handles). Any other gap means something may have run unobserved and needs a restart (or a
+# later execution-layer boundary).
+RESCAN_RESOLVES = ("inventory_incomplete:", "handle_holder_unknown:", "stop_unconfirmed:", "worker_lost:",
+                   "survivor:", "open handle:")
+
+
 def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref: str, evidence_sha256: str,
            fence: int, reason: str, scanner: sweep.Scanner | None = None, booted_at=boot_time) -> dict:
     """Record an approved settlement and release the slot, only after a fresh clean inventory. Raises
@@ -116,15 +125,15 @@ def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref:
                                 f"(current digest {q['evidence_sha256']})")
     if fence != q["fence"]:
         raise SettlementRefused(f"stale approval: the run's fence is {q['fence']}, the approval names {fence}")
-    if q["class"] == GAP:
+    if q["class"] == GAP and not all(r.startswith(RESCAN_RESOLVES) for r in q["reasons"]):
         boot = booted_at()
         if boot is None:
             raise SettlementRefused("an observation gap needs evidence that resolves it, and the machine's boot "
                                     "time could not be read")
         if boot <= q["created_at"]:
-            raise SettlementRefused("an observation gap is never cleared by a later scan; it needs evidence that "
-                                    "resolves its cause for this attempt, such as a machine restart after the "
-                                    "quarantine was recorded")
+            raise SettlementRefused("this observation gap means something may have run unobserved, so a later "
+                                    "scan cannot clear it; it needs evidence that resolves its cause for this "
+                                    "attempt, such as a machine restart after the quarantine was recorded")
     ev = q["evidence"]
     identities = dict(ev.get("tracked") or {})
     for s in ev.get("survivors", []):
@@ -132,8 +141,11 @@ def settle(store, attempt_id: str, *, confirm: str, operator: str, approval_ref:
     with store.read() as c:
         rec = sweep.Record.load(c, attempt_id)
     objects = {tuple(o) for o in rec.objects} if rec else set()
+    if rec:
+        identities.update(rec.tracked)
     folders = [Path(f) for f in ev.get("folders", [])]
-    survivors, hits, gaps = sweep.scan_clean(scanner or sweep.default_scanner(), identities, objects, folders)
+    survivors, hits, gaps = sweep.scan_clean(scanner or sweep.default_scanner(), rec.root if rec else None,
+                                             identities, objects, folders)
     inv = {"survivors": survivors, "handles": hits, "gaps": gaps, "scanned_at": time.time()}
     if survivors or hits or gaps:
         raise SettlementRefused(f"the fresh inventory is not clean: {json.dumps(inv, default=str)[:600]}")
