@@ -51,7 +51,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
 
-from .accept import PS_STATE
+from .accept import PS_STATE, UNKNOWN_STATE
 
 DEFAULT_INTERVAL = 1.0
 SCAN_TIMEOUT = 60.0
@@ -62,7 +62,6 @@ MAX_ENV_BYTES = 4 << 20      # one process's argument and environment block; mor
 PS_ARGV = ["ps", "-A", "-o", "pid=,ppid=,pgid=,uid=,tty=,lstart=,stat="]
 LSTART = "%a %b %d %H:%M:%S %Y"
 NO_TTY = {"??", "?", "-"}
-UNKNOWN_STATE = re.compile(r"\?[+<>AEHLNSVWXls]*")
 # The marker Orca sets in each terminal's environment; its value is the terminal's handle. Only this key is ever
 # extracted from an environment, and only a value shaped like a handle is kept.
 MARKER_KEY = "ORCA_TERMINAL_HANDLE"

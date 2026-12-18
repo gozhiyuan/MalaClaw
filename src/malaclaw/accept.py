@@ -214,13 +214,17 @@ class WaitUnavailable(RuntimeError):
 # Z; flags + < > A E H L N S V W X s) and Linux procps (states D I R S T t W X Z; flags < N L s l +), since the
 # probe also runs on Linux in the tests. Anything else is not a state.
 PS_STATE = re.compile(r"[DIRSTUWXZt][+<>AEHLNSVWXls]*")
+# macOS ps prints "?" for a state it could not read, still followed by flags; the process exists, and nothing is
+# known about whether it has exited.
+UNKNOWN_STATE = re.compile(r"\?[+<>AEHLNSVWXls]*")
 
 
 def _ps_exited(pid: int) -> bool:
     """Without os.waitid (macOS before Python 3.13), `ps` tells an exited child, a zombie until reaped, from a
     running one. The child counts as exited only when `ps` succeeds and reports a well-formed zombie state; a
     `ps` that cannot be run, exits nonzero, or prints anything but one well-formed state is an error, never
-    taken to mean the child exited or is running."""
+    taken to mean the child exited or is running. A well-formed unreadable state ("?" and flags) is not an exit:
+    the wait goes on, still bounded by the validator's timeout."""
     need = "on macOS before Python 3.13 it is needed to wait for a validator"
     try:
         out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
@@ -233,6 +237,8 @@ def _ps_exited(pid: int) -> bool:
     except UnicodeDecodeError as e:
         raise WaitUnavailable(f"`ps` printed undecodable output for the validator (exit {out.returncode}, "
                               f"stderr: {detail}); {need}") from e
+    if out.returncode == 0 and UNKNOWN_STATE.fullmatch(stat):
+        return False
     if out.returncode != 0 or not PS_STATE.fullmatch(stat):
         raise WaitUnavailable(f"`ps` gave no usable state for the validator (exit {out.returncode}, "
                               f"stdout {stat[:40]!r}, stderr: {detail}); {need}")
