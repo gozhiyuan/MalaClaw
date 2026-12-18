@@ -48,6 +48,9 @@ def _never_real_orca(monkeypatch):
     monkeypatch.setenv("MALACLAW_FORBID_REAL_ORCA", "1")
 
 
+from fakes import originals  # noqa: E402,F401  (captures the real watcher launcher before it is patched)
+
+
 @pytest.fixture(autouse=True)
 def _never_real_sweep(monkeypatch):
     """No offline test may scan the real process table or start a real watcher: tests that exercise the Orca path

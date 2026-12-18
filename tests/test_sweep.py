@@ -380,3 +380,15 @@ def test_watcher_polls_until_the_attempt_leaves_running(store, folder):
 def test_observations_survive_a_restart(home, folder, observed):
     att, _scanner, _clock = observed
     assert _record(Store(home), att).tracked == {str(AGENT): START}
+
+
+def test_watcher_is_started_isolated_from_the_callers_directory(home, monkeypatch):
+    from fakes.originals import REAL_SPAWN_WATCHER
+
+    seen = {}
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: seen.update(argv=argv, **kw))
+    monkeypatch.setenv("PYTHONPATH", "/somewhere/writable")
+    REAL_SPAWN_WATCHER(home, "att-x")
+    assert seen["argv"][1:4] == ["-P", "-m", "malaclaw.sweep"] and seen["cwd"] == str(home.root)
+    assert "PYTHONPATH" not in seen["env"] and seen["env"]["MALACLAW_HOME"] == str(home.root)
+    assert seen["start_new_session"] is True

@@ -478,10 +478,14 @@ def inventory(store, attempt_id: str, scanner: Scanner, folders: list[Path],
 # -- watcher -----------------------------------------------------------------------------------------------------
 
 def spawn_watcher(home, attempt_id: str) -> None:
-    """Start the detached observer for one attempt. It only reads the process table and the folder."""
-    subprocess.Popen([sys.executable, "-m", "malaclaw.sweep", "watch", attempt_id], start_new_session=True,
+    """Start the detached observer for one attempt. It only reads the process table and the folder.
+
+    It runs from $MALACLAW_HOME with `-P` and without PYTHONPATH, so nothing in the caller's working directory
+    (often a worktree a worker can write) is importable by it."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    subprocess.Popen([sys.executable, "-P", "-m", "malaclaw.sweep", "watch", attempt_id], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     env={**os.environ, "MALACLAW_HOME": str(home.root)}, close_fds=True)
+                     cwd=str(home.root), env={**env, "MALACLAW_HOME": str(home.root)}, close_fds=True)
 
 
 def watch(store, attempt_id: str, scanner: Scanner | None = None, sleep: Callable[[float], None] = time.sleep,
