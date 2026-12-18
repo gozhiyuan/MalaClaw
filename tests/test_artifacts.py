@@ -42,8 +42,8 @@ def test_stale_fence_rejected(store, home, tmp_path):
     att = make_attempt(store, run, fence=1)
     with pytest.raises(StaleFence):
         artifacts.publish(store, home, run, att, _src(tmp_path), "complete", fence=1)
-    orphans = artifacts.scan_orphans(store, home)["orphans"]
-    assert len(orphans) == 1
+    # The fence is checked before the rename into the store, in the same transaction: nothing is left behind.
+    assert artifacts.scan_orphans(store, home) == {"orphans": [], "stale_tmp": []}
     assert artifacts.latest(store, run, ("complete",)) is None
 
 

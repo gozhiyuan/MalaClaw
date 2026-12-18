@@ -12,7 +12,8 @@ content-addressed immutable artifacts with fenced publication, a detached per-at
 reservations, and truthful usage accounting (unknown stays unknown). Adapters: a deterministic script
 adapter and a qualified Claude Code adapter. Two execution backends: `native` (the default, everything
 above) and an optional `orca` backend that dispatches workers through `orca orchestration` and accepts their
-output with the shared `accept()`. Offline Application config: `malaclaw config validate|plan`.
+output with the shared `accept()`. On the Orca path MalaClaw only observes worker processes (an observe-only
+sweep), quarantines attempts with survivors or observation gaps, and reports containment as unverified. Offline Application config: `malaclaw config validate|plan`.
 `README.md` has the CLI and lifecycle guarantees.
 
 ## Branches
@@ -27,7 +28,7 @@ extra adds PyYAML for `malaclaw config`; without it the config tests are skipped
 
 ```bash
 uv sync                                  # create .venv from uv.lock
-uv run --extra config pytest -q          # full suite, ~145s, 500 tests (+18 opt-in skipped); fakes only
+uv run --extra config pytest -q          # full suite, ~170s, 604 tests (+18 opt-in skipped); fakes only
 uv run pytest -q tests/test_store.py     # one file
 ```
 
@@ -43,7 +44,8 @@ temporary profile with fake agents (`tests/fakes/fake_orca_agent.py`); it is ski
 ## Source layout
 
 - `src/malaclaw/cli.py` — `malaclaw` entry point (status, cancel, resume, artifacts, settle, budget,
-  `config validate|plan`, `orca start|collect|cancel|pending|reconcile`, `run --backend`)
+  `config validate|plan`, `orca start|collect|cancel|pending|reconcile`, `quarantine list|show|settle`,
+  `run --backend`)
 - `store.py` — SQLite store: runs, attempts, budgets, admission
 - `jobs.py` — `JobSpec`, limits, `Validation`, `load_validator`, guard manifest
 - `supervise.py` — per-attempt supervisor: deadline, cancel, snapshots, validation
@@ -52,6 +54,9 @@ temporary profile with fake agents (`tests/fakes/fake_orca_agent.py`); it is ski
 - `accept.py` — shared acceptance: guard manifest, required outputs, manifest validators, fenced publish
 - `config.py` — offline Application config (`malaclaw/v1`) and the pinned MrMaLiang contract loader
 - `backends/` — `base.py` (`Backend`, `Handle`, `Observation`), `native.py` (wraps `jobs`), `orca.py`
+- `sweep.py` — observe-only process and open-handle inventory (strict `ps` parse, `lsof` / `/proc`), watcher
+- `quarantine.py` — persistent quarantine classes and approved settlement (application audit trail)
+- `staging.py` — bounded, descriptor-relative staged copy of `out/` that validation and publish read
 - `adapters/` — `base.py`, `script.py`, `claude_code.py`
 - `qualify.py` — live qualification of the Claude Code adapter
 - `home.py` — state directory (`$MALACLAW_HOME`, default `~/.malaclaw`)
@@ -79,6 +84,15 @@ The pin (commit and SHA-256 per file) is in `examples/research-paper.yaml` and c
 
 - Tests and fixtures must contain no secrets, tokens, credentials, or real user data; use synthetic values.
 - Never retry jobs automatically; unknown usage stays unknown (see README).
-- Orca mode: never send a fresh `worker-start` to recover a lost reply; reconcile by dispatch only. The wall
-  limit there is soft; never claim a hard limit.
+- Orca mode: never send a fresh `worker-start` to recover a lost reply, and never mint a new request id.
+  Replay a stored request only inside the configured window (default 0, meaning never); otherwise reconcile by
+  dispatch, and quarantine on zero, several or an incomplete inventory. The wall limit there is soft; never
+  claim a hard limit.
+- Orca mode: never send a signal to a worker-side process (no `os.kill`, `killpg` or signal helpers in
+  `backends/orca.py`, `sweep.py`, `quarantine.py`, `staging.py`; `tests/test_no_signals.py` checks this).
+  Stopping is only `worker-stop`. Treat every unknown in an observation as a quarantine, never as clean, and
+  never collect, validate or reuse a quarantined attempt's folder. Results report containment as
+  "unverified"; same-user processes are not contained, so do not claim otherwise.
+- Orca tests mock the process table and handle listing (`tests/fakes/fake_scan.py`) and patch
+  `sweep.default_scanner` and `sweep.spawn_watcher`; no test may scan or watch the real machine.
 - Do not touch the user's real `~/.malaclaw`; tests use temporary homes.

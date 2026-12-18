@@ -84,30 +84,45 @@ def _make_readonly(root: Path) -> None:
 
 def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_dir: Path, kind: str,
             fence: int | None = None) -> str:
+    """Stage, then rename into the store and record the row in one transaction, only while the attempt is the
+    run's current, live attempt and is not quarantined. A refused publish leaves nothing in the store."""
     sha, tmp = stage(home, src_dir)
     target = artifact_path(home, sha)
     try:
         _make_readonly(tmp)
-        os.rename(tmp, target)
-    except OSError:
-        if not target.exists():
-            raise
-        shutil.rmtree(tmp, ignore_errors=True)  # identical content already stored
-    with store.tx() as c:
-        if attempt_id is not None:
-            a = c.execute("SELECT fence, phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
-            r = c.execute("SELECT current_fence FROM runs WHERE id=?", (run_id,)).fetchone()
-            if a is None or r is None or a["phase"] == "ended" or a["fence"] != r["current_fence"] \
-                    or (fence is not None and fence != a["fence"]):
-                raise StaleFence(f"attempt {attempt_id} may not publish to run {run_id}")
-        elif kind != "input":
-            raise StaleFence("only input artifacts may be published without an attempt")
-        c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)", (sha, run_id, attempt_id, kind, time.time()))
-        if kind == "complete":
-            store.set_run(c, run_id, artifact_status="complete")
-        elif kind == "partial":
-            c.execute("UPDATE runs SET artifact_status='partial' WHERE id=? AND artifact_status='none'", (run_id,))
+        with store.tx() as c:
+            if attempt_id is not None:
+                a = c.execute("SELECT fence, phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+                r = c.execute("SELECT current_fence FROM runs WHERE id=?", (run_id,)).fetchone()
+                q = c.execute("SELECT 1 FROM quarantines WHERE attempt_id=? AND cleared_at IS NULL",
+                              (attempt_id,)).fetchone()
+                if a is None or r is None or a["phase"] in ("ended", "quarantined") or q is not None \
+                        or a["fence"] != r["current_fence"] or (fence is not None and fence != a["fence"]):
+                    raise StaleFence(f"attempt {attempt_id} may not publish to run {run_id}")
+            elif kind != "input":
+                raise StaleFence("only input artifacts may be published without an attempt")
+            try:
+                os.rename(tmp, target)
+            except OSError:
+                if not target.exists():
+                    raise
+            c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",
+                      (sha, run_id, attempt_id, kind, time.time()))
+            if kind == "complete":
+                store.set_run(c, run_id, artifact_status="complete")
+            elif kind == "partial":
+                c.execute("UPDATE runs SET artifact_status='partial' WHERE id=? AND artifact_status='none'",
+                          (run_id,))
+    finally:
+        if tmp.exists():
+            _clear_tmp(tmp)  # refused, or identical content already stored
     return sha
+
+
+def _clear_tmp(tmp: Path) -> None:
+    for dirpath, _dirs, _files in os.walk(tmp):
+        os.chmod(dirpath, 0o700)
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def verify(home: Home, sha: str) -> bool:

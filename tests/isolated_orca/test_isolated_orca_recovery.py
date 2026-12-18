@@ -286,7 +286,7 @@ def test_cli_killed_between_start_and_reply_recovers_by_dispatch(proof):
     proof.record("cli_killed", {"phase_after_kill": phase, "collect_reconciles": first, "handle": h,
                                 "worker_starts": len(starts), "task_dispatches": proof.task_dispatches(h["task_id"]),
                                 "collect": done})
-    assert phase == "starting" and h.get("dispatch_id")
+    assert phase == "dispatching" and h.get("dispatch_id")
     assert len(starts) == 1 and len(proof.task_dispatches(h["task_id"])) == 1
     assert "completed" in (first.get("result"), done.get("result"), done.get("outcome"))
 

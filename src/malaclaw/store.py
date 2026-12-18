@@ -1,4 +1,9 @@
-"""SQLite state store. All state transitions go through `Store.tx()` (BEGIN IMMEDIATE)."""
+"""SQLite state store. All state transitions go through `Store.tx()` (BEGIN IMMEDIATE).
+
+The Orca backend adds write-ahead start records, durable recovery claims, observation records, quarantines and
+an append-only settlement table. The settlement table is an application audit trail: its triggers stop
+MalaClaw's own code from rewriting it, but any process running as the same user can still write the file.
+"""
 
 from __future__ import annotations
 
@@ -33,6 +38,25 @@ CREATE TABLE IF NOT EXISTS usage(attempt_id TEXT NOT NULL REFERENCES attempts(id
 CREATE TABLE IF NOT EXISTS artifacts(sha256 TEXT NOT NULL, run_id TEXT NOT NULL, attempt_id TEXT,
   kind TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(sha256, run_id, kind));
 CREATE INDEX IF NOT EXISTS runs_reuse ON runs(job_type, input_hash, spec_hash, exec_status);
+CREATE TABLE IF NOT EXISTS start_records(attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+  request_id TEXT NOT NULL UNIQUE, argv_json TEXT NOT NULL, argv_sha256 TEXT NOT NULL,
+  runtime_json TEXT NOT NULL, task_id TEXT NOT NULL, predecessor TEXT, first_send_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS recovery_claims(attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+  owner TEXT NOT NULL, pid INTEGER NOT NULL, pid_start TEXT, claimed_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS observations(attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+  interval REAL NOT NULL, root_json TEXT, tracked_json TEXT NOT NULL DEFAULT '{}',
+  objects_json TEXT NOT NULL DEFAULT '[]', gaps_json TEXT NOT NULL DEFAULT '[]',
+  notes_json TEXT NOT NULL DEFAULT '[]', first_poll_at REAL, last_poll_at REAL, polls INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS quarantines(attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+  run_id TEXT NOT NULL, class TEXT NOT NULL, reasons_json TEXT NOT NULL, evidence_json TEXT NOT NULL,
+  evidence_sha256 TEXT NOT NULL, created_at REAL NOT NULL, cleared_at REAL);
+CREATE TABLE IF NOT EXISTS settlements(id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id TEXT NOT NULL,
+  operator TEXT NOT NULL, approval_ref TEXT NOT NULL, reason TEXT NOT NULL, class TEXT NOT NULL,
+  evidence_sha256 TEXT NOT NULL, inventory_sha256 TEXT NOT NULL, fence INTEGER NOT NULL, at REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS settlements_append_only_update BEFORE UPDATE ON settlements
+  BEGIN SELECT RAISE(ABORT, 'settlements are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS settlements_append_only_delete BEFORE DELETE ON settlements
+  BEGIN SELECT RAISE(ABORT, 'settlements are append-only'); END;
 """
 
 

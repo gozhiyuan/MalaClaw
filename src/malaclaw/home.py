@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_MAX_WORKERS = 3
+DEFAULT_OBSERVE_INTERVAL = 5.0
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,22 @@ class Home:
         if env:
             return max(1, int(env))
         return max(1, int(self.config().get("max_workers", DEFAULT_MAX_WORKERS)))
+
+    def observe_interval(self) -> float:
+        """Seconds between process-table polls of a live Orca attempt (default 5)."""
+        env = os.environ.get("MALACLAW_OBSERVE_INTERVAL")
+        value = float(env) if env else float(self.config().get("observe_interval", DEFAULT_OBSERVE_INTERVAL))
+        if value <= 0:
+            raise ValueError("observe_interval must be positive")
+        return value
+
+    def replay_window(self) -> float:
+        """Seconds after the first send in which a lost Orca start may be replayed with its stored request id.
+        Zero (the default) means never: set it only once Orca's request retention has been proven for the
+        installed version and profile."""
+        env = os.environ.get("MALACLAW_ORCA_REPLAY_WINDOW")
+        value = float(env) if env else float(self.config().get("orca_replay_window_seconds", 0))
+        return max(0.0, value)
 
 
 def get_home() -> Home:

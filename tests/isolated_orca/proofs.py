@@ -105,10 +105,10 @@ class Proof:
         return json.loads(out.splitlines()[-1]) if out else {"err": err}
 
     def cancel(self, run: str) -> str:
-        return self.mc("orca", "cancel", run)[1]
+        return self.mc("orca", "cancel", run)[1].removesuffix(" (containment: unverified)")
 
     def reconcile(self, run: str) -> str:
-        return self.mc("orca", "reconcile", run)[1]
+        return self.mc("orca", "reconcile", run)[1].removesuffix(" (containment: unverified)")
 
     # -- MalaClaw state (read only) ----------------------------------------------------------------
     def _db(self):

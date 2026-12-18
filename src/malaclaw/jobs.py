@@ -426,7 +426,9 @@ def status(store: Store, home: Home, run_id: str) -> dict:
     with store.read() as c:
         arts = [dict(r) for r in c.execute("SELECT sha256, kind, attempt_id, created_at FROM artifacts "
                                            "WHERE run_id=? ORDER BY created_at", (run_id,))]
+    extra = {"containment": "unverified"} if any(a["backend"] == "orca" for a in atts) else {}
     return {
+        **extra,
         "run": {k: run[k] for k in ("id", "app", "job_type", "exec_status", "artifact_status", "reason",
                                     "next_action", "budget_id", "created_at", "updated_at")},
         "attempts": [{k: a[k] for k in ("id", "seq", "phase", "dispatch", "outcome", "reason", "session_id",

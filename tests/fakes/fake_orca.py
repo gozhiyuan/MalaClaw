@@ -14,6 +14,10 @@ State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to
   tail: {dispatch_id: [lines]} served by worker-read as the terminal tail;  read: {dispatch_id: receipt path}
   stop: ok | unknown;  worker: {files, state, failure} applied to the stage at start
   show: {dispatch_id: receipt path} served verbatim by worker-show (recorded receipts)
+  Request ids: worker-start --retry-request ID creates a dispatch under ID the first time and replays it after;
+  expire_requests: a known ID is no longer found (request_not_found), and a new dispatch is NOT created.
+  Each dispatch gets a synthetic agentPid (shown by worker-show --full) unless no_pid is set; full_request_id:
+  false hides requestId from worker-show --full.
 The helper functions at the bottom let tests read and change the state.
 """
 from __future__ import annotations
@@ -92,11 +96,13 @@ def main(argv: list[str]) -> int:
         return _ok({"taskId": tid, "status": "ready"})
     if cmd == "worker-start":
         rid = _opt(args, "--retry-request")
-        if rid:
-            if rid not in state["requests"]:
+        if rid and rid in state["requests"]:
+            if script.get("expire_requests"):
                 return _err("request_not_found", f"request {rid} was not found")
             d = next(x for x in state["dispatches"] if x["dispatchId"] == state["requests"][rid])
             return _ok({"dispatchId": d["dispatchId"], "taskId": d["taskId"], "requestId": rid, "replayed": True})
+        if rid and script.get("expire_requests"):
+            return _err("request_not_found", f"request {rid} was not found")
         mode = script.get("start", "ok")
         if mode == "refuse":  # a code Orca returns before any dispatch exists
             return _err(script.get("refuse_code", "agent_unconfigured"), "Nothing was started.")
@@ -104,7 +110,10 @@ def main(argv: list[str]) -> int:
         d = {"dispatchId": _new_id(state, "ctx"), "taskId": task, "runId": state["tasks"][task]["run"],
              "state": "ready", "liveness": "live", "terminalState": "active",
              "retryOfDispatchId": _opt(args, "--retry-of"), "agent": _opt(args, "--agent")}
-        rid = _new_id(state, "req")
+        rid = rid or _new_id(state, "req")
+        d["requestId"] = rid
+        if not script.get("no_pid"):
+            d["agentPid"] = 50000 + state["seq"]
         state["requests"][rid] = d["dispatchId"]
         state["dispatches"].append(d)
         _run_worker(state, d, script)
@@ -159,9 +168,14 @@ def main(argv: list[str]) -> int:
             print(Path(receipt).read_text())
             return 0
         if "--full" in args:
-            return _ok({"dispatch": {"id": d["dispatchId"], "taskId": d["taskId"], "runId": d["runId"],
-                                     "retryOfDispatchId": d["retryOfDispatchId"], "lastFailure": d.get("lastFailure")},
-                        "worker": {"dispatchId": d["dispatchId"], "state": d["state"]}})
+            dispatch_ = {"id": d["dispatchId"], "taskId": d["taskId"], "runId": d["runId"],
+                         "retryOfDispatchId": d["retryOfDispatchId"], "lastFailure": d.get("lastFailure")}
+            if script.get("full_request_id", True) and d.get("requestId"):
+                dispatch_["requestId"] = d["requestId"]
+            worker = {"dispatchId": d["dispatchId"], "state": d["state"]}
+            if d.get("agentPid"):
+                worker["agentPid"] = d["agentPid"]
+            return _ok({"dispatch": dispatch_, "worker": worker})
         return _ok({**_concise(d), "lastFailure": d.get("lastFailure")})
     if cmd == "worker-read":
         receipt = script.get("read", {}).get(dispatch)

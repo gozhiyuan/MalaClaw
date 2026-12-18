@@ -12,7 +12,7 @@ Legacy implementation: tag `legacy-final`.
 ```bash
 malaclaw status [RUN] | cancel RUN | resume RUN [--note] [--budget] | artifacts RUN
 malaclaw accept-usage ATTEMPT --by NAME     # explicit disposition; usage stays recorded as unknown
-malaclaw settle ATTEMPT --by NAME           # end an `uncertain` worker after confirming it is stopped
+malaclaw settle ATTEMPT --by NAME           # end an `uncertain` native worker after confirming it is stopped
 malaclaw qualify --live                     # live probes; required before any claude_code job
 malaclaw budget create [--tokens N] [--invocations N] [--wall S]
 malaclaw reconcile
@@ -53,34 +53,94 @@ ordered `checks`, each a manifest name, a mode of `producer`, `deliverable` or `
 paths under `out/`).
 
 ```bash
-malaclaw orca start job.json                     # preflight cap, stage, create the Task, start one worker
-malaclaw orca collect RUN [--dispatch D]         # after worker_done: inspect, accept, publish (idempotent)
-malaclaw orca cancel RUN                         # worker-stop; an unconfirmed stop leaves the attempt uncertain
-malaclaw orca pending                            # attempts still waiting for collection
-malaclaw orca start --resume RUN [--fallback-agent codex]   # explicit fallback linked with --retry-of
-malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start by dispatch
+malaclaw orca start job.json                     # preflight cap and live limit, stage, create the Task, start one worker
+malaclaw orca collect RUN [--dispatch D]         # after worker_done: inspect, inventory, accept, publish (idempotent)
+malaclaw orca cancel RUN                         # worker-stop; an unconfirmed stop quarantines the attempt
+malaclaw orca pending                            # attempts not yet ended, quarantined ones included
+malaclaw orca start --resume RUN [--fallback-agent codex]   # explicit retry: a new Task and a new folder
+malaclaw orca reconcile RUN                      # settle an unconfirmed start by dispatch
+malaclaw quarantine list | show ATTEMPT          # open quarantines, with their evidence digest and fence
+malaclaw quarantine settle ATTEMPT --approval REF --evidence DIGEST --fence N --operator NAME --reason TEXT
 ```
 
-- Staging lives in `$MALACLAW_HOME/stages/<run>/<attempt>/`, outside any worktree's tracked tree.
-- The Task ID, the dispatches already known for it and any expected predecessor are stored before a worker
-  is started. A lost start reply makes the attempt `uncertain`. It is resolved only when a complete
-  `worker-list --run` inventory shows exactly one new dispatch for the Task (linked to the predecessor for a
-  fallback). MalaClaw never sends a fresh start to recover.
+**Containment is unverified.** Every Orca result says so (`"containment": "unverified"`). MalaClaw sends no
+signal to any worker-side process; the only way it stops a worker is Orca's `worker-stop`. Orca ends the agent
+and its direct child, so processes the agent detached (backgrounded, `nohup`, `setsid`) can keep running. MalaClaw
+observes and quarantines what it can see; it cannot stop a process running as the same user, which can still
+read or write anywhere that user can, including the attempt folder, the store and the state database.
+
+- Attempt folders. Each attempt gets its own Orca Task and a fresh folder,
+  `$MALACLAW_HOME/stages/<run>/attempt-<n>-<request id>/`, created with mode 0700 by an exclusive mkdir (an
+  existing folder is refused, never reused). The Task's brief names that folder and carries the attempt and
+  request ids. A retry gets a new Task and a new folder seeded from the newest verified snapshot in the store;
+  an earlier attempt's folder is never collected, moved or reused. Folder permissions prevent accidents, not a
+  writer running as the same user.
+- Write-ahead start record. Before `worker-start`, one transaction records the request id (a UUIDv4), the exact
+  argv and its SHA-256, the runtime identity (resolved `orca` executable and its SHA-256, and the profile), the
+  Task and the expected predecessor, and moves the attempt to `dispatching`. Only then is
+  `worker-start --retry-request <id>` sent with exactly those arguments.
+- Recovery. A lost or unparseable start reply makes the attempt `uncertain`. Recovery is serialized by a
+  durable claim in the store; a second process finds it `locked` and changes nothing. The stored request is
+  replayed only inside a configured idempotency window (`orca_replay_window_seconds` in `config.json`, or
+  `MALACLAW_ORCA_REPLAY_WINDOW`), measured from the recorded first send, and only against the same
+  installation, profile and argv. The default is 0: no replay until Orca's request retention has been proven
+  for the installed version. Otherwise the attempt is reconciled by dispatch: a complete `worker-list --run`
+  inventory must show exactly one dispatch of the attempt's Task that is not linked to another dispatch and
+  whose request id, when Orca shows one, is the stored one. Zero, several, or an incomplete inventory
+  (pagination or read error, unexpected fields) quarantines the attempt. MalaClaw never mints a new request id
+  and never sends a fresh `worker-start` for an attempt that may have dispatched.
+- Observation (observe only). After the dispatch is confirmed, MalaClaw records the agent's launch provenance
+  (the dispatch, the agent process id from `worker-show --full`, and the start time seen at the first poll) and
+  a detached watcher polls the process table (default every 5 s, `observe_interval` or
+  `MALACLAW_OBSERVE_INTERVAL`), recording descendants and the device and inode of everything in the folder. A
+  process whose working directory is in the folder is noted for diagnosis; that never counts as provenance.
+  The installed Orca (1.4.306) reports no agent process id, so provenance is missing and every attempt on it
+  ends in an observation-gap quarantine. That is the intended fail-closed result until Orca reports one or an
+  execution-layer boundary replaces this observation.
+- End-of-attempt inventory. When the dispatch has ended (reported and exited, stopped through Orca, or
+  cancelled or timed out), `collect` takes a complete inventory: the process table (`ps`, parsed strictly) and
+  every open handle on the machine that refers to the folder (`lsof` without `+D` pruning on macOS; `/proc/*/fd`,
+  `cwd` and `maps` on Linux), matched by device and inode so renamed files count, and by path so unlinked files
+  count. Memory mappings count. After `worker_done`, Orca keeps the agent until it releases the terminal on its
+  own (about two minutes); until Orca shows it exited, `collect` answers `awaiting_exit`.
+- Quarantine. A recorded process still alive, or any handle into the folder, is a **known survivor**. Anything
+  unknown is an **observation gap**: missing provenance, a missed or late poll (more than twice the interval), a
+  process-table or handle scan that failed, was denied, timed out, printed warnings, was cut short or is
+  unsupported on the platform, a holder missing from the process table, or a process id seen with a different
+  start time. A quarantine is stored with its reasons and evidence, survives restarts, keeps the attempt's
+  slot against the worker cap and the live limit, and blocks resume. A quarantined attempt's folder is never
+  collected, validated or reused, and nothing of it is published.
+- Settlement. `malaclaw quarantine settle` takes a fresh complete inventory itself and refuses unless it shows
+  every recorded identity gone and no handle into the folder. An observation gap is never cleared by a later
+  empty scan: it also needs evidence that resolves its cause for that attempt, which today means the machine
+  restarted after the quarantine was recorded (its boot time is later). The command needs an approval
+  reference from a channel workers cannot reach; that approval names the attempt, the evidence digest and the
+  current fence, and the command refuses any that do not match (a stale approval). Typing the attempt id again
+  (`--confirm`, or at the prompt) only confirms intent; it is not authentication. The record (operator, time,
+  reason, approval, evidence and inventory digests, fence) and the slot release are one transaction. The
+  settlement table is an application audit trail: MalaClaw does not rewrite it, but a process running as the
+  same user can. The generic `malaclaw settle` refuses Orca attempts.
+- One live attempt. At most one Orca attempt is live at a time across every run, enforced in the store across
+  restarts; reserved, dispatching, uncertain, running and quarantined attempts all count.
+- Collection and publication. Output is copied from the attempt's `out/` into a private 0700 folder under
+  `$MALACLAW_HOME/tmp` with bounded reads, opening every path relative to a directory descriptor with
+  `O_NOFOLLOW` from the run's folder. Symlinks, hard links, special files, files the job does not declare
+  (outputs and `seed_out` entries) and files that change while being copied are refused. Validators run on
+  that copy, and only that copy is published. A `binding.json` in the validation artifact ties its digest to the
+  attempt, dispatch, request id and fence. Publication renames into the content-addressed store inside the
+  same transaction that checks the fence and the quarantine state. The store shares the worker's user, so it
+  is logically sealed against normal workflows only: a process running as the same user can still tamper with
+  it.
 - A usage limit (including Orca's own auto-continue) blocks the run as `blocked/provider_quota`, stops the
-  dispatch and fences it, so later output from it is refused.
+  dispatch and fences it, so later output from it is refused. A usage limit is also recognised from the
+  provider's message in the last lines of the worker's terminal, because Orca itself records only that the
+  agent exited.
 - The wall limit is soft: `collect` stops a dispatch past its deadline when it runs. Usage is one known
   invocation with unknown tokens; budgets stay native-only.
-- `cancel` and the soft deadline stop the dispatch with `worker-stop`. Orca ends the agent and its direct
-  children; processes the agent detached (backgrounded, `nohup`, `setsid`) can keep running. The fence refuses
-  later publication under the ended attempt's identity, but it does not stop such a survivor from writing
-  through the stage path (see the fallback note below). After `worker_done`, Orca keeps the agent idle until it releases the
-  terminal on its own (about two minutes); a resume waits for that.
-- A usage limit is also recognised from the provider's message in the last lines of the worker's terminal,
-  because Orca itself records only that the agent exited.
-- An abandoned dispatch whose process Orca still reports live is `uncertain`, not `failed`.
+- A lost, unverifiable or abandoned-but-live worker is an observation gap and is quarantined.
 - The worker cap counts active Orca workers across every Run on the machine, even when `malaclaw` runs inside
-  an Orca terminal (where `worker-list` would otherwise list only that terminal's Run); if Orca reports a
-  narrower scope, the start is refused.
+  an Orca terminal (where `worker-list` would otherwise list only that terminal's Run), plus quarantined
+  attempts; if Orca reports a narrower scope, the start is refused.
 - `accept()` checks the guard manifest, required outputs and the contract validators, then publishes with the
   attempt's fence. Validator exit codes map 0 pass, 1 fail, 2 invalid, 3 blocked, 4 error; anything else,
   a timeout, or a missing, malformed or mismatched report is `error`. Advisory results are recorded and
@@ -105,18 +165,6 @@ malaclaw orca reconcile RUN [--request-id ID]    # settle an unconfirmed start b
   the check is blocked. An empty cache makes render report `blocked` (exit 3), and MalaClaw never downloads
   one or retries. XeLaTeX and the HTML-only path need no cache. The manifest's `network: false` is a guard on
   the tools MrMaLiang launches, not a sandbox. MalaClaw does not enforce egress.
-
-- A fallback keeps the same Orca Task, whose brief names one stage. That stage is reused for the fallback and
-  re-seeded from the newest verified snapshot, so the directory the worker writes is the one `collect` accepts.
-  The previous contents move aside to `<stage>.prev-<attempt>` (recorded as that attempt's workdir) and stay
-  until you delete them. A process the previous worker detached can still write through the stage path once
-  the resume has recreated it, and those files are then accepted as the new attempt's output: the fence does
-  not cover that. Check that no detached process of an ended attempt survives before resuming.
-- A resume never sends a fresh `worker-start` for an attempt that may have dispatched. Without a confirmed
-  dispatch, it starts the Task afresh only when the previous attempt provably never sent `worker-start`
-  (refused, lost before the start, preparation failed, or cancelled while reserved). An attempt that reached
-  the start and whose dispatch Orca does not list stays unresumable, even after `settle`, until the dispatch is
-  visible; the resume then links to it with `--retry-of`.
 - Tests refuse any `orca` executable without the fake's marker whenever pytest is running.
 - Do not downgrade MalaClaw while Orca attempts are live (`malaclaw orca pending` lists them). Older versions
   do not know `attempts.backend`: their `reconcile` would treat an Orca attempt as a native worker.

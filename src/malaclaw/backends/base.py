@@ -22,8 +22,8 @@ class Handle:
     task_id: str | None = None
     dispatch_id: str | None = None
     known_dispatches: list[str] = field(default_factory=list)
-    predecessor: str | None = None        # expected --retry-of dispatch for a fallback
-    request_id: str | None = None         # only when a supported source supplied one
+    predecessor: str | None = None        # the previous attempt's dispatch (lineage; Orca sees a new Task)
+    request_id: str | None = None         # minted once at reservation, sent as worker-start --retry-request
     stage: str | None = None
     job: dict = field(default_factory=dict)  # backend options and the acceptance contract
 
