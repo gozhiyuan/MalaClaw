@@ -670,3 +670,16 @@ def test_a_poll_records_nothing_once_the_attempt_is_not_observed(store, folder, 
     assert sweep.poll(store, att, failing, folder, Clock(BEGAN + 500)) == []
     with store.read() as c:
         assert sweep.version(c, att) == before
+
+
+def test_a_full_buffer_is_a_gap_a_later_scan_cannot_answer(store, folder, monkeypatch):
+    from malaclaw import quarantine
+
+    monkeypatch.setattr(sweep, "MAX_PENDING", 2)
+    att = prepared(store)
+    scanner = agent_scanner()
+    for pid in (4601, 4602, 4603):
+        scanner.procs[pid] = proc(pid, 1, tty="", sid=pid, pgid=pid)
+    gaps = sweep.poll(store, att, scanner, folder, Clock(BEGAN + 1))
+    full = [g for g in gaps if g.startswith("buffer_overflow")]
+    assert full and not full[0].startswith(quarantine.RESCAN_RESOLVES)

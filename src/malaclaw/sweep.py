@@ -587,8 +587,9 @@ def _buffer(rec: Record, procs: dict[int, Proc], scanner: Scanner, me: int) -> N
         e = pending.get(key)
         if e is None:
             if len(pending) >= MAX_PENDING:
-                rec.gap(f"inventory_incomplete: more than {MAX_PENDING} processes started before the terminal "
-                        "handle was known")
+                # processes went unrecorded while nothing linked them: a later scan cannot answer that
+                rec.gap(f"buffer_overflow: more than {MAX_PENDING} processes started before the terminal handle "
+                        "was known, so some were never recorded")
                 return
             read = scanner.marker(p.pid)
             e = pending[key] = {"ppids": [], "pgids": [], "sids": [], "tty": p.tty,
