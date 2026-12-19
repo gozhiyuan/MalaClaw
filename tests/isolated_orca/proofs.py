@@ -44,6 +44,7 @@ class Proof:
         self.lease_dir = tmp / "leases"  # this test's sleepers hold their leases here and leave once deleted
         self.starts: dict[int, str] = {}
         self.tracked: dict[str, int] = {}  # every process a scenario reported, checked again at cleanup
+        self.subproofs: list["Proof"] = []  # proofs under their own MalaClaw homes, cleaned up with this one
 
     # -- MalaClaw ----------------------------------------------------------------------------------
     def env(self) -> dict:
@@ -66,7 +67,9 @@ class Proof:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def job(self, scenario: dict, *, wall: int = 600, name: str = "proof",
-            outputs: tuple[str, ...] = ("bundle/s.txt",)) -> Path:
+            outputs: tuple[str, ...] = ("bundle",)) -> Path:
+        """A job file for one scenario. Only declared outputs are ever staged; `bundle` declares every file the
+        scenarios write under it, so partial files are kept too."""
         from malaclaw.jobs import JobSpec, Limits, WorkspacePlan
 
         scenario = {"lease_dir": str(self.lease_dir), **scenario}
@@ -104,11 +107,22 @@ class Proof:
         _rc, out, err = self.mc("orca", "collect", run, *(["--dispatch", dispatch] if dispatch else []))
         return json.loads(out.splitlines()[-1]) if out else {"err": err}
 
+    def collect_until(self, run: str, timeout: float = 360, every: float = 3) -> dict:
+        """Collect until the attempt is decided. After worker_done Orca keeps the agent until it releases the
+        terminal (its auto-release), and MalaClaw takes the inventory only once the agent has exited."""
+        deadline = time.time() + timeout
+        while True:
+            res = self.collect(run)
+            if res.get("result") not in ("running", "pending", "unknown", "awaiting_exit") \
+                    or time.time() > deadline:
+                return res
+            time.sleep(every)
+
     def cancel(self, run: str) -> str:
-        return self.mc("orca", "cancel", run)[1]
+        return self.mc("orca", "cancel", run)[1].removesuffix(" (containment: unverified)")
 
     def reconcile(self, run: str) -> str:
-        return self.mc("orca", "reconcile", run)[1]
+        return self.mc("orca", "reconcile", run)[1].removesuffix(" (containment: unverified)")
 
     # -- MalaClaw state (read only) ----------------------------------------------------------------
     def _db(self):
@@ -129,6 +143,18 @@ class Proof:
 
     def handle(self, run: str) -> dict:
         return json.loads(self.attempt(run)["backend_handle"])
+
+    def quarantine_row(self, run: str) -> dict | None:
+        with self._db() as c:
+            r = c.execute("SELECT q.* FROM quarantines q JOIN attempts a ON a.id=q.attempt_id WHERE a.run_id=? "
+                          "ORDER BY q.created_at DESC LIMIT 1", (run,)).fetchone()
+        return dict(r) if r else None
+
+    def observation(self, run: str) -> dict | None:
+        with self._db() as c:
+            r = c.execute("SELECT o.* FROM observations o JOIN attempts a ON a.id=o.attempt_id WHERE a.run_id=? "
+                          "ORDER BY a.seq DESC LIMIT 1", (run,)).fetchone()
+        return dict(r) if r else None
 
     def artifacts(self, run: str) -> list[dict]:
         with self._db() as c:
@@ -208,6 +234,8 @@ class Proof:
     def cleanup(self) -> None:
         """No signals: Orca stops this test's dispatches and its sleepers leave once their leases are deleted.
         A reported process that is still alive afterwards fails the test; it is named, never killed."""
+        for sub in self.subproofs:
+            sub.cleanup()
         self.faults()
         for d in self.dispatches:
             show = (self.show(d).get("result") or {})

@@ -172,7 +172,8 @@ def admit(store: Store, home: Home, spec: JobSpec, run_id: str | None = None, no
                                  "AND exec_status='completed' ORDER BY created_at DESC",
                                  (spec.job_type, spec.input_hash(), spec.spec_hash())).fetchall():
                 sha = c.execute("SELECT sha256 FROM artifacts WHERE run_id=? AND kind='complete' "
-                                "ORDER BY created_at DESC LIMIT 1", (row["id"],)).fetchone()
+                                f"AND {artifacts.ELIGIBLE} ORDER BY created_at DESC LIMIT 1",
+                                (row["id"],)).fetchone()
                 if sha and artifacts.verify(home, sha["sha256"]):
                     return Admission(row["id"], None, "completed", "reused", True)
         t = now()
@@ -424,9 +425,10 @@ def status(store: Store, home: Home, run_id: str) -> dict:
             diagnostics = json.loads((Path(a["workdir"]) / DIAGNOSTICS).read_text())
             break
     with store.read() as c:
-        arts = [dict(r) for r in c.execute("SELECT sha256, kind, attempt_id, created_at FROM artifacts "
-                                           "WHERE run_id=? ORDER BY created_at", (run_id,))]
+        arts = artifacts.listing(c, run_id)
+    extra = {"containment": "unverified"} if any(a["backend"] == "orca" for a in atts) else {}
     return {
+        **extra,
         "run": {k: run[k] for k in ("id", "app", "job_type", "exec_status", "artifact_status", "reason",
                                     "next_action", "budget_id", "created_at", "updated_at")},
         "attempts": [{k: a[k] for k in ("id", "seq", "phase", "dispatch", "outcome", "reason", "session_id",

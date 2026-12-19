@@ -20,7 +20,7 @@ def test_fake_agent_goes_through_the_agent_launch_path(proof):
     events = proof.agent_log(t0)
     launch = next(e for e in events if "argv" in e and "--plugin-dir" in e["argv"])
     hooks = [e["hook"] for e in events if e.get("pid") == launch["pid"] and "hook" in e]
-    collected = proof.collect(res["run"])
+    collected = proof.collect_until(res["run"])
     again = proof.collect(res["run"])
     proof.record("fidelity", {"start": res, "show": show, "full_worker": full["worker"],
                               "full_dispatch": full["dispatch"], "agent_argv": launch["argv"][1:], "hooks": hooks,
@@ -31,7 +31,8 @@ def test_fake_agent_goes_through_the_agent_launch_path(proof):
     assert launch["argv"][0].endswith("/bin/claude")
     assert hooks[:3] == ["SessionStart", "UserPromptSubmit", "Stop"]
     assert show["state"] == "succeeded"
-    assert collected["result"] == "completed" and again == {"result": "already_collected", "outcome": "completed"}
+    assert collected["result"] == "completed" and again == {"result": "already_collected", "outcome": "completed",
+                                                                  "containment": "unverified"}
 
 
 def test_worker_that_exits_without_report(proof):
@@ -49,7 +50,7 @@ def test_worker_that_exits_without_report(proof):
     proof.record("exit_without_report", {"start": res, "timeline": seen, "final": show,
                                          "full": proof.show(res["dispatch"], full=True).get("result"),
                                          "collect": collected, "run": proof.run_row(res["run"])})
-    assert collected["result"] in ("failed", "uncertain", "running"), collected
+    assert collected["result"] in ("failed", "awaiting_exit", "quarantined", "running"), collected
 
 
 def test_abandon_fences_without_stopping(proof):
@@ -69,8 +70,9 @@ def test_abandon_fences_without_stopping(proof):
                              "alive_after_stop": proof.survivors(proof.pids(pf))})
     assert rc == 0 and data.get("ok"), data
     assert alive, "abandon is documented not to stop the process"
-    assert collected["result"] == "uncertain"  # still running, so not a reported failure
-    assert proof.attempt(res["run"])["phase"] == "uncertain"
+    # abandoned but still running: a lost worker, quarantined as an observation gap, never a reported failure
+    assert collected["result"] == "quarantined" and collected["class"] == "observation_gap", collected
+    assert proof.attempt(res["run"])["phase"] == "quarantined"
 
 
 def test_worker_list_pages_with_next_cursor(proof):
@@ -139,5 +141,5 @@ def test_cancel_of_worker_that_ignores_signals(proof):
                                      "show": proof.show(res["dispatch"]).get("result"),
                                      "resume_after": second,
                                      "stop_call": [c for c in proof.orca_calls(t) if c["args"][1] == "worker-stop"]})
-    # Either Orca confirms a stop that really ended the tree, or MalaClaw parks the attempt as uncertain.
-    assert (out == "cancelled" and not survivors) or out == "uncertain", (out, survivors)
+    # Either Orca confirms a stop that really ended the tree, or MalaClaw quarantines the attempt.
+    assert (out == "cancelled" and not survivors) or out == "quarantined", (out, survivors)

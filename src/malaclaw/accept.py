@@ -214,13 +214,17 @@ class WaitUnavailable(RuntimeError):
 # Z; flags + < > A E H L N S V W X s) and Linux procps (states D I R S T t W X Z; flags < N L s l +), since the
 # probe also runs on Linux in the tests. Anything else is not a state.
 PS_STATE = re.compile(r"[DIRSTUWXZt][+<>AEHLNSVWXls]*")
+# macOS ps prints "?" for a state it could not read, still followed by flags; the process exists, and nothing is
+# known about whether it has exited.
+UNKNOWN_STATE = re.compile(r"\?[+<>AEHLNSVWXls]*")
 
 
 def _ps_exited(pid: int) -> bool:
     """Without os.waitid (macOS before Python 3.13), `ps` tells an exited child, a zombie until reaped, from a
     running one. The child counts as exited only when `ps` succeeds and reports a well-formed zombie state; a
     `ps` that cannot be run, exits nonzero, or prints anything but one well-formed state is an error, never
-    taken to mean the child exited or is running."""
+    taken to mean the child exited or is running. A well-formed unreadable state ("?" and flags) is not an exit:
+    the wait goes on, still bounded by the validator's timeout."""
     need = "on macOS before Python 3.13 it is needed to wait for a validator"
     try:
         out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
@@ -233,6 +237,8 @@ def _ps_exited(pid: int) -> bool:
     except UnicodeDecodeError as e:
         raise WaitUnavailable(f"`ps` printed undecodable output for the validator (exit {out.returncode}, "
                               f"stderr: {detail}); {need}") from e
+    if out.returncode == 0 and UNKNOWN_STATE.fullmatch(stat):
+        return False
     if out.returncode != 0 or not PS_STATE.fullmatch(stat):
         raise WaitUnavailable(f"`ps` gave no usable state for the validator (exit {out.returncode}, "
                               f"stdout {stat[:40]!r}, stderr: {detail}); {need}")
@@ -477,27 +483,40 @@ def evaluate(contract: Contract, out_dir: Path, reports: Path, scratch: Path) ->
 # -- acceptance ---------------------------------------------------------------------------------------
 
 def accept(store, home, run_id: str, attempt_id: str, fence: int, workdir: Path, spec: JobSpec,
-           contract: Contract, guard: dict | None = None) -> Verdict:
+           contract: Contract, guard: dict | None = None, staged: Path | None = None,
+           binding: dict | None = None, check=None, finalize=None, precommit=None) -> Verdict:
     """Decide and publish (fenced). Raises artifacts.StaleFence if the attempt is no longer current;
-    nothing is published then. Ending the attempt is the caller's job.
+    nothing is published then.
 
     `guard` is the baseline guard manifest recorded at staging; pass it from storage the worker cannot
-    write. Validators and the publish run on a private snapshot of out/, never on the live stage."""
+    write. Validators and the publish run on a private snapshot of out/, never on the live stage. With `staged`,
+    that snapshot was already taken (a folder holding `out/`, owned by the caller, and consumed here); `binding`
+    then ties it to the attempt and dispatch: it is written into the validation reports with the digest of the
+    snapshot, and the snapshot must still match that digest when it is published. The validation reports and
+    the output publish in one transaction (artifacts.publish_set); `check(conn)` runs inside it first, and
+    `finalize(conn, outcome, run_status)`, if given, runs inside it last, so a caller can end the attempt in the
+    same commit that makes the output visible. Without `finalize`, ending the attempt is the caller's job.
+    `precommit()` runs after validation, just before that transaction (see artifacts.publish_set)."""
     _require_current(store, run_id, attempt_id, fence)
     before = guard if guard is not None else json.loads((workdir / GUARD_FILE).read_text())
-    private = home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
+    private = staged or home.tmp / f"accept-{attempt_id}-{uuid.uuid4().hex[:8]}"
     try:
-        _snapshot(workdir / "out", private / "out")
+        if staged is None:
+            _snapshot(workdir / "out", private / "out")
+        if binding is not None:
+            binding = {**binding, "attempt_id": attempt_id, "fence": fence,
+                       "out_manifest_sha256": artifacts.manifest_sha(artifacts.manifest_for(private / "out"))}
         if guard_manifest(workdir, spec) != before:
             return _publish(store, home, run_id, attempt_id, fence, private, "workspace_violation", [],
-                            ["files outside out/ changed"])
+                            ["files outside out/ changed"], binding, check, finalize, precommit)
         missing = [o for o in spec.outputs if not (private / "out" / o).exists()]
         if missing:
             return _publish(store, home, run_id, attempt_id, fence, private, "invalid_output", [],
-                            [f"missing output: {m}" for m in missing])
+                            [f"missing output: {m}" for m in missing], binding, check, finalize, precommit)
         outcome, results = evaluate(contract, private / "out", private / "reports", private / "produced")
         problems = [f"{r.name}: {p}" for r in results for p in r.problems]
-        return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems)
+        return _publish(store, home, run_id, attempt_id, fence, private, outcome, results, problems, binding,
+                        check, finalize, precommit)
     finally:  # reports stay available as the published `validation` artifact
         shutil.rmtree(private, ignore_errors=True)
 
@@ -527,17 +546,25 @@ def _require_current(store, run_id: str, attempt_id: str, fence: int) -> None:
         raise artifacts.StaleFence(f"attempt {attempt_id} may not publish to run {run_id}")
 
 
-def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str, results, problems) -> Verdict:
+def _publish(store, home, run_id, attempt_id, fence, workdir: Path, outcome: str, results, problems,
+             binding: dict | None = None, check=None, finalize=None, precommit=None) -> Verdict:
     out, reports = workdir / "out", workdir / "reports"
     kind = {"completed": "complete", "partial_delivery": "partial"}.get(outcome, "rejected")
     reports.mkdir(exist_ok=True)
     delivery = {r.name: r.delivery for r in results if r.mode == "producer"}
     (reports / "verdict.json").write_text(json.dumps(
         {"outcome": outcome, "delivery": delivery, "results": [asdict(r) for r in results],
-         "problems": problems}, indent=1))
-    artifacts.publish(store, home, run_id, attempt_id, reports, "validation", fence=fence)
+         "problems": problems, "containment": "unverified"}, indent=1))
+    if binding is not None:
+        if artifacts.manifest_sha(artifacts.manifest_for(out)) != binding["out_manifest_sha256"]:
+            raise artifacts.UnsafeArtifact("the staged copy changed after it was bound to the attempt")
+        (reports / "binding.json").write_text(json.dumps(binding, indent=1, sort_keys=True))
     has_files = out.exists() and any(p.is_file() for p in out.rglob("*"))
-    sha = artifacts.publish(store, home, run_id, attempt_id, out, kind, fence=fence) if has_files else None
-    if sha is None and kind == "complete":
-        outcome, kind = "invalid_output", None
+    if not has_files and kind == "complete":
+        outcome = "invalid_output"
+    items = [(reports, "validation"), *([(out, kind)] if has_files else [])]
+    fin = (lambda c: finalize(c, outcome, RUN_STATUS[outcome])) if finalize is not None else None
+    shas = artifacts.publish_set(store, home, run_id, attempt_id, items, fence=fence, check=check, finalize=fin,
+                                 precommit=precommit)
+    sha = shas[1] if has_files else None
     return Verdict(outcome, RUN_STATUS[outcome], kind if sha else None, sha, results, problems)

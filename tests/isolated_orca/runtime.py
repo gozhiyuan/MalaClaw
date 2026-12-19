@@ -62,6 +62,10 @@ OWNER_FILE = ".malaclaw-iso-owner.json"
 CREATED_BY = "malaclaw isolated-orca harness"
 LAYOUT = ("data", "home", "tmp", "bin", "zdot", "repo", "logs", "mcbin", "tools", "work", "ctl")
 AGENTS = ("claude", "codex")
+# The Orca version these proofs were last run and passed against. A runtime from another version is refused
+# until the proofs are rerun on it and this pin is moved (MALACLAW_ISOLATED_ORCA_VERSION overrides it for that
+# rerun only).
+PINNED_ORCA_VERSION = os.environ.get("MALACLAW_ISOLATED_ORCA_VERSION", "1.4.308")
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 # Provider and forge credentials the runtime must never see (the environment is built from scratch anyway).
 CREDENTIAL_PREFIXES = ("ANTHROPIC_", "OPENAI_", "CLAUDE_CODE_", "CODEX_", "AWS_", "GOOGLE_", "AZURE_",
@@ -817,6 +821,7 @@ PASSTHROUGH_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY")
 ALLOWED_ARGS = {
     "worker-list": {"--run": True, "--terminal-state": True, "--environment": True, "--cursor": True},
     "worker-show": {"--dispatch": True, "--full": False},
+    "brief": {"--dispatch": True},
     "worker-read": {"--dispatch": True, "--source": True, "--limit": True},
     "task-create": {"--spec-file": True, "--task-title": True, "--run": True},
     "worker-start": {"--task": True, "--worktree": True, "--agent": True, "--model": True, "--run": True,
@@ -884,7 +889,7 @@ def wrapper_main(root: str, args: list[str]) -> int:
     t0 = time.time()
     p = subprocess.run([record(real)["cli"], *args], env=env, capture_output=True, text=True,
                        stdin=subprocess.DEVNULL)
-    start = args[:2] == ["orchestration", "worker-start"] and "--retry-request" not in args
+    start = args[:2] == ["orchestration", "worker-start"]  # every start carries its request id
     with open(real / "logs" / "mc-orca-calls.jsonl", "a") as f:
         f.write(json.dumps({"t0": t0, "t1": time.time(), "args": args, "rc": p.returncode,
                             "out": p.stdout[-2000:]}) + "\n")
@@ -1030,6 +1035,9 @@ def verify(root: Path, *, launch: bool = True) -> dict:
     root = _root(root)
     agents = check_agents(root)
     binding = check_identity(root)  # before anything else talks to the runtime
+    version = meta(root).get("orca_version")
+    if version != PINNED_ORCA_VERSION:
+        raise IsolationError(f"the runtime is Orca {version!r}; these proofs are pinned to {PINNED_ORCA_VERSION}")
     pid = int(binding["identity"]["pid"])
     try:
         info = read_proc(pid)

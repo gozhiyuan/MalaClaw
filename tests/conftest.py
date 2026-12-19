@@ -48,6 +48,25 @@ def _never_real_orca(monkeypatch):
     monkeypatch.setenv("MALACLAW_FORBID_REAL_ORCA", "1")
 
 
+from fakes import originals  # noqa: E402,F401  (captures the real watcher launcher before it is patched)
+
+
+@pytest.fixture(autouse=True)
+def _never_real_sweep(monkeypatch):
+    """No offline test may scan the real process table or start a real watcher: tests that exercise the Orca path
+    patch in a mocked scanner (tests/fakes/fake_scan.py)."""
+    from malaclaw import sweep
+
+    def refuse(*a, **kw):
+        raise RuntimeError("tests must use a mocked scanner and must not start a watcher")
+
+    monkeypatch.setattr(sweep, "default_scanner", refuse)
+    monkeypatch.setattr(sweep, "spawn_watcher", refuse)
+    from malaclaw.backends import orca
+
+    monkeypatch.setattr(orca, "STOP_GRACE", 0.0)  # mocked processes never exit by themselves
+
+
 def _wrapper(bin_dir: Path, name: str, target: Path) -> None:
     import sys
 

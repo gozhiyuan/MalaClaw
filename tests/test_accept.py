@@ -511,6 +511,7 @@ def test_without_waitid_a_ps_without_a_usable_state_is_an_error_not_an_exit(out,
 @pytest.mark.parametrize("stat, exited", [
     ("Ss", False), ("R+", False), ("S<s", False), ("SN", False), ("Sl", False), ("D", False), ("I", False),
     ("U", False), ("T", False), ("t", False), ("Z", True), ("Z+", True), ("Zs", True),
+    ("?", False), ("?E", False), ("?<Es", False),  # unreadable on macOS: not an exit, the wait goes on
 ])
 def test_ps_states_parse_as_running_or_zombie(monkeypatch, stat, exited):
     from malaclaw import accept as accept_mod
@@ -518,6 +519,24 @@ def test_ps_states_parse_as_running_or_zombie(monkeypatch, stat, exited):
     done = subprocess.CompletedProcess([], 0, f"{stat}\n".encode(), b"")
     monkeypatch.setattr(accept_mod.subprocess, "run", lambda *a, **k: done)
     assert accept_mod._ps_exited(12345) is exited
+
+
+def test_without_waitid_an_unreadable_ps_state_keeps_waiting_until_the_validator_exits(out, monkeypatch, fake_bin,
+                                                                                     tmp_path):
+    # macOS ps can print "?<Es" for a child it cannot read yet; that is neither an exit nor an error
+    from malaclaw import accept as accept_mod
+
+    monkeypatch.delattr(os, "waitid", raising=False)
+    real, seen = accept_mod.subprocess.run, []
+
+    def flaky(argv, *a, **k):
+        if argv[:2] == ["ps", "-o"] and len(seen) < 3:
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"?<Es\n", b"")
+        return real(argv, *a, **k)
+    monkeypatch.setattr(accept_mod.subprocess, "run", flaky)
+    result, results = run(out, monkeypatch, {"validate-bundle": {"exit": 0}}, GATE)
+    assert len(seen) == 3 and result == "completed", results[0].problems
 
 
 def test_without_waitid_undecodable_ps_output_is_an_error_and_the_validator_is_reaped(out, monkeypatch, fake_bin,

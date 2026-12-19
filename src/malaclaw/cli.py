@@ -33,6 +33,8 @@ def _print_status(st: dict) -> None:
     if r["next_action"]:
         print(f"  next: {r['next_action']}")
     print(f"  usage: {_fmt_usage(st['usage'])}")
+    if st.get("containment"):
+        print(f"  containment: {st['containment']}")
     for a in st["attempts"]:
         print(f"  attempt {a['id']} #{a['seq']} {a['phase']} dispatch={a['dispatch']} outcome={a['outcome']}")
     if st["diagnostics"] and st["diagnostics"].get("problems"):
@@ -72,8 +74,20 @@ def main(argv: list[str] | None = None) -> int:
     p = orca_commands.add_parser("collect"); p.add_argument("run"); p.add_argument("--dispatch")
     orca_commands.add_parser("cancel").add_argument("run")
     orca_commands.add_parser("pending")
-    p = orca_commands.add_parser("reconcile"); p.add_argument("run")
-    p.add_argument("--request-id", help="an Orca request ID from a supported source; enables replay")
+    orca_commands.add_parser("reconcile").add_argument("run")
+    q_commands = sub.add_parser("quarantine", help="inspect and settle quarantined Orca attempts").add_subparsers(
+        dest="q_cmd", required=True)
+    q_commands.add_parser("list")
+    q_commands.add_parser("show").add_argument("attempt")
+    p = q_commands.add_parser("settle", help="record an approved settlement after a fresh clean inventory")
+    p.add_argument("attempt")
+    p.add_argument("--approval", required=True, help="reference to the operator's approval, given on a channel "
+                   "workers cannot reach; it names the attempt, the evidence digest and the fence")
+    p.add_argument("--evidence", required=True, help="the evidence digest the approval names")
+    p.add_argument("--fence", required=True, type=int, help="the run fence the approval names")
+    p.add_argument("--operator", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--confirm", help="the attempt id, typed again (asked for when omitted)")
     args = ap.parse_args(argv)
 
     if args.cmd == "config":
@@ -96,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "orca" or (args.cmd == "run" and args.backend == "orca"):
         return _orca(args, store, home)
+    if args.cmd == "quarantine":
+        return _quarantine(args, store)
     if args.cmd == "run":
         spec = jobs.JobSpec.from_json(Path(args.spec).read_text())
         adm = jobs.submit(spec, home=home, wait=args.wait)
@@ -119,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         if live and live["backend"] == "orca":
             from .backends.orca import OrcaBackend
 
-            print(OrcaBackend(store, home).cancel_run(args.run))
+            print(f"{OrcaBackend(store, home).cancel_run(args.run)} (containment: unverified)")
             return 0
         print(jobs.cancel(store, home, args.run))
         return 0
@@ -138,26 +154,25 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT.get(run["exec_status"], 4)
     if args.cmd == "artifacts":
         with store.read() as c:
-            rows = c.execute("SELECT sha256, kind, attempt_id, created_at FROM artifacts WHERE run_id=? "
-                             "ORDER BY created_at", (args.run,)).fetchall()
+            rows = artifacts.listing(c, args.run)
         for r in rows:
             ok = artifacts.verify(home, r["sha256"])
-            print(f"{r['kind']:9} {r['sha256']} {'ok' if ok else 'CORRUPT'} {artifacts.artifact_path(home, r['sha256'])}")
+            held = "" if r["eligible"] else " (from a quarantined attempt; never reused)"
+            print(f"{r['kind']:9} {r['sha256']} {'ok' if ok else 'CORRUPT'} "
+                  f"{artifacts.artifact_path(home, r['sha256'])}{held}")
         return 0
     if args.cmd == "accept-usage":
         jobs.accept_usage(store, args.attempt, args.by)
         print(f"{args.attempt}: unknown usage accepted by {args.by} (still recorded as unknown)")
         return 0
     if args.cmd == "settle":
-        res = jobs.settle(store, home, args.attempt, args.by)
         att = store.get_attempt(args.attempt)
-        if res == "settled" and att["backend"] == "orca":
-            from .backends.orca import resume_hint
-
-            with store.tx() as c:
-                store.set_run(c, att["run_id"], next_action=f"The uncertain Orca attempt was settled. To continue, "
-                              f"{resume_hint(att['run_id'])}; it links to the attempt's dispatch with "
-                              "--retry-of, and is refused while Orca lists no dispatch of it.")
+        if att is not None and att["backend"] == "orca":
+            print(f"refused: {args.attempt} runs on Orca; an unconfirmed Orca attempt is reconciled with `malaclaw "
+                  "orca collect`, and a quarantined one is cleared only with `malaclaw quarantine settle`",
+                  file=sys.stderr)
+            return 3
+        res = jobs.settle(store, home, args.attempt, args.by)
         print(f"{args.attempt}: {res}")
         return 0 if res in ("settled", "already_settled") else 3
     if args.cmd == "qualify":
@@ -210,16 +225,52 @@ def _orca(args, store, home) -> int:
         print(json.dumps(res))
         return 3 if res["result"] == "refused" else 0
     if cmd == "cancel":
-        print(backend.cancel_run(args.run))
+        print(f"{backend.cancel_run(args.run)} (containment: unverified)")
         return 0
     if cmd == "reconcile":
         live = store.live_attempt(args.run)
-        res = backend.reconcile(live["id"], request_id=args.request_id) if live else "nothing_to_reconcile"
-        print(res)
+        res = backend.reconcile(live["id"]) if live else "nothing_to_reconcile"
+        print(f"{res} (containment: unverified)")
         return 0 if res in ("adopted", "running", "nothing_to_reconcile") else 4
     for row in backend.pending():
         print(f"{row['run']}  {row['attempt']}  {row['phase']}  dispatch={row['dispatch']}"
               + ("  overdue" if row["overdue"] else ""))
+    return 0
+
+
+def _quarantine(args, store) -> int:
+    from . import quarantine
+
+    if args.q_cmd == "list":
+        rows = quarantine.active(store)
+        if not rows:
+            print("no open quarantines")
+        for q in rows:
+            print(f"{q['attempt_id']}  run={q['run_id']}  {q['class']}  evidence={q['evidence_sha256']}  "
+                  f"fence={q['fence']}  containment=unverified")
+        return 0
+    if args.q_cmd == "show":
+        q = quarantine.get(store, args.attempt)
+        if q is None:
+            print(f"{args.attempt}: not quarantined", file=sys.stderr)
+            return 3
+        print(json.dumps({**q, "settlements": quarantine.settlements(store, args.attempt)}, indent=1,
+                         default=str))
+        return 0
+    confirm = args.confirm
+    if confirm is None:
+        if not sys.stdin.isatty():
+            print("refused: type the attempt id to confirm (or pass --confirm)", file=sys.stderr)
+            return 3
+        confirm = input(f"Type the attempt id ({args.attempt}) to confirm: ").strip()
+    try:
+        res = quarantine.settle(store, args.attempt, confirm=confirm, operator=args.operator,
+                                approval_ref=args.approval, evidence_sha256=args.evidence, fence=args.fence,
+                                reason=args.reason)
+    except quarantine.SettlementRefused as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 3
+    print(json.dumps(res))
     return 0
 
 

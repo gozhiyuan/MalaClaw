@@ -44,6 +44,38 @@ def alive(pid: int | None, start: str | None) -> bool:
     return cur is not None and cur == start and not _zombie(pid)
 
 
+def liveness(pid: int | None, start: str | None) -> str:
+    """"alive", "dead" or "unknown" for a recorded identity. Only a positive answer counts: a record without a
+    start time, or a probe that fails, is "unknown", never "dead"."""
+    if not pid or pid <= 0 or not start:
+        return "unknown"
+    if sys.platform.startswith("linux"):
+        try:
+            data = Path(f"/proc/{pid}/stat").read_text()
+        except FileNotFoundError:
+            return "dead"
+        except OSError:
+            return "unknown"
+        try:
+            fields = data.rsplit(")", 1)[1].split()
+            state, cur = fields[0], fields[19]
+        except IndexError:
+            return "unknown"
+        return "alive" if cur == start and state != "Z" else "dead"
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=,stat=", "-p", str(pid)], capture_output=True, text=True,
+                             env={**os.environ, "LC_ALL": "C"}, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    parts = out.stdout.split()
+    if out.returncode != 0:
+        return "dead" if out.returncode == 1 and not parts and not out.stderr.strip() else "unknown"
+    if len(parts) != 6:
+        return "unknown"
+    same = " ".join(parts[:5]) == " ".join(start.split())
+    return "alive" if same and not parts[5].startswith("Z") else "dead"
+
+
 def signal_group(pgid: int, pid: int, start: str | None, sig: int) -> bool:
     """Signal a process group only if its leader still has the recorded identity."""
     if not alive(pid, start):

@@ -1023,3 +1023,16 @@ def test_the_keeper_launch_waits_out_a_process_name_shown_during_exec(tmp_path, 
         assert seen and runtime.check_identity(root)["keeper_pid"] == seen[0]
     finally:
         runtime.stop_serve(root, timeout=30)
+
+
+def test_verify_refuses_a_runtime_of_another_orca_version(monkeypatch, tmp_path):
+    """The proofs are pinned to the Orca version they last passed on; another version is refused before the
+    runtime process is read or any agent is launched."""
+    assert runtime.PINNED_ORCA_VERSION == "1.4.308"
+    monkeypatch.setattr(runtime, "_root", lambda root: tmp_path)
+    monkeypatch.setattr(runtime, "check_agents", lambda root: {})
+    monkeypatch.setattr(runtime, "check_identity", lambda root: {"identity": {"pid": "1"}})
+    monkeypatch.setattr(runtime, "read_proc", lambda pid: pytest.fail("must refuse before reading the runtime"))
+    (tmp_path / "runtime.json").write_text(json.dumps({"orca_version": "1.4.306"}))
+    with pytest.raises(runtime.IsolationError, match="pinned to 1.4.308"):
+        runtime.verify(tmp_path)
