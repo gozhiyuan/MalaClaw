@@ -49,7 +49,7 @@ def put(store, c, attempt_id: str, cls: str, reasons: list[str], evidence: dict)
         cls = GAP if GAP in (cls, old["class"]) else SURVIVOR
         reasons = json.loads(old["reasons_json"]) + [r for r in reasons if r not in json.loads(old["reasons_json"])]
         evidence = {"previous": json.loads(old["evidence_json"]), **evidence}
-    evidence = {**evidence, "class": cls, "reasons": reasons}
+    evidence = _without_pending({**evidence, "class": cls, "reasons": reasons})
     digest = sweep.evidence_digest(evidence)
     c.execute("INSERT OR REPLACE INTO quarantines VALUES(?,?,?,?,?,?,?,NULL)",
               (attempt_id, a["run_id"], cls, json.dumps(reasons), json.dumps(evidence, sort_keys=True), digest,
@@ -63,6 +63,16 @@ def put(store, c, attempt_id: str, cls: str, reasons: list[str], evidence: dict)
             f"See `malaclaw quarantine show {attempt_id}`; clearing it needs `malaclaw quarantine settle` with a "
             "fresh clean inventory and an operator approval."))
     return {"class": cls, "evidence_sha256": digest, "reasons": reasons}
+
+
+def _without_pending(value):
+    """Evidence as persisted: without any pre-reply buffer (what it held about processes never linked to the
+    attempt), at any depth, including earlier evidence kept under `previous`."""
+    if isinstance(value, dict):
+        return {k: _without_pending(v) for k, v in value.items() if k != "pending"}
+    if isinstance(value, list):
+        return [_without_pending(v) for v in value]
+    return value
 
 
 def get(store, attempt_id: str) -> dict | None:

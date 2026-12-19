@@ -18,7 +18,8 @@ State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to
   expire_requests: a known ID is no longer found (request_not_found), and a new dispatch is NOT created.
   Each dispatch gets a terminal handle (term_<seq>), named in the start reply and in worker-show --full, and a
   synthetic agentPid that only the fake process table (fakes/fake_scan.py) uses; Orca itself reports no pid.
-  terminal: ok | none (no receipt names one) | conflict (worker-show names another);  no_pid: no agent process.
+  terminal: ok | none (no receipt names one) | conflict (worker-show names another) | structured (receipts carry
+    a list or an object where the handle belongs);  no_pid: no agent process.
   full_request_id: false hides requestId from worker-show --full;  detail: {field: value} overrides fields of
   worker-show --full's dispatch;  scope_run: force scope.run;  drop_task_id: worker-list rows lack taskId.
   stop_reply: replaces the worker-stop reply (e.g. {} or another dispatch);  brief: ok | missing_marker | error
@@ -77,6 +78,8 @@ def _terminal_of(d, script, where):
         return None
     if mode == "conflict" and where == "show":
         return d["terminal"] + "x"
+    if mode == "structured":  # a malformed receipt: a structured value where a handle string belongs
+        return [d["terminal"]] if where == "start" else {"handle": d["terminal"]}
     return d["terminal"]
 
 

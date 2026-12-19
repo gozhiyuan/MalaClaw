@@ -479,12 +479,21 @@ class Record:
                    json.loads(r["tracked_json"]), json.loads(r["objects_json"]), json.loads(r["gaps_json"]),
                    json.loads(r["notes_json"]), r["first_poll_at"], r["last_poll_at"], r["polls"])
 
+    def _owned_fields(self) -> dict:
+        return {"root_json": json.dumps(self.root) if self.root else None,
+                "tracked_json": json.dumps(self.tracked, sort_keys=True),
+                "objects_json": json.dumps(sorted(self.objects)), "gaps_json": json.dumps(self.gaps)}
+
+    def owned_digest(self) -> str:
+        """A digest of what this record says the attempt owns (provenance, tracked processes, folder objects) and
+        of its gaps; the same value owned_state() gives once it is saved."""
+        return evidence_digest(self._owned_fields())
+
     def save(self, c) -> None:
+        f = self._owned_fields()
         c.execute("INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?,?,?,?,?)",
-                  (self.attempt_id, self.interval, json.dumps(self.root) if self.root else None,
-                   json.dumps(self.tracked, sort_keys=True), json.dumps(sorted(self.objects)),
-                   json.dumps(self.gaps), json.dumps(self.notes), self.first_poll_at, self.last_poll_at,
-                   self.polls))
+                  (self.attempt_id, self.interval, f["root_json"], f["tracked_json"], f["objects_json"],
+                   f["gaps_json"], json.dumps(self.notes), self.first_poll_at, self.last_poll_at, self.polls))
 
     def gap(self, why: str) -> None:
         if why not in self.gaps:
@@ -514,9 +523,8 @@ def owned_state(c, attempt_id: str) -> str | None:
     """Inside a transaction: a digest of what the observation says the attempt owns (its provenance, every tracked
     process, the folder's objects) and of its gaps, or None without a record. A poll that only confirms what is
     known leaves it unchanged; one that sees a newly owned process, or records a gap, changes it."""
-    r = c.execute("SELECT root_json, tracked_json, objects_json, gaps_json FROM observations WHERE attempt_id=?",
-                  (attempt_id,)).fetchone()
-    return None if r is None else evidence_digest({k: r[k] for k in r.keys()})
+    rec = Record.load(c, attempt_id)
+    return None if rec is None else rec.owned_digest()
 
 
 def phase(c, attempt_id: str) -> str | None:
@@ -852,6 +860,7 @@ class Inventory:
     cls: str | None                 # None (clean) | known_survivor | observation_gap
     reasons: list[str]
     evidence: dict
+    state: str | None = None        # owned_digest() of exactly the record this inventory scanned
     containment: str = "unverified"
 
     @property
@@ -924,6 +933,7 @@ def inventory(store, attempt_id: str, scanner: Scanner, folders: list[Path],
             rec.gap("missing_provenance: the dispatch's terminal handle was never attached to the observation")
         if observed:
             rec.save(c)  # a closed observation (ended or quarantined) is never changed
+        state = rec.owned_digest()  # the baseline is what this scan evaluates, never a later watcher update
     objects = {tuple(o) for o in rec.objects}
     survivors, hits, gaps = scan_clean(scanner, rec.root, rec.tracked, objects, folders)
     notes = [f"cwd: pid {h['pid']} works in {h['name']}" for h in hits if h["fd"] == "cwd"]
@@ -931,11 +941,12 @@ def inventory(store, attempt_id: str, scanner: Scanner, folders: list[Path],
     cls = GAP if all_gaps else SURVIVOR if (survivors or hits) else None
     reasons = list(all_gaps) + [f"survivor: pid {s['pid']} (started {s['start']}, {s['via']})" for s in survivors] \
         + [f"open handle: pid {h['pid']} {h['fd']} {h['name']}" for h in hits]
-    evidence = {"attempt_id": attempt_id, "root": rec.root, "tracked": rec.tracked, "survivors": survivors,
+    root = {k: v for k, v in rec.root.items() if k != "pending"} if rec.root else rec.root  # never unrelated ones
+    evidence = {"attempt_id": attempt_id, "root": root, "tracked": rec.tracked, "survivors": survivors,
                 "handles": hits, "gaps": all_gaps, "notes": rec.notes + notes, "polls": rec.polls,
                 "first_poll_at": rec.first_poll_at, "last_poll_at": rec.last_poll_at, "scanned_at": t,
                 "folders": [str(f) for f in folders], "platform": sys.platform, "containment": "unverified"}
-    return Inventory(cls, reasons, evidence)
+    return Inventory(cls, reasons, evidence, state)
 
 
 # -- watcher -----------------------------------------------------------------------------------------------------

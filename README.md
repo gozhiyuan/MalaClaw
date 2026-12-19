@@ -100,7 +100,8 @@ read or write anywhere that user can, including the attempt folder, the store an
 - Observation (observe only). Orca sets `ORCA_TERMINAL_HANDLE` in each worker terminal's environment, and its
   receipts (the `worker-start` reply and `worker-show --full`) name the dispatch's terminal handle. The agent
   root is the process whose marker equals that handle; every receipt must name the same handle, and a handle
-  an earlier attempt used is a gap (one terminal per attempt, never reused). The marker proves the root only:
+  an earlier attempt used is a gap (one terminal per attempt, never reused), as is a receipt whose terminal
+  field is not a handle string. The marker proves the root only:
   macOS withholds the environment of platform binaries (`/bin/sh`, `/bin/zsh`, `/bin/sleep`) from other
   processes, so descendants are linked by the parent chain while attached, by the root's controlling terminal
   (a process on it that started after the attempt began, even once reparented), and by the process groups and
@@ -111,7 +112,8 @@ read or write anywhere that user can, including the attempt folder, the store an
   processes that started after the send, each with every parent, process group and session seen and the digest
   (never the value) of its marker; once the handle is known, the root and its descendants among them are
   linked; a marker that could not be read yet is read again, and the buffer is kept until the root is linked.
-  Whatever it still holds about unrelated processes is dropped when the attempt is quarantined or ends. The
+  Whatever it still holds about unrelated processes is dropped when the attempt is quarantined or ends, and it
+  is never part of quarantine evidence. The
   dispatch is adopted (`running`) and its handle attached in one transaction, and nothing is attached to an
   observation once it is closed. The first poll is measured from the recorded send: one more than twice the interval later is a gap,
   as is an attempt (recorded by an earlier version) that is first observed only when it is adopted. A watcher
@@ -130,7 +132,8 @@ read or write anywhere that user can, including the attempt folder, the store an
   stop, the processes Orca closed get up to 10 seconds to exit before the inventory decides. The validation
   reports, the output and the attempt's end are committed in one transaction, bound to the clean inventory:
   just before it, after validation, a fresh complete inventory must be clean, and the transaction checks, before
-  the rows and after them, that the observation has no gap and owns exactly what the clean inventory saw (a
+  the rows and after them, that the observation has no gap and owns exactly what the clean inventory saw (the record that inventory
+  scanned, never a later update) (a
   process newly seen under a recorded terminal, group or session changes that even without a gap). Anything else
   refuses the whole commit and quarantines the attempt, so no output of it is visible. An end without output is
   bound the same way. A poll never records anything on an attempt

@@ -288,6 +288,35 @@ def test_a_survivor_a_late_poll_records_without_a_gap_refuses_the_commit(env, mo
         assert orca_backend.live_attempts(c) == 1  # the slot stays held
 
 
+def test_a_process_recorded_after_the_clean_scan_never_becomes_its_baseline(env, monkeypatch):
+    """The clean inventory scans one record. A watcher poll records a new owned process right after that scan,
+    before anything else reads the observation, and the process exits before the check ahead of the commit. The
+    baseline is the record the clean scan used, so the commit still refuses."""
+    res = env.start()
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    real = sweep.inventory
+    stage = Path(env.handle(res["run"])["stage"])
+    calls = []
+
+    def poll_lands_after_the_first_scan(*a, **kw):
+        inv = real(*a, **kw)
+        calls.append(inv.cls)
+        if len(calls) == 1:
+            assert inv.cls is None  # clean
+            with env.store.read() as c:
+                sid = sweep.Record.load(c, res["attempt"]).root["sids"][0]
+            env.scanner.procs[7303] = proc(7303, 1, start=lstart(time.time() + 1), sid=sid, pgid=7303)
+            assert sweep.poll(env.store, res["attempt"], env.scanner, stage) == []  # recorded, no gap
+            del env.scanner.procs[7303]  # and gone before the check ahead of the commit
+        return inv
+
+    monkeypatch.setattr(sweep, "inventory", poll_lands_after_the_first_scan)
+    out = env.collect(res["run"])
+    assert calls == [None, None]  # both scans were clean
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    assert rows(env, res["run"]) == [] and env.attempt(res["run"])["phase"] == "quarantined"
+
+
 def test_an_end_without_output_is_bound_to_the_clean_inventory_too(env, monkeypatch):
     res = env.start()
     fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
@@ -661,3 +690,54 @@ def test_a_late_attachment_never_changes_a_closed_observation(env):
         before = sweep.version(c, res["attempt"])
         sweep.attach_in(c, res["attempt"], "ctx_late", "term_late", time.time(), 1.0)
         assert sweep.version(c, res["attempt"]) == before
+
+
+def test_quarantine_evidence_never_keeps_the_buffer_even_when_the_root_never_linked(env):
+    """The handle is attached but no process ever carries its marker, so the buffer is still held when the
+    inventory quarantines. Neither the quarantine record (including evidence kept from before) nor the
+    observation keeps what it held about unrelated processes."""
+    unrelated_process(env)
+    env.script(no_pid=True)  # the agent is never visible, so the root never links
+    res = env.start()
+    assert "7401|" in json.dumps(root_json(env, res["attempt"])["pending"])
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    with env.store.tx() as c:  # more evidence later, merged with the stored record as `previous`
+        quarantine.put(env.store, c, res["attempt"], "observation_gap", ["concurrent: more evidence"],
+                       {"root": {"pending": {"7402|x": {"marker": None}}}})
+    with env.store.read() as c:
+        stored = c.execute("SELECT evidence_json FROM quarantines WHERE attempt_id=?",
+                           (res["attempt"],)).fetchone()[0]
+    assert "pending" not in stored and "7401" not in stored and "7402" not in stored
+    assert '"previous"' in stored
+    root = root_json(env, res["attempt"])
+    assert "pending" not in root and "7401" not in json.dumps(root)
+
+
+# -- malformed terminal receipts are observation gaps, never errors ------------------------------------------------
+
+@pytest.mark.parametrize("path", ["start", "lost_reply"])
+def test_a_structured_terminal_receipt_quarantines_instead_of_stranding_the_attempt(env, path):
+    env.script(terminal="structured", **({"start": "drop"} if path == "lost_reply" else {}))
+    res = env.start()
+    if path == "lost_reply":
+        assert res["result"] == "uncertain"
+        assert env.collect(res["run"]) == {"result": "running"}  # adopted by dispatch
+    a = env.attempt(res["run"])
+    assert a["phase"] == "running" and env.handle(res["run"])["dispatch_id"]  # never left dispatching
+    with env.store.read() as c:
+        gaps = sweep.gaps(c, res["attempt"])
+    assert any("not a handle" in g for g in gaps), gaps
+    fake_orca.report(env.state_path, env.handle(res["run"])["dispatch_id"], files={"bundle/s.txt": "final"})
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    assert rows(env, res["run"]) == []
+
+
+@pytest.mark.parametrize("value", [["term_1"], {"handle": "term_1"}, 7, True, "", "bad handle"])
+def test_terminal_receipts_are_checked_before_they_are_compared(value):
+    handle, why = orca_backend._terminal({"terminal": {"handle": value}}, None)
+    assert handle is None and why == "the receipts name a terminal that is not a handle"
+    handle, why = orca_backend._terminal({"terminal": {"handle": "term_1"}}, value)
+    assert handle is None and why == "the receipts name a terminal that is not a handle"

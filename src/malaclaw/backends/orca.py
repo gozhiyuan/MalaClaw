@@ -208,17 +208,19 @@ def render_brief(spec: JobSpec, stage: Path, attempt_id: str, request_id: str) -
 TERMINAL_PATHS = ("terminal.handle", "terminalResource.terminalHandle", "worker.agentTerminalHandle")
 
 
-def _terminal(full: dict, reply: str | None) -> tuple[str | None, str | None]:
-    """(handle, None), or (None, why) unless every receipt that names a terminal names the same one."""
-    seen = {v for v in (_get(full, p) for p in TERMINAL_PATHS) if v is not None}
+def _terminal(full, reply=None) -> tuple[str | None, str | None]:
+    """(handle, None), or (None, why) unless every receipt that names a terminal names the same well-formed
+    handle. Each value is checked before any comparison, so a malformed receipt (a list, an object, a number)
+    is evidence of a gap, never an error."""
+    values = [v for v in (_get(full, p) for p in TERMINAL_PATHS) if v is not None]
     if reply is not None:
-        seen.add(reply)
+        values.append(reply)
+    if any(not isinstance(v, str) or not sweep.HANDLE_RE.fullmatch(v) for v in values):
+        return None, "the receipts name a terminal that is not a handle"
+    seen = set(values)
     if len(seen) != 1:
         return None, "the receipts name no terminal" if not seen else "the receipts name different terminals"
-    handle = next(iter(seen))
-    if not isinstance(handle, str) or not sweep.HANDLE_RE.fullmatch(handle):
-        return None, "the receipts name a terminal that is not a handle"
-    return handle, None
+    return next(iter(seen)), None
 
 
 def _sha(data: str) -> str:
@@ -485,7 +487,7 @@ class OrcaBackend:
                 "evidence_sha256": q["evidence_sha256"], "containment": "unverified"}
 
     # -- observation --------------------------------------------------------------------------------
-    def _receipt_terminal(self, h: Handle, reply_terminal: str | None) -> tuple[str | None, str | None]:
+    def _receipt_terminal(self, h: Handle, reply_terminal=None) -> tuple[str | None, str | None]:
         """The dispatch's terminal handle from its receipts (the start reply, if any, and worker-show --full)."""
         try:
             return _terminal(self.cli.call("worker-show", "--dispatch", h.dispatch_id, "--full"), reply_terminal)
@@ -520,9 +522,8 @@ class OrcaBackend:
             if inv.cls is not None:
                 self._quarantine(h, inv.cls, inv.reasons, inv.evidence)
                 raise artifacts.ObservationChanged(f"the inventory before the commit is not clean: {inv.reasons[0]}")
-            with self.store.read() as c:
-                if sweep.owned_state(c, h.attempt_id) != self._bound.get(h.attempt_id):
-                    raise artifacts.ObservationChanged(CHANGED.split(": ", 1)[1])
+            if inv.state is None or inv.state != self._bound.get(h.attempt_id):
+                raise artifacts.ObservationChanged(CHANGED.split(": ", 1)[1])
         return recheck
 
     def _end_observed(self, h: Handle, outcome: str, run_status: tuple, result: dict, **kw) -> dict:
@@ -555,8 +556,7 @@ class OrcaBackend:
                 break
             time.sleep(1.0)
         if inv.cls is None:
-            with self.store.read() as c:  # what the attempt owned when the inventory found it clean
-                self._bound[h.attempt_id] = sweep.owned_state(c, h.attempt_id)
+            self._bound[h.attempt_id] = inv.state  # what the attempt owned in the record the clean scan used
             return None
         return self._quarantine(h, inv.cls, inv.reasons, inv.evidence)
 
@@ -634,12 +634,11 @@ class OrcaBackend:
                 self._quarantine(h, GAP, [f"conflicting_identity: the start reply names request {echoed}, "
                                           f"not {h.request_id}"], token=token)
                 return h
-            terminal = res.get("terminal")
-            return self._adopt(h, dispatch, token, terminal if isinstance(terminal, str) else None)
+            return self._adopt(h, dispatch, token, res.get("terminal"))  # checked with the other receipts
         finally:
             self._release(attempt_id, token)
 
-    def _adopt(self, h: Handle, dispatch: str, token: str | None = None, terminal: str | None = None) -> Handle:
+    def _adopt(self, h: Handle, dispatch: str, token: str | None = None, terminal=None) -> Handle:
         """Make the attempt `running` and attach its terminal handle to its observation in one transaction, so no
         reader ever sees a running attempt whose observation still waits for its handle. An attempt with no
         observation prepared before its send (recorded by an earlier version) starts one now, late."""
