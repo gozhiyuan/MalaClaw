@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from conftest import wait_until
+from proofs import bracket, wait_poll
 
 
 def test_an_attempt_folder_the_scanner_cannot_list_is_a_gap_and_a_quarantine(proof):
@@ -42,47 +43,58 @@ def test_an_attempt_folder_the_scanner_cannot_list_is_a_gap_and_a_quarantine(pro
     assert observation["artifacts"] == 0
 
 
+TRIALS = 3  # fresh attempts allowed when a trial cannot be judged (a later poll overwrote poll N+1 too soon)
+
+
+def detach_trial(proof, k: int) -> dict:
+    """One attempt: the agent starts the daemon right after poll N; returns what was observed."""
+    pf, go = proof.pidfile(f"missed{k}"), proof.tmp / f"detach{k}.go"
+    res = proof.start(proof.job({"files": {"bundle/s.txt": "ok"}, "pidfile": str(pf), "detach_on": str(go)},
+                                name=f"missed{k}"))
+    run = res["run"]
+    assert res["result"] == "running", res
+    read = lambda: proof.observation(run)  # noqa: E731
+    assert wait_until(lambda: "agent" in proof.pids(pf), 90)
+    assert wait_until(lambda: json.loads((read() or {}).get("root_json") or "{}").get("roots"), 60)
+    polled = wait_poll(read, read()["polls"], 10)  # poll N, committed: the row that satisfied the wait
+    assert polled, "the watcher stopped polling"
+    go.write_text("")  # the agent starts the daemon within milliseconds
+    nxt = wait_poll(read, polled["polls"], 10)  # the first row read after poll N, kept as read
+    assert nxt, "the watcher stopped polling"
+    assert wait_until(lambda: "detached" in proof.pids(pf), 30)
+    pid = proof.pids(pf)["detached"]
+    at = json.loads(Path(str(go) + ".at").read_text())  # {"start", "end"} of the fork sequence
+    verdict = bracket(polled, nxt, at["start"], at["end"])
+    assert wait_poll(read, polled["polls"] + 3, 15), "no further polls while the daemon ran"
+    final = proof.collect_until(run)
+    alive = proof.survivors({"detached": pid})
+    rec = read()
+    q = proof.quarantine_row(run)
+    return {"bracket": verdict, "poll_n": polled["polls"], "next_read": nxt["polls"],
+            "fork_after_poll_n_s": round(at["start"] - polled["last_poll_at"], 3),
+            "poll_n1_after_sleeper_s": round(nxt["last_poll_at"] - at["end"], 3) if verdict != "inconclusive"
+            else None, "polls": rec["polls"], "alive_when_decided": "detached" in alive,
+            "tracked": str(pid) in json.loads(rec["tracked_json"]),
+            "in_evidence": bool(q) and pid in {s["pid"] for s in json.loads(q["evidence_json"])["survivors"]},
+            "quarantined": q is not None, "gaps": json.loads(rec["gaps_json"]), "collect": final}
+
+
 def test_a_survivor_that_detaches_between_polls_is_missed_and_containment_stays_unverified(proof):
     """The observational limit, built on purpose. Right after a poll the agent starts a daemon: new session,
     second fork, the middle process gone, no terminal, no open file in the attempt folder, and /bin/sh, whose
     environment (and so its marker) macOS does not show. It never shares a parent, process group, session or
     terminal with anything observed, so no later poll and no final inventory can link it. The attempt completes
-    while the daemon still runs, and the result says containment is unverified."""
-    pf, go = proof.pidfile("missed"), proof.tmp / "detach.go"
-    res = proof.start(proof.job({"files": {"bundle/s.txt": "ok"}, "pidfile": str(pf), "detach_on": str(go)},
-                                name="missed"))
-    run = res["run"]
-    assert res["result"] == "running", res
-    assert wait_until(lambda: "agent" in proof.pids(pf), 90)
-    assert wait_until(lambda: json.loads((proof.observation(run) or {}).get("root_json") or "{}").get("roots"), 60)
-    n = proof.observation(run)["polls"]
-    assert wait_until(lambda: proof.observation(run)["polls"] > n, 10, every=0.005)
-    polled = proof.observation(run)  # poll N has committed
-    go.write_text("")  # the agent starts the daemon within milliseconds
-    assert wait_until(lambda: "detached" in proof.pids(pf), 30)
-    pid = proof.pids(pf)["detached"]
-    at = json.loads(Path(str(go) + ".at").read_text())  # {"start", "end"} of the fork sequence
-    assert wait_until(lambda: proof.observation(run)["polls"] > polled["polls"], 10, every=0.005)
-    nxt = proof.observation(run)  # poll N+1, read before any later poll can overwrite its time
-    # Between two polls, by the polls' own record: poll N began (and committed) before the first fork, and
-    # poll N+1 began after the sleeper existed. No poll fell inside the sequence.
-    between = (nxt["polls"] == polled["polls"] + 1 and polled["last_poll_at"] < at["start"]
-               and nxt["last_poll_at"] > at["end"])
-    later = polled["polls"] + 4
-    assert wait_until(lambda: proof.observation(run)["polls"] >= later, 15)  # further polls while it runs
-    final = proof.collect_until(run)
-    alive = proof.survivors({"detached": pid})
-    rec = proof.observation(run)
-    tracked = json.loads(rec["tracked_json"])
-    q = proof.quarantine_row(run)
-    observation = {"between_polls": between, "poll_n": polled["polls"],
-                   "fork_after_poll_n_s": round(at["start"] - polled["last_poll_at"], 3),
-                   "poll_n1_after_sleeper_s": round(nxt["last_poll_at"] - at["end"], 3), "polls": rec["polls"],
-                   "alive_when_decided": "detached" in alive, "tracked": str(pid) in tracked,
-                   "in_evidence": bool(q) and pid in {s["pid"] for s in json.loads(q["evidence_json"])["survivors"]},
-                   "quarantined": q is not None, "gaps": json.loads(rec["gaps_json"]), "collect": final}
-    proof.record("missed_survivor", observation)
-    assert between, observation
+    while the daemon still runs, and the result says containment is unverified. The timing is judged from the
+    polls' own record; a trial that cannot be judged is set aside and a fresh one runs, at most TRIALS in all."""
+    trials = []
+    for k in range(TRIALS):
+        trials.append(detach_trial(proof, k))
+        if trials[-1]["bracket"] != "inconclusive":
+            break
+    observation = trials[-1]
+    proof.record("missed_survivor", {**observation, "trials": [t["bracket"] for t in trials]})
+    assert observation["bracket"] == "between", trials
     assert observation["alive_when_decided"], observation
     assert not observation["tracked"] and not observation["in_evidence"] and not observation["quarantined"]
+    final = observation["collect"]
     assert final["result"] == "completed" and final["containment"] == "unverified", final

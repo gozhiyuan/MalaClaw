@@ -241,10 +241,20 @@ def open_inside(path: str, mode: str = "w", base: Path | None = None) -> int:
     return fd
 
 
+def write_all(fd: int, data: bytes, write=os.write) -> None:
+    """Write every byte of `data`, continuing after short writes; a write that makes no progress is an error."""
+    view = memoryview(data)
+    while view:
+        n = write(fd, view)
+        if n <= 0:
+            raise OSError("a write made no progress")
+        view = view[n:]
+
+
 def write_inside(path, body: str, base: Path | None = None) -> None:
     fd = open_inside(str(path), "w", base)
     try:
-        os.write(fd, body.encode())
+        write_all(fd, body.encode())
     finally:
         os.close(fd)
 
@@ -262,7 +272,7 @@ def replace_inside(path, body: str) -> None:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
                      dir_fd=parent)
         try:
-            os.write(fd, body.encode())
+            write_all(fd, body.encode())  # all of it, or an error before the rename (the old record stays)
             os.fsync(fd)
         finally:
             os.close(fd)
