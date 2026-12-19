@@ -371,11 +371,24 @@ def test_request_receipts_across_runtime_restarts(proof):
         return {"rc": rc, "result": data.get("result")}
 
     def restart(how):
+        """End the bound runtime through its keeper (a stop, or a SIGKILL as a crash would), prove that this
+        instance ended as asked and is gone, then start and bind a replacement."""
+        assert runtime.serve_running(proof.root)
+        old = runtime.keeper(proof.root)["serve"]
+        assert old == runtime.runtime_pid(proof.root), "the keeper's child is not the bound runtime"
         ended = runtime.stop_serve(proof.root) if how == "stop" else runtime.crash_serve(proof.root)
-        runtime.start_serve(proof.root)
+        signals = [s[0] for s in ended.get("signals", [])]
+        assert ended.get("serve") == old and ended.get("asked") == how, ended  # this instance, not an earlier one
+        if how == "stop":
+            assert signals == ["SIGINT"] and ended.get("returncode") == 0, ended  # stopped, without escalation
+        else:
+            assert signals == ["SIGKILL"] and ended.get("returncode") == -signal.SIGKILL, ended
+        assert wait_until(lambda: not runtime.alive(old), 10)  # the old instance is gone before the restart
+        new = runtime.start_serve(proof.root)
         runtime.verify(proof.root)  # the restarted runtime is proven isolated before anything else runs
-        return {"asked": ended.get("asked"), "signals": [s[0] for s in ended.get("signals", [])],
-                "returncode": ended.get("returncode")}
+        assert new != old and runtime.keeper(proof.root)["serve"] == new == runtime.runtime_pid(proof.root)
+        return {"asked": ended["asked"], "signals": signals, "returncode": ended["returncode"],
+                "old_instance_gone": True, "replacement_bound": True}
 
     first = start(tasks[0])
     again = start(tasks[0])
@@ -385,7 +398,7 @@ def test_request_receipts_across_runtime_restarts(proof):
         restarts[how] = restart(how)
         shows[how] = show()
         replays[how] = start(tasks[0])
-    counts = [len(proof.task_dispatches(t)) for t in tasks]
+    counts = [len(proof.task_dispatches(t)) for t in tasks]  # from complete inventories only (it fails otherwise)
     receipt = shows["before"]["result"] or {}
     proof.record("request_retention", {
         "first": first, "replay_at_once": again, "same_id_other_task": other, "restarts": restarts,

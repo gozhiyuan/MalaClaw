@@ -678,6 +678,21 @@ def test_a_locked_directory_is_created_inside_the_stage_with_no_permissions(fake
         locked.chmod(0o700)
 
 
+def test_a_published_file_is_replaced_whole_and_never_partial(fake):
+    mod, root, outside = fake
+    target = root / "p" / "pids.json"
+    mod.replace_inside(str(target), '{"agent": 1}')
+    before = target.stat().st_ino
+    mod.replace_inside(str(target), '{"agent": 1, "detached": 2}')
+    assert target.read_text() == '{"agent": 1, "detached": 2}' and target.stat().st_ino != before  # a new file
+    assert [p.name for p in target.parent.iterdir()] == ["pids.json"]  # no temporary file left behind
+    (root / "p" / "link").symlink_to(outside / "x")
+    mod.replace_inside(str(root / "p" / "link"), "y")  # replaces the link itself, never writes through it
+    assert not (outside / "x").exists() and not (root / "p" / "link").is_symlink()
+    with pytest.raises(mod.Escape):
+        mod.replace_inside(str(outside / "z"), "x")
+
+
 def _ps(pid: int) -> list[str] | None:
     out = subprocess.run(["ps", "-o", "ppid=,pgid=,tty=", "-p", str(pid)], capture_output=True, text=True).stdout
     return out.split() or None
@@ -688,14 +703,16 @@ def test_a_daemonised_sleeper_is_detached_and_leaves_with_its_lease(fake, monkey
     monkeypatch.setenv(ownership.TOKEN_VAR, TOKEN)
     pid = mod.daemonise(str(root / ".leases"))
     (lease,) = (root / ".leases").glob("detached-*.lease")
-    time.sleep(0.5)
-    row = _ps(pid)
-    assert row is not None, "the sleeper is not running"
-    ppid, pgid, tty = row
-    assert ppid == "1" and tty in ("??", "?")  # its parent is gone and it has no controlling terminal
-    sid = os.getsid(pid)
-    assert sid != os.getsid(0) and sid != pid and int(pgid) != os.getpgid(0)  # a new session, not its leader
-    lease.unlink()  # no signal: it leaves once its lease is gone
+    try:
+        time.sleep(0.5)
+        row = _ps(pid)
+        assert row is not None, "the sleeper is not running"
+        ppid, pgid, tty = row
+        assert ppid == "1" and tty in ("??", "?")  # its parent is gone and it has no controlling terminal
+        sid = os.getsid(pid)
+        assert sid != os.getsid(0) and sid != pid and int(pgid) != os.getpgid(0)  # a new session, not its leader
+    finally:
+        lease.unlink(missing_ok=True)  # no signal: it leaves once its lease is gone, whatever failed above
     deadline = time.time() + 5
     while time.time() < deadline and _ps(pid) is not None:
         time.sleep(0.1)

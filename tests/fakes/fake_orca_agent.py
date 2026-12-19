@@ -30,8 +30,9 @@ Scenario keys (all optional):
              list it), so the observer's scan of the attempt folder is denied
   detach_on  absolute path: once the files are written, wait (up to 120 s) for this file, then start one
              daemonised sleeper at once (new session, second fork, parent gone, no terminal, no open file, working
-             directory /), add it to the pidfile as "detached", and write the time it was started (epoch
-             seconds) to the trigger's path plus ".at"
+             directory /), add it to the pidfile as "detached", and write {"start", "end"} (epoch seconds,
+             just before the first fork and once the sleeper's pid is known) to the trigger's path plus ".at".
+             The pidfile and that file are published atomically (a new file renamed over the old)
 
 Every path the brief names (the stage, and pidfile, heartbeat, listing, counter, lease_dir) must lie inside
 FAKE_ORCA_AGENT_ROOT, a directory the test owns; `files` and `delete` entries must be relative paths inside the
@@ -246,6 +247,34 @@ def write_inside(path, body: str, base: Path | None = None) -> None:
         os.write(fd, body.encode())
     finally:
         os.close(fd)
+
+
+def replace_inside(path, body: str) -> None:
+    """Publish `body` at `path` (inside the root) atomically: write a new temporary file in the same directory,
+    then rename it over the target, so a reader sees the old content or the new, never a partial file. The
+    rename replaces a symlink at the target itself, never its target."""
+    parts = parts_inside(str(path))
+    if not parts:
+        raise Escape(f"{path!r} is the root directory itself")
+    parent = _walk(parts[:-1], create=True)
+    tmp = f".{parts[-1]}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                     dir_fd=parent)
+        try:
+            os.write(fd, body.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=parent)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(parent)
 
 
 def read_inside(path, base: Path | None = None) -> str | None:
@@ -539,14 +568,15 @@ def _follow(scenario: dict, ids, stage) -> bool:
     for kind in scenario.get("spawn", []):
         pids[kind] = spawn(kind, ignore, paths.get("lease_dir") or leases_dir())
     if "pidfile" in paths:
-        write_inside(paths["pidfile"], json.dumps(pids))
+        replace_inside(paths["pidfile"], json.dumps(pids))
     if "detach_on" in paths:
         if not wait_for(paths["detach_on"]):
             raise Escape("detach_on: the trigger file never appeared")
+        began = time.time()
         pids["detached"] = daemonise(paths.get("lease_dir") or leases_dir())
-        write_inside(paths["detach_on"] + ".at", str(time.time()))
+        replace_inside(paths["detach_on"] + ".at", json.dumps({"start": began, "end": time.time()}))
         if "pidfile" in paths:
-            write_inside(paths["pidfile"], json.dumps(pids))
+            replace_inside(paths["pidfile"], json.dumps(pids))
     if "heartbeat" in paths:
         start_heartbeat(paths["heartbeat"])
     time.sleep(float(scenario.get("delay", 0)))

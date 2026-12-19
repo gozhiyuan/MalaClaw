@@ -176,15 +176,25 @@ class Proof:
         return data
 
     def task_dispatches(self, task: str) -> list[dict]:
-        rows, cursor = [], None
+        """The Task's dispatches, from a complete `worker-list --run` inventory: every page must succeed and carry
+        a list of workers, each with a Task id. Anything else fails the test, so a failed or partial listing can
+        never read as zero dispatches."""
+        rows, cursor, seen = [], None, set()
         while True:
-            _rc, data, _err = runtime.orca(self.root, "orchestration", "worker-list", "--run", self.meta["run"],
-                                           *(["--cursor", cursor] if cursor else []))
-            res = data.get("result") or {}
-            rows += [w for w in res.get("workers", []) if w.get("taskId") == task]
+            rc, data, err = runtime.orca(self.root, "orchestration", "worker-list", "--run", self.meta["run"],
+                                         *(["--cursor", cursor] if cursor else []))
+            res = data.get("result") if isinstance(data, dict) else None
+            workers = res.get("workers") if isinstance(res, dict) else None
+            if rc != 0 or not isinstance(workers, list) or not all(isinstance(w, dict) and w.get("taskId")
+                                                                     for w in workers):
+                raise AssertionError(f"worker-list did not return a complete page (exit {rc}): {err[-300:]}")
+            rows += [w for w in workers if w["taskId"] == task]
             cursor = res.get("nextCursor")
             if not cursor:
                 return rows
+            if cursor in seen or len(seen) > 1000:
+                raise AssertionError("worker-list paging did not end")
+            seen.add(cursor)
 
     def orca_calls(self, since: float = 0) -> list[dict]:
         p = self.root / "logs" / "mc-orca-calls.jsonl"

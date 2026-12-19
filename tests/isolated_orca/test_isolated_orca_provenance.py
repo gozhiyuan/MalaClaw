@@ -3,7 +3,8 @@
 Which Orca variables a terminal worker's processes carry (names only), whether another process of the same user
 can read them, whether the marker equals the dispatch's terminal handle, and which ownership signal (parent chain,
 terminal, process group, session, marker) links each kind of descendant. An unrelated sentinel must never be
-counted, and it must never be signalled: it runs until its lease is deleted and then exits with status 0.
+counted, and it must still be running when its lease is deleted and then exit with status 0 (an observed exit,
+not proof that no signal was ever delivered).
 Values are compared in memory and never written to evidence, output or assertion messages.
 """
 import json
@@ -94,13 +95,12 @@ def test_ownership_signals_by_kind_and_the_sentinel_is_never_counted(proof):
                            sentinel_counted=sentinel.pid in caught or str(sentinel.pid) in json.loads(
                                proof.observation(run)["tracked_json"]))
     finally:
-        # The sentinel leaves by itself once its lease is gone, with exit status 0. A signal would show as a
-        # negative return code, and an earlier exit as a process that was gone before its lease was deleted.
+        # Observed only: the sentinel was still running when its lease was deleted, then exited with status 0
+        # (not ended early, not killed by a signal). This cannot show that no signal was ever delivered to it.
         sentinel_alive = sentinel.poll() is None
         lease.unlink(missing_ok=True)
         sentinel_rc = sentinel.wait(timeout=10)
-    observation["sentinel_exit"] = {"alive_until_its_lease_was_deleted": sentinel_alive, "returncode": sentinel_rc,
-                                    "signalled": sentinel_rc < 0}
+    observation["sentinel_exit"] = {"alive_until_its_lease_was_deleted": sentinel_alive, "returncode": sentinel_rc}
     proof.record("provenance", observation)
     assert sentinel_alive and sentinel_rc == 0, observation["sentinel_exit"]
     assert observation["root_found"] and observation["receipt_terminal_equals_recorded"], observation

@@ -243,8 +243,8 @@ through Orca, deletes the leases and waits. If any process still refers to the d
 cannot be read completely, `down` keeps the directory and reports what is left; it never kills anything.
 
 Besides the lifecycle and recovery proofs, the harness checks what the observer sees on the real machine: which
-ownership signal links each kind of descendant, that an unrelated sentinel is never counted and never signalled
-(it exits by itself with status 0), that an attempt folder the scanner is denied is an observation gap and a
+ownership signal links each kind of descendant, that an unrelated sentinel is never counted (it is still running
+when its lease is deleted and then exits with status 0), that an attempt folder the scanner is denied is an observation gap and a
 quarantine, and that a daemon started between two polls is missed. It also records what the installed Orca keeps
 for a caller-chosen request id across a stop and a crash of the runtime; MalaClaw itself never replays. Set
 `MALACLAW_ISOLATED_ORCA_EVIDENCE` to keep the proofs' JSON evidence outside the runtime directory, which `down`
