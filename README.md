@@ -165,7 +165,8 @@ read or write anywhere that user can, including the attempt folder, the store an
   running as the same user can. The generic `malaclaw settle` refuses Orca attempts.
 - Residual risk. On macOS, an accidental descendant that starts a new session or daemonises between 1-second
   polls, and holds no open file in the attempt folders, can go undetected and keep running. Containment is
-  reported as unverified.
+  reported as unverified. An opt-in harness proof builds such a descendant on purpose and shows the attempt
+  completing without it, with containment reported as unverified.
 - One live attempt. At most one Orca attempt is live at a time across every run, enforced in the store across
   restarts; reserved, dispatching, uncertain, running and quarantined attempts all count.
 - Collection and publication. Output is copied from the attempt's `out/` into a private 0700 folder under
@@ -240,3 +241,11 @@ files is deleted, after a 300 s bound, or when its parent dies; the sleepers it 
 when their lease is deleted or after the same bound, not when their parent dies. `down` stops workers and terminals
 through Orca, deletes the leases and waits. If any process still refers to the directory, or the process table
 cannot be read completely, `down` keeps the directory and reports what is left; it never kills anything.
+
+Besides the lifecycle and recovery proofs, the harness checks what the observer sees on the real machine: which
+ownership signal links each kind of descendant, that an unrelated sentinel is never counted and never signalled
+(it exits by itself with status 0), that an attempt folder the scanner is denied is an observation gap and a
+quarantine, and that a daemon started between two polls is missed. It also records what the installed Orca keeps
+for a caller-chosen request id across a stop and a crash of the runtime; MalaClaw itself never replays. Set
+`MALACLAW_ISOLATED_ORCA_EVIDENCE` to keep the proofs' JSON evidence outside the runtime directory, which `down`
+deletes.

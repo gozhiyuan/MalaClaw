@@ -4,6 +4,7 @@ import os
 import signal
 import threading
 import time
+import uuid
 
 import pytest
 
@@ -338,3 +339,66 @@ def test_usage_limit_exit_without_report(proof):
                       usage=proof.usage(run))
     proof.record("usage_limit", record)
     assert collected["result"] in ("provider_quota", "quarantined"), collected
+
+
+def test_request_receipts_across_runtime_restarts(proof):
+    """Orca behaviour only (MalaClaw never replays): what the installed version keeps for a caller-chosen request
+    id. A replay at once, the same id with different arguments, and `request-show`; then the same after the
+    isolated runtime is stopped and started again, and after it is killed outright and started again. Recorded as
+    observed. On 1.4.308 the receipt is durable: it survives both restarts unchanged, every replay returns the
+    original dispatch without a second launch, and reuse with different arguments is refused. `request-show`
+    names no expiry, so how long a receipt is kept is not observable here and is not claimed."""
+    brief = proof.tmp / "retention.md"
+    brief.write_text('request retention probe\n\nFAKE-AGENT: {"finish": "done"}\n')
+    tasks = []
+    for title in ("retention-a", "retention-b"):
+        _rc, task, _ = runtime.coordinator_orca(proof.root, "task-create", "--spec-file", str(brief),
+                                                "--task-title", title, "--run", proof.meta["run"])
+        tasks.append(task["result"]["taskId"])
+    rid = str(uuid.uuid4())
+
+    def start(task):
+        rc, data, err = runtime.coordinator_orca(
+            proof.root, "worker-start", "--task", task, "--worktree", f"path:{proof.meta['worktree']}",
+            "--agent", "claude", "--run", proof.meta["run"], "--retry-request", rid)
+        d = (data.get("result") or {}).get("dispatchId")
+        if d:
+            proof.dispatches.append(d)
+        return {"rc": rc, "dispatch": d, "error_code": (data.get("error") or {}).get("code")}
+
+    def show():
+        rc, data, _err = runtime.orca(proof.root, "orchestration", "request-show", "--request", rid)
+        return {"rc": rc, "result": data.get("result")}
+
+    def restart(how):
+        ended = runtime.stop_serve(proof.root) if how == "stop" else runtime.crash_serve(proof.root)
+        runtime.start_serve(proof.root)
+        runtime.verify(proof.root)  # the restarted runtime is proven isolated before anything else runs
+        return {"asked": ended.get("asked"), "signals": [s[0] for s in ended.get("signals", [])],
+                "returncode": ended.get("returncode")}
+
+    first = start(tasks[0])
+    again = start(tasks[0])
+    other = start(tasks[1])
+    shows, replays, restarts = {"before": show()}, {}, {}
+    for how in ("stop", "crash"):
+        restarts[how] = restart(how)
+        shows[how] = show()
+        replays[how] = start(tasks[0])
+    counts = [len(proof.task_dispatches(t)) for t in tasks]
+    receipt = shows["before"]["result"] or {}
+    proof.record("request_retention", {
+        "first": first, "replay_at_once": again, "same_id_other_task": other, "restarts": restarts,
+        "replays_after_restart": replays, "request_show": shows,
+        "request_show_fields": sorted(receipt), "receipt_fields": sorted(receipt.get("receipt") or {}),
+        "show_unchanged_by_restarts": all(shows[h]["result"] == receipt for h in restarts),
+        "dispatches_per_task": counts})
+    assert first["rc"] == 0 and first["dispatch"], first
+    assert again["dispatch"] == first["dispatch"], again
+    assert other["rc"] != 0 and other["error_code"] == "request_mismatch" and not other["dispatch"], other
+    assert receipt.get("state") == "completed" and receipt["receipt"]["dispatchId"] == first["dispatch"], receipt
+    assert not any("expir" in k.lower() for k in receipt), sorted(receipt)
+    for how in restarts:
+        assert shows[how]["rc"] == 0 and shows[how]["result"] == receipt, (how, shows[how])
+        assert replays[how]["rc"] == 0 and replays[how]["dispatch"] == first["dispatch"], (how, replays[how])
+    assert counts == [1, 0], counts

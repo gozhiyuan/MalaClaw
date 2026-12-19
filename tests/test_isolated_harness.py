@@ -658,6 +658,50 @@ def test_a_sleeper_leaves_once_its_lease_is_deleted(fake, monkeypatch):
     assert done == pid
 
 
+def test_a_locked_directory_is_created_inside_the_stage_with_no_permissions(fake):
+    mod, root, outside = fake
+    stage = root / "stage" / "out"
+    mod.lock_dir_inside("a/locked", stage)
+    locked = stage / "a" / "locked"
+    try:
+        assert locked.is_dir() and (locked.stat().st_mode & 0o777) == 0
+        if os.getuid() != 0:
+            with pytest.raises(PermissionError):
+                os.listdir(locked)
+        with pytest.raises(FileExistsError):  # never an existing directory, file or symlink
+            mod.lock_dir_inside("a/locked", stage)
+        for bad in ("../x", "/abs", ""):
+            with pytest.raises(mod.Escape):
+                mod.lock_dir_inside(bad, stage)
+        assert list(outside.iterdir()) == []
+    finally:
+        locked.chmod(0o700)
+
+
+def _ps(pid: int) -> list[str] | None:
+    out = subprocess.run(["ps", "-o", "ppid=,pgid=,tty=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return out.split() or None
+
+
+def test_a_daemonised_sleeper_is_detached_and_leaves_with_its_lease(fake, monkeypatch):
+    mod, root, _outside = fake
+    monkeypatch.setenv(ownership.TOKEN_VAR, TOKEN)
+    pid = mod.daemonise(str(root / ".leases"))
+    (lease,) = (root / ".leases").glob("detached-*.lease")
+    time.sleep(0.5)
+    row = _ps(pid)
+    assert row is not None, "the sleeper is not running"
+    ppid, pgid, tty = row
+    assert ppid == "1" and tty in ("??", "?")  # its parent is gone and it has no controlling terminal
+    sid = os.getsid(pid)
+    assert sid != os.getsid(0) and sid != pid and int(pgid) != os.getpgid(0)  # a new session, not its leader
+    lease.unlink()  # no signal: it leaves once its lease is gone
+    deadline = time.time() + 5
+    while time.time() < deadline and _ps(pid) is not None:
+        time.sleep(0.1)
+    assert _ps(pid) is None
+
+
 def test_the_fake_agent_writes_nothing_without_a_root(fake, monkeypatch):
     mod, root, _outside = fake
     monkeypatch.delenv("FAKE_ORCA_AGENT_ROOT")
