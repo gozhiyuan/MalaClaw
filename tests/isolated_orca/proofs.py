@@ -86,6 +86,20 @@ def bracket(before: dict, after: dict, start: float, end: float) -> str:
     return "inside"
 
 
+def fresh_trials(new, trial, limit: int) -> list[dict]:
+    """Run `trial(new(k), k)` for k = 0, 1, ... until a trial can be judged (its "bracket" is not "inconclusive"),
+    at most `limit` times, and return every trial's result, the first included. `new(k)` gives each trial its
+    own context: for the proofs, a sub-proof with its own MalaClaw home and lease directory. A trial that could
+    not be judged may still have quarantined its attempt, and a quarantined attempt holds its home's only
+    live-attempt slot, so a later trial in the same home would be refused at admission."""
+    results: list[dict] = []
+    for k in range(limit):
+        results.append(trial(new(k), k))
+        if results[-1].get("bracket") != "inconclusive":
+            break
+    return results
+
+
 class Proof:
     def __init__(self, root: Path, tmp: Path, record):
         self.root, self.tmp, self.record = root, tmp, record
@@ -102,6 +116,14 @@ class Proof:
         self.starts: dict[int, str] = {}
         self.tracked: dict[str, int] = {}  # every process a scenario reported, checked again at cleanup
         self.subproofs: list["Proof"] = []  # proofs under their own MalaClaw homes, cleaned up with this one
+
+    def fresh(self, name: str) -> "Proof":
+        """A sub-proof in `tmp/name`, with its own MalaClaw home and lease directory, cleaned up with this one."""
+        d = self.tmp / name
+        d.mkdir()
+        sub = Proof(self.root, d, self.record)
+        self.subproofs.append(sub)
+        return sub
 
     # -- MalaClaw ----------------------------------------------------------------------------------
     def env(self) -> dict:

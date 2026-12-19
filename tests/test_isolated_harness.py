@@ -1204,3 +1204,49 @@ def test_a_next_poll_overwritten_before_any_read_is_inconclusive_and_one_inside_
     assert proofs.bracket(p7, p8, 10.5, 11.5) == "inside"        # poll 8 began while the event ran
     assert proofs.bracket(p7, p8, 9.5, 9.6) == "inside"          # the event began before poll 7
     assert proofs.wait_poll(_reads([p7]), 7, timeout=0.05, every=0.01) is None
+
+
+def test_a_fresh_trial_runs_under_its_own_home_after_one_that_quarantined(fake_bin, tmp_path, monkeypatch):
+    """With the fake Orca CLI and a mocked process table: the first trial cannot be judged and its attempt is
+    quarantined (a survivor was seen). That quarantine holds its home's only slot, so the next trial runs under a
+    new home and is admitted, and the first trial's evidence is kept."""
+    from fakes import fake_orca
+    from fakes.fake_scan import OrcaStateScanner, lstart, proc
+    from malaclaw import sweep
+    from malaclaw.backends import orca as orca_backend
+    from malaclaw.home import Home
+    from malaclaw.store import Store
+    from test_orca_backend import Env
+
+    scanner = OrcaStateScanner(Path(os.environ["FAKE_ORCA_STATE"]))
+    monkeypatch.setattr(sweep, "default_scanner", lambda: scanner)
+    monkeypatch.setattr(sweep, "spawn_watcher", lambda home_, attempt: None)
+    monkeypatch.setenv("MALACLAW_OBSERVE_INTERVAL", "3600")
+    envs = []
+
+    def new(k):
+        root = tmp_path / f"trial{k}"
+        root.mkdir()
+        home = Home(root / "mc home")
+        home.ensure()
+        envs.append(Env(home, Store(home), root))
+        return envs[-1]
+
+    def trial(env, k):
+        res = env.start()
+        agent = next(d for d in env.state()["dispatches"] if d["dispatchId"] == res["dispatch"])["agentPid"]
+        if k == 0:  # a child the poll records, left running after the agent exits: a survivor
+            started = lstart(time.time() + 1)
+            scanner.procs[7001] = proc(7001, agent, start=started)
+            assert env.collect(res["run"]) == {"result": "running"}
+            scanner.procs[7001] = proc(7001, 1, start=started)
+        fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+        return {"bracket": "inconclusive" if k == 0 else "between", "collect": env.collect(res["run"])}
+
+    trials = proofs.fresh_trials(new, trial, 3)
+    assert [t["bracket"] for t in trials] == ["inconclusive", "between"]
+    assert trials[0]["collect"]["result"] == "quarantined"  # the first trial's evidence is kept
+    assert trials[1]["collect"]["result"] == "completed"
+    assert len({e.home.root for e in envs}) == 2
+    with pytest.raises(orca_backend.Refused, match="live or quarantined"):  # the first home's slot is held
+        envs[0].start()

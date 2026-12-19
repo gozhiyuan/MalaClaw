@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from conftest import wait_until
-from proofs import bracket, wait_poll
+from proofs import bracket, fresh_trials, wait_poll
 
 
 def test_an_attempt_folder_the_scanner_cannot_list_is_a_gap_and_a_quarantine(proof):
@@ -44,6 +44,8 @@ def test_an_attempt_folder_the_scanner_cannot_list_is_a_gap_and_a_quarantine(pro
 
 
 TRIALS = 3  # fresh attempts allowed when a trial cannot be judged (a later poll overwrote poll N+1 too soon)
+# Each trial runs under its own MalaClaw home: a trial that could not be judged may still have quarantined its
+# attempt, which holds its home's only live-attempt slot.
 
 
 def detach_trial(proof, k: int) -> dict:
@@ -85,14 +87,12 @@ def test_a_survivor_that_detaches_between_polls_is_missed_and_containment_stays_
     environment (and so its marker) macOS does not show. It never shares a parent, process group, session or
     terminal with anything observed, so no later poll and no final inventory can link it. The attempt completes
     while the daemon still runs, and the result says containment is unverified. The timing is judged from the
-    polls' own record; a trial that cannot be judged is set aside and a fresh one runs, at most TRIALS in all."""
-    trials = []
-    for k in range(TRIALS):
-        trials.append(detach_trial(proof, k))
-        if trials[-1]["bracket"] != "inconclusive":
-            break
+    polls' own record; a trial that cannot be judged is set aside and a fresh one runs under a fresh MalaClaw
+    home, at most TRIALS in all. Every trial's evidence is kept."""
+    trials = fresh_trials(lambda k: proof.fresh(f"trial{k}"), detach_trial, TRIALS)
     observation = trials[-1]
-    proof.record("missed_survivor", {**observation, "trials": [t["bracket"] for t in trials]})
+    proof.record("missed_survivor", {**observation, "trials": [t["bracket"] for t in trials],
+                                     "trial_evidence": trials})
     assert observation["bracket"] == "between", trials
     assert observation["alive_when_decided"], observation
     assert not observation["tracked"] and not observation["in_evidence"] and not observation["quarantined"]

@@ -28,7 +28,7 @@ extra adds PyYAML for `malaclaw config`; without it the config tests are skipped
 
 ```bash
 uv sync                                  # create .venv from uv.lock
-uv run --extra config pytest -q          # full suite, ~190s, 752 tests (+22 opt-in skipped); fakes only
+uv run --extra config pytest -q          # full suite, ~190s, 753 tests (+22 opt-in skipped); fakes only
 uv run pytest -q tests/test_store.py     # one file
 ```
 
