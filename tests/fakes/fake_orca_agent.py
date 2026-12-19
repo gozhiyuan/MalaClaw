@@ -26,6 +26,13 @@ Scenario keys (all optional):
              one repeats), merged over the other keys
   lease_dir  absolute path: where this scenario's sleepers keep their lease files (default: the global one)
   probe      a nonce: logged with this process's own path and content hash (the harness's launch check)
+  locked_dir relative path: a directory created under the stage's out/ with mode 000 (no one but root can
+             list it), so the observer's scan of the attempt folder is denied
+  detach_on  absolute path: once the files are written, wait (up to 120 s) for this file, then start one
+             daemonised sleeper at once (new session, second fork, parent gone, no terminal, no open file, working
+             directory /), add it to the pidfile as "detached", and write {"start", "end"} (epoch seconds,
+             just before the first fork and once the sleeper's pid is known) to the trigger's path plus ".at".
+             The pidfile and that file are published atomically (a new file renamed over the old)
 
 Every path the brief names (the stage, and pidfile, heartbeat, listing, counter, lease_dir) must lie inside
 FAKE_ORCA_AGENT_ROOT, a directory the test owns; `files` and `delete` entries must be relative paths inside the
@@ -234,12 +241,50 @@ def open_inside(path: str, mode: str = "w", base: Path | None = None) -> int:
     return fd
 
 
+def write_all(fd: int, data: bytes, write=os.write) -> None:
+    """Write every byte of `data`, continuing after short writes; a write that makes no progress is an error."""
+    view = memoryview(data)
+    while view:
+        n = write(fd, view)
+        if n <= 0:
+            raise OSError("a write made no progress")
+        view = view[n:]
+
+
 def write_inside(path, body: str, base: Path | None = None) -> None:
     fd = open_inside(str(path), "w", base)
     try:
-        os.write(fd, body.encode())
+        write_all(fd, body.encode())
     finally:
         os.close(fd)
+
+
+def replace_inside(path, body: str) -> None:
+    """Publish `body` at `path` (inside the root) atomically: write a new temporary file in the same directory,
+    then rename it over the target, so a reader sees the old content or the new, never a partial file. The
+    rename replaces a symlink at the target itself, never its target."""
+    parts = parts_inside(str(path))
+    if not parts:
+        raise Escape(f"{path!r} is the root directory itself")
+    parent = _walk(parts[:-1], create=True)
+    tmp = f".{parts[-1]}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                     dir_fd=parent)
+        try:
+            write_all(fd, body.encode())  # all of it, or an error before the rename (the old record stays)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=parent)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(parent)
 
 
 def read_inside(path, base: Path | None = None) -> str | None:
@@ -412,6 +457,64 @@ def spawn(kind: str, ignore: bool, lease_dir: str) -> int:
     return int(out[-1]) if out else -1
 
 
+def lock_dir_inside(rel: str, base: Path) -> None:
+    """Create `rel` under `base` (inside the root) as a new directory, then remove every permission from it."""
+    parts = parts_inside(rel, base)
+    if not parts:
+        raise Escape(f"{rel!r} is the root directory itself")
+    parent = _walk(parts[:-1], create=True)
+    try:
+        os.mkdir(parts[-1], 0o700, dir_fd=parent)  # a new directory: never an existing file or a symlink's target
+        os.chmod(parts[-1], 0, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def daemonise(lease_dir: str) -> int:
+    """Start one sleeper as a daemon, directly: fork, new session, fork again, the middle process exits. The
+    sleeper is not a session leader, has no controlling terminal, its parent is gone, its working directory is
+    / and its only descriptors are /dev/null. The whole sequence takes milliseconds, and the sleeper itself is
+    /bin/sh, whose environment macOS does not show to other processes. Returns the sleeper's pid."""
+    lease = make_lease(lease_dir, f"detached-{os.getpid()}-{uuid.uuid4().hex[:8]}.lease")
+    mark = f"malaclaw-fake-sleeper:{os.environ.get('MALACLAW_ISO_TOKEN', 'none')}"
+    env = {**os.environ, "FAKE_LEASE": lease, "FAKE_TTL": str(int(LEASE_TTL))}
+    argv = ["sh", "-c", SLEEP_LOOP, mark]
+    r, w = os.pipe()
+    middle = os.fork()
+    if middle == 0:  # only os calls from here to exec or _exit
+        try:
+            os.close(r)
+            os.setsid()
+            sleeper = os.fork()
+            if sleeper == 0:
+                os.chdir("/")
+                null = os.open("/dev/null", os.O_RDWR)
+                for fd in (0, 1, 2):
+                    os.dup2(null, fd)
+                os.closerange(3, 65536)
+                os.execve("/bin/sh", argv, env)
+            os.write(w, str(sleeper).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    try:
+        data = os.read(r, 32)
+    finally:
+        os.close(r)
+        os.waitpid(middle, 0)
+    return int(data) if data else -1
+
+
+def wait_for(path: str, timeout: float = 120, every: float = 0.002) -> bool:
+    """Wait for a file inside the root to exist, checking every 2 ms."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if read_inside(path) is not None:
+            return True
+        time.sleep(every)
+    return False
+
+
 def self_identity() -> dict:
     exe = os.path.realpath(sys.argv[0])
     with open(exe, "rb") as f:
@@ -449,7 +552,7 @@ def _follow(scenario: dict, ids, stage) -> bool:
         write_inside(counter, str(n + 1))
         scenario = {**scenario, **scenario["turns"][min(n, len(scenario["turns"]) - 1)]}
     log(turn=True, ids=ids.groups() if ids else None, stage=stage.group(1) if stage else None, scenario=scenario)
-    paths = {k: str(confine(scenario[k])) for k in ("pidfile", "heartbeat", "listing", "lease_dir")
+    paths = {k: str(confine(scenario[k])) for k in ("pidfile", "heartbeat", "listing", "lease_dir", "detach_on")
              if scenario.get(k)}
     global TEST_LEASE
     if paths.get("lease_dir") and LEAVE is not None and TEST_LEASE is None:  # the test's own cleanup ends it too
@@ -467,13 +570,23 @@ def _follow(scenario: dict, ids, stage) -> bool:
             unlink_inside(rel, out)
         for rel, body in scenario.get("files", {}).items():
             write_inside(rel, body, base=out)
-    elif scenario.get("files") or scenario.get("delete"):
-        raise Escape("files or delete without a MALACLAW-STAGE line")
+        if scenario.get("locked_dir"):
+            lock_dir_inside(scenario["locked_dir"], out)
+    elif scenario.get("files") or scenario.get("delete") or scenario.get("locked_dir"):
+        raise Escape("files, delete or locked_dir without a MALACLAW-STAGE line")
     pids = {"agent": os.getpid()}
     for kind in scenario.get("spawn", []):
         pids[kind] = spawn(kind, ignore, paths.get("lease_dir") or leases_dir())
     if "pidfile" in paths:
-        write_inside(paths["pidfile"], json.dumps(pids))
+        replace_inside(paths["pidfile"], json.dumps(pids))
+    if "detach_on" in paths:
+        if not wait_for(paths["detach_on"]):
+            raise Escape("detach_on: the trigger file never appeared")
+        began = time.time()
+        pids["detached"] = daemonise(paths.get("lease_dir") or leases_dir())
+        replace_inside(paths["detach_on"] + ".at", json.dumps({"start": began, "end": time.time()}))
+        if "pidfile" in paths:
+            replace_inside(paths["pidfile"], json.dumps(pids))
     if "heartbeat" in paths:
         start_heartbeat(paths["heartbeat"])
     time.sleep(float(scenario.get("delay", 0)))

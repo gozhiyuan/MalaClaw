@@ -658,6 +658,99 @@ def test_a_sleeper_leaves_once_its_lease_is_deleted(fake, monkeypatch):
     assert done == pid
 
 
+def test_a_locked_directory_is_created_inside_the_stage_with_no_permissions(fake):
+    mod, root, outside = fake
+    stage = root / "stage" / "out"
+    mod.lock_dir_inside("a/locked", stage)
+    locked = stage / "a" / "locked"
+    try:
+        assert locked.is_dir() and (locked.stat().st_mode & 0o777) == 0
+        if os.getuid() != 0:
+            with pytest.raises(PermissionError):
+                os.listdir(locked)
+        with pytest.raises(FileExistsError):  # never an existing directory, file or symlink
+            mod.lock_dir_inside("a/locked", stage)
+        for bad in ("../x", "/abs", ""):
+            with pytest.raises(mod.Escape):
+                mod.lock_dir_inside(bad, stage)
+        assert list(outside.iterdir()) == []
+    finally:
+        locked.chmod(0o700)
+
+
+def test_a_published_file_is_replaced_whole_and_never_partial(fake):
+    mod, root, outside = fake
+    target = root / "p" / "pids.json"
+    mod.replace_inside(str(target), '{"agent": 1}')
+    before = target.stat().st_ino
+    mod.replace_inside(str(target), '{"agent": 1, "detached": 2}')
+    assert target.read_text() == '{"agent": 1, "detached": 2}' and target.stat().st_ino != before  # a new file
+    assert [p.name for p in target.parent.iterdir()] == ["pids.json"]  # no temporary file left behind
+    (root / "p" / "link").symlink_to(outside / "x")
+    mod.replace_inside(str(root / "p" / "link"), "y")  # replaces the link itself, never writes through it
+    assert not (outside / "x").exists() and not (root / "p" / "link").is_symlink()
+    with pytest.raises(mod.Escape):
+        mod.replace_inside(str(outside / "z"), "x")
+
+
+def test_short_writes_are_continued_until_the_whole_buffer_is_written(fake, tmp_path):
+    mod, _root, _outside = fake
+    target = tmp_path / "out.bin"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        mod.write_all(fd, b'{"agent": 1, "detached": 2}', write=lambda f, b: os.write(f, bytes(b[:3])))
+    finally:
+        os.close(fd)
+    assert target.read_bytes() == b'{"agent": 1, "detached": 2}'
+    with pytest.raises(OSError):  # a write that makes no progress is an error, not a silent truncation
+        mod.write_all(0, b"x", write=lambda f, b: 0)
+
+
+def test_an_incomplete_write_leaves_the_old_record_in_place(fake, monkeypatch):
+    mod, root, _outside = fake
+    target = root / "p" / "pids.json"
+    mod.replace_inside(str(target), '{"agent": 1}')
+    real = mod.write_all
+
+    def partial(fd, data, write=os.write):  # part of the record reaches the file, then the write fails
+        os.write(fd, data[: len(data) // 2])
+        raise OSError("disk full")
+    monkeypatch.setattr(mod, "write_all", partial)
+    with pytest.raises(OSError):
+        mod.replace_inside(str(target), '{"agent": 1, "detached": 2}')
+    assert target.read_text() == '{"agent": 1}'  # never replaced by a truncated record
+    assert [p.name for p in target.parent.iterdir()] == ["pids.json"]  # the temporary file is removed
+    monkeypatch.setattr(mod, "write_all", real)
+    mod.replace_inside(str(target), '{"agent": 1, "detached": 2}')
+    assert json.loads(target.read_text()) == {"agent": 1, "detached": 2}
+
+
+def _ps(pid: int) -> list[str] | None:
+    out = subprocess.run(["ps", "-o", "ppid=,pgid=,tty=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return out.split() or None
+
+
+def test_a_daemonised_sleeper_is_detached_and_leaves_with_its_lease(fake, monkeypatch):
+    mod, root, _outside = fake
+    monkeypatch.setenv(ownership.TOKEN_VAR, TOKEN)
+    pid = mod.daemonise(str(root / ".leases"))
+    (lease,) = (root / ".leases").glob("detached-*.lease")
+    try:
+        time.sleep(0.5)
+        row = _ps(pid)
+        assert row is not None, "the sleeper is not running"
+        ppid, pgid, tty = row
+        assert ppid == "1" and tty in ("??", "?")  # its parent is gone and it has no controlling terminal
+        sid = os.getsid(pid)
+        assert sid != os.getsid(0) and sid != pid and int(pgid) != os.getpgid(0)  # a new session, not its leader
+    finally:
+        lease.unlink(missing_ok=True)  # no signal: it leaves once its lease is gone, whatever failed above
+    deadline = time.time() + 5
+    while time.time() < deadline and _ps(pid) is not None:
+        time.sleep(0.1)
+    assert _ps(pid) is None
+
+
 def test_the_fake_agent_writes_nothing_without_a_root(fake, monkeypatch):
     mod, root, _outside = fake
     monkeypatch.delenv("FAKE_ORCA_AGENT_ROOT")
@@ -1036,3 +1129,78 @@ def test_verify_refuses_a_runtime_of_another_orca_version(monkeypatch, tmp_path)
     (tmp_path / "runtime.json").write_text(json.dumps({"orca_version": "1.4.306"}))
     with pytest.raises(runtime.IsolationError, match="pinned to 1.4.308"):
         runtime.verify(tmp_path)
+
+
+# -- the proofs' own helpers: dispatch inventory pages and poll timing ---------------------------------
+
+import proofs  # noqa: E402
+
+RUN = "run_0000000000aa"
+
+
+def _page(workers=(), cursor=None, run=RUN, source="flag", **extra):
+    res = {"scope": {"source": source, "run": run}, "workers": list(workers), **extra}
+    if cursor is not None:
+        res["nextCursor"] = cursor
+    return {"ok": True, "result": res}
+
+
+def test_a_complete_run_page_is_accepted():
+    row = {"dispatchId": "ctx_1", "taskId": "task_1"}
+    seen = set()
+    assert proofs.inventory_page(0, _page([row], cursor="c1"), RUN, seen) == ([row], "c1")
+    paged = {"ok": True, "result": {"scope": {"source": "flag", "run": RUN}, "workers": [],
+                                    "page": {"nextCursor": "c2"}}}
+    assert proofs.inventory_page(0, paged, RUN, seen) == ([], "c2")
+    assert proofs.inventory_page(0, _page(), RUN, seen) == ([], None)
+
+
+@pytest.mark.parametrize("rc, data", [
+    (0, _page(run="run_0000000000bb")),                   # an empty page for another Run
+    (0, _page(source="all")),                             # not the explicit Run scope
+    (0, {"ok": True, "result": {"workers": []}}),         # no scope reported
+    (0, _page(cursor=False)),                             # a false cursor is not the end of the list
+    (0, _page(cursor="")),
+    (0, _page(cursor=0)),
+    (0, _page([{"dispatchId": "ctx_1"}])),                # a row without a Task id
+    (0, {"ok": True, "result": {"scope": {"source": "flag", "run": RUN}}}),  # no workers list
+    (1, _page()),                                          # the call failed
+])
+def test_a_wrongly_scoped_or_malformed_page_never_reads_as_zero_dispatches(rc, data):
+    with pytest.raises(AssertionError):
+        proofs.inventory_page(rc, data, RUN, set())
+
+
+def test_a_repeated_cursor_fails():
+    seen = set()
+    proofs.inventory_page(0, _page(cursor="c1"), RUN, seen)
+    with pytest.raises(AssertionError):
+        proofs.inventory_page(0, _page(cursor="c1"), RUN, seen)
+
+
+def _reads(rows):
+    it = iter(rows)
+    last = [None]
+
+    def read():
+        last[0] = next(it, last[0])
+        return last[0]
+    return read
+
+
+def test_the_poll_that_satisfied_the_wait_is_the_one_judged_even_if_the_watcher_advances():
+    """The event ran from 10.5 to 10.6, between poll 7 (began 10.0) and poll 8 (began 11.0). Poll 9 lands right
+    after the read that saw poll 8: reading the row again would see poll 9 and misjudge a valid bracket."""
+    p7, p8, p9 = ({"polls": n, "last_poll_at": t} for n, t in ((7, 10.0), (8, 11.0), (9, 12.0)))
+    read = _reads([p7, p7, p8, p9, p9])
+    got = proofs.wait_poll(read, 7, timeout=1, every=0)
+    assert got == p8 and read() == p9  # the watcher moved on; the kept row did not
+    assert proofs.bracket(p7, got, 10.5, 10.6) == "between"
+
+
+def test_a_next_poll_overwritten_before_any_read_is_inconclusive_and_one_inside_the_event_is_not_between():
+    p7, p8, p9 = ({"polls": n, "last_poll_at": t} for n, t in ((7, 10.0), (8, 11.0), (9, 12.0)))
+    assert proofs.bracket(p7, p9, 10.5, 10.6) == "inconclusive"  # poll 8's start time was never read
+    assert proofs.bracket(p7, p8, 10.5, 11.5) == "inside"        # poll 8 began while the event ran
+    assert proofs.bracket(p7, p8, 9.5, 9.6) == "inside"          # the event began before poll 7
+    assert proofs.wait_poll(_reads([p7]), 7, timeout=0.05, every=0.01) is None
