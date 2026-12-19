@@ -19,7 +19,8 @@ State lives in the JSON file named by FAKE_ORCA_STATE; every call is appended to
   Each dispatch gets a terminal handle (term_<seq>), named in the start reply and in worker-show --full, and a
   synthetic agentPid that only the fake process table (fakes/fake_scan.py) uses; Orca itself reports no pid.
   terminal: ok | none (no receipt names one) | conflict (worker-show names another) | structured (receipts carry
-    a list or an object where the handle belongs);  no_pid: no agent process.
+    a list or an object where the handle belongs);  terminal_container: terminal | terminalResource
+    (worker-show carries a list where that object belongs, the other fields stay valid);  no_pid: no agent process.
   full_request_id: false hides requestId from worker-show --full;  detail: {field: value} overrides fields of
   worker-show --full's dispatch;  scope_run: force scope.run;  drop_task_id: worker-list rows lack taskId.
   stop_reply: replaces the worker-stop reply (e.g. {} or another dispatch);  brief: ok | missing_marker | error
@@ -81,6 +82,11 @@ def _terminal_of(d, script, where):
     if mode == "structured":  # a malformed receipt: a structured value where a handle string belongs
         return [d["terminal"]] if where == "start" else {"handle": d["terminal"]}
     return d["terminal"]
+
+
+def _malformed_container(script) -> str | None:
+    """`terminal_container`: which worker-show container is replaced by a list (the others stay valid)."""
+    return script.get("terminal_container")
 
 
 def _run_worker(state, d, script):
@@ -206,6 +212,8 @@ def main(argv: list[str]) -> int:
                 worker["agentTerminalHandle"] = term
                 full["terminal"] = {"handle": term}
                 full["terminalResource"] = {"terminalHandle": term}
+            if _malformed_container(script):
+                full[_malformed_container(script)] = [term]
             return _ok(full)
         return _ok({**_concise(d), "lastFailure": d.get("lastFailure")})
     if cmd == "brief":

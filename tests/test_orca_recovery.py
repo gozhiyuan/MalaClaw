@@ -741,3 +741,37 @@ def test_terminal_receipts_are_checked_before_they_are_compared(value):
     assert handle is None and why == "the receipts name a terminal that is not a handle"
     handle, why = orca_backend._terminal({"terminal": {"handle": "term_1"}}, value)
     assert handle is None and why == "the receipts name a terminal that is not a handle"
+
+
+@pytest.mark.parametrize("container", ["terminal", "terminalResource"])
+@pytest.mark.parametrize("path", ["start", "lost_reply"])
+def test_a_malformed_receipt_container_is_a_gap_even_when_other_fields_name_a_valid_handle(env, path, container):
+    env.script(terminal_container=container, **({"start": "drop"} if path == "lost_reply" else {}))
+    res = env.start()
+    if path == "lost_reply":
+        assert res["result"] == "uncertain"
+        assert env.collect(res["run"]) == {"result": "running"}
+    assert env.attempt(res["run"])["phase"] == "running"
+    with env.store.read() as c:
+        gaps = sweep.gaps(c, res["attempt"])
+    assert any("not a handle" in g for g in gaps), gaps
+    fake_orca.report(env.state_path, env.handle(res["run"])["dispatch_id"], files={"bundle/s.txt": "final"})
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    assert rows(env, res["run"]) == []
+
+
+@pytest.mark.parametrize("full", [
+    {"terminal": ["term_1"], "terminalResource": {"terminalHandle": "term_1"}},
+    {"terminal": "term_1", "worker": {"agentTerminalHandle": "term_1"}},
+    {"terminal": {"handle": "term_1"}, "terminalResource": "term_1"},
+    {"terminal": {"handle": "term_1"}, "worker": ["term_1"]},
+    ["not", "an", "object"],
+])
+def test_a_present_container_that_is_not_an_object_is_malformed_not_absent(full):
+    assert orca_backend._terminal(full, "term_1") == (None, "the receipts name a terminal that is not a handle")
+
+
+def test_absent_containers_are_absent_not_malformed():
+    assert orca_backend._terminal({"terminal": {"handle": "term_1"}}, "term_1") == ("term_1", None)
+    assert orca_backend._terminal({"terminal": None, "worker": {}}, "term_1") == ("term_1", None)

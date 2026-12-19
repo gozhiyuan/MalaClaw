@@ -210,12 +210,25 @@ TERMINAL_PATHS = ("terminal.handle", "terminalResource.terminalHandle", "worker.
 
 def _terminal(full, reply=None) -> tuple[str | None, str | None]:
     """(handle, None), or (None, why) unless every receipt that names a terminal names the same well-formed
-    handle. Each value is checked before any comparison, so a malformed receipt (a list, an object, a number)
-    is evidence of a gap, never an error."""
-    values = [v for v in (_get(full, p) for p in TERMINAL_PATHS) if v is not None]
+    handle. Each value is checked before any comparison, and a container on the way to one (`terminal`,
+    `terminalResource`, `worker`) that is present but not an object is malformed too, never read as absent, so a
+    malformed receipt anywhere is evidence of a gap, never an error and never outvoted by another field."""
+    values, malformed = [], not isinstance(full, dict)
+    for path in TERMINAL_PATHS:
+        cur = full
+        for part in path.split("."):
+            if cur is None:
+                break
+            if not isinstance(cur, dict):  # present, but not the object the path needs: malformed, not absent
+                malformed = True
+                cur = None
+                break
+            cur = cur.get(part)
+        if cur is not None:
+            values.append(cur)
     if reply is not None:
         values.append(reply)
-    if any(not isinstance(v, str) or not sweep.HANDLE_RE.fullmatch(v) for v in values):
+    if malformed or any(not isinstance(v, str) or not sweep.HANDLE_RE.fullmatch(v) for v in values):
         return None, "the receipts name a terminal that is not a handle"
     seen = set(values)
     if len(seen) != 1:

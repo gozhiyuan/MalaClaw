@@ -101,7 +101,8 @@ read or write anywhere that user can, including the attempt folder, the store an
   receipts (the `worker-start` reply and `worker-show --full`) name the dispatch's terminal handle. The agent
   root is the process whose marker equals that handle; every receipt must name the same handle, and a handle
   an earlier attempt used is a gap (one terminal per attempt, never reused), as is a receipt whose terminal
-  field is not a handle string. The marker proves the root only:
+  field is not a handle string or sits in a container that is present but not an object (never read as
+  absent, so another field's valid handle cannot outvote it). The marker proves the root only:
   macOS withholds the environment of platform binaries (`/bin/sh`, `/bin/zsh`, `/bin/sleep`) from other
   processes, so descendants are linked by the parent chain while attached, by the root's controlling terminal
   (a process on it that started after the attempt began, even once reparented), and by the process groups and
