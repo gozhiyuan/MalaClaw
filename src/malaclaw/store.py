@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS usage(attempt_id TEXT NOT NULL REFERENCES attempts(id
   value INTEGER NOT NULL, known INTEGER NOT NULL, PRIMARY KEY(attempt_id, kind));
 CREATE TABLE IF NOT EXISTS artifacts(sha256 TEXT NOT NULL, run_id TEXT NOT NULL, attempt_id TEXT,
   kind TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(sha256, run_id, kind));
+CREATE TABLE IF NOT EXISTS artifact_provenance(sha256 TEXT NOT NULL, run_id TEXT NOT NULL, kind TEXT NOT NULL,
+  attempt_id TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(sha256, run_id, kind, attempt_id));
 CREATE INDEX IF NOT EXISTS runs_reuse ON runs(job_type, input_hash, spec_hash, exec_status);
 CREATE TABLE IF NOT EXISTS start_records(attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
   request_id TEXT NOT NULL UNIQUE, argv_json TEXT NOT NULL, argv_sha256 TEXT NOT NULL,

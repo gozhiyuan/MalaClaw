@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from fakes import fake_orca
-from fakes.fake_scan import OrcaStateScanner
+from fakes.fake_scan import OrcaStateScanner, lstart, proc
 from malaclaw import artifacts, procs, quarantine, staging, sweep
 from malaclaw.backends import orca as orca_backend
 from malaclaw.backends.orca import OrcaBackend
@@ -259,6 +259,54 @@ def test_a_gap_between_the_final_rows_and_the_disposition_commits_neither(env, m
     assert nxt["result"] == "running" and seeds == [None]
 
 
+@pytest.mark.parametrize("still_alive", [True, False])
+def test_a_survivor_a_late_poll_records_without_a_gap_refuses_the_commit(env, monkeypatch, still_alive):
+    """After the clean inventory, while validation runs, the watcher sees a new process in the agent's recorded
+    session and records it as owned. That poll adds no gap. The commit must still refuse: the fresh inventory
+    before it sees the survivor alive, or the owned state no longer matches what the clean inventory saw."""
+    res = env.start()
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    real = orca_backend.accept
+    stage = Path(env.handle(res["run"])["stage"])
+
+    def survivor_appears_during_validation(*a, **kw):
+        with env.store.read() as c:
+            sid = sweep.Record.load(c, res["attempt"]).root["sids"][0]
+        env.scanner.procs[7301] = proc(7301, 1, start=lstart(time.time() + 1), sid=sid, pgid=7301)
+        assert sweep.poll(env.store, res["attempt"], env.scanner, stage) == []  # owned, and no gap
+        if not still_alive:
+            del env.scanner.procs[7301]  # gone again before the commit
+        return real(*a, **kw)
+
+    monkeypatch.setattr(orca_backend, "accept", survivor_appears_during_validation)
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined", out
+    assert out["class"] == ("known_survivor" if still_alive else "observation_gap"), out
+    assert rows(env, res["run"]) == [] and env.store.get_run(res["run"])["artifact_status"] == "none"
+    assert env.attempt(res["run"])["phase"] == "quarantined"
+    with env.store.read() as c:
+        assert orca_backend.live_attempts(c) == 1  # the slot stays held
+
+
+def test_an_end_without_output_is_bound_to_the_clean_inventory_too(env, monkeypatch):
+    res = env.start()
+    fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
+    stage = Path(env.handle(res["run"])["stage"])
+
+    def unsafe_after_a_survivor_was_recorded(self, h, spec):
+        with env.store.read() as c:
+            sid = sweep.Record.load(c, h.attempt_id).root["sids"][0]
+        env.scanner.procs[7302] = proc(7302, 1, start=lstart(time.time() + 1), sid=sid, pgid=7302)
+        sweep.poll(env.store, h.attempt_id, env.scanner, stage)
+        del env.scanner.procs[7302]
+        raise artifacts.UnsafeArtifact("a symlink in out/")
+
+    monkeypatch.setattr(OrcaBackend, "_stage_copy", unsafe_after_a_survivor_was_recorded)
+    out = env.collect(res["run"])
+    assert out["result"] == "quarantined" and out["class"] == "observation_gap", out
+    assert env.attempt(res["run"])["phase"] == "quarantined"
+
+
 def test_a_watcher_poll_after_the_final_commit_never_reopens_the_ended_attempt(env):
     res = env.start()
     fake_orca.report(env.state_path, res["dispatch"], files={"bundle/s.txt": "final"})
@@ -279,22 +327,40 @@ def test_a_watcher_poll_after_the_final_commit_never_reopens_the_ended_attempt(e
 
 
 def test_artifacts_of_an_attempt_that_was_ever_quarantined_are_never_a_seed_or_reused(env, tmp_path):
-    """Rows an earlier version left for a quarantined attempt stay listed, but are never eligible."""
+    """A row an earlier version left for a quarantined attempt stays listed but is never eligible. A clean retry
+    that publishes the identical bytes records its own publication, so the blob is eligible through the retry,
+    while the quarantined attempt's publication still never counts."""
     res = env.start()
     a = env.attempt(res["run"])
     src = tmp_path / "left"
     (src / "bundle").mkdir(parents=True)
-    (src / "bundle" / "s.txt").write_text("from a quarantined attempt")
-    sha = artifacts.publish(env.store, env.home, res["run"], a["id"], src, "partial", fence=a["fence"])
-    assert artifacts.latest(env.store, res["run"], ("partial",)) == sha
+    (src / "bundle" / "s.txt").write_text("final")
+    sha = artifacts.publish(env.store, env.home, res["run"], a["id"], src, "complete", fence=a["fence"])
     with env.store.tx() as c:
+        c.execute("DELETE FROM artifact_provenance")  # as recorded by an earlier version: the row only
         quarantine.put(env.store, c, a["id"], "known_survivor", ["survivor: pid 7001 (process_group)"], {})
         c.execute("UPDATE quarantines SET cleared_at=? WHERE attempt_id=?", (time.time(), a["id"]))  # settled
         c.execute("UPDATE attempts SET phase='ended' WHERE id=?", (a["id"],))
+        env.store.set_run(c, res["run"], exec_status="interrupted", reason="quarantine_settled",
+                          artifact_status="none")
+    fake_orca.update(env.state_path, lambda s: s["dispatches"][-1].update(liveness="exited"))
     assert artifacts.latest(env.store, res["run"], ("partial", "rejected", "complete")) is None
-    assert rows(env, res["run"]) == [{"kind": "partial", "attempt_id": a["id"]}]  # still listed
     status = __import__("malaclaw.jobs", fromlist=["status"]).status(env.store, env.home, res["run"])
-    assert [x["from_quarantined"] for x in status["artifacts"]] == [True]
+    assert [(x["eligible"], x["from_quarantined"]) for x in status["artifacts"]] == [(False, True)]
+
+    retry = env.resume(res["run"])  # a clean retry, which produces the identical bytes
+    assert retry["result"] == "running"
+    fake_orca.report(env.state_path, retry["dispatch"], files={"bundle/s.txt": "final"})
+    assert env.collect(res["run"])["result"] == "completed"
+    assert env.store.get_run(res["run"])["artifact_status"] == "complete"
+    assert artifacts.latest(env.store, res["run"], ("complete",)) == sha  # eligible through the retry
+    with env.store.read() as c:
+        listed = {x["kind"]: x for x in artifacts.listing(c, res["run"])}
+        prov = [dict(r) for r in c.execute("SELECT attempt_id FROM artifact_provenance WHERE sha256=? AND "
+                                           "kind='complete'", (sha,))]
+    assert listed["complete"]["attempt_id"] == a["id"]  # the stored row still names its first publisher
+    assert listed["complete"]["eligible"] and listed["complete"]["published_by"] == [a["id"], retry["attempt"]]
+    assert prov == [{"attempt_id": retry["attempt"]}]  # the quarantined publication is not credited to the retry
 
 
 # -- cancel against a concurrent adoption ---------------------------------------------------------------------------
@@ -521,3 +587,77 @@ def test_a_base_revision_database_opens_and_its_starting_attempt_is_recovered(tm
     assert out["result"] == "quarantined" and any("missing_start_record" in r for r in out["reasons"]), out
     with store.read() as c:
         assert orca_backend.live_attempts(c) == 1  # it holds the slot until settled
+
+
+# -- the pre-reply buffer is kept only until the attempt is linked, quarantined or ended ------------------------------
+
+def unrelated_process(env, pid=7401):
+    """Another process of the same user that starts while worker-start is in flight."""
+    env.scanner.procs[pid] = proc(pid, 1, start=lstart(time.time() + 1), tty="", sid=pid, pgid=pid)
+    env.scanner.markers[pid] = sweep.MarkerRead(True, "term_someone_else")
+
+
+def root_json(env, attempt):
+    with env.store.read() as c:
+        return json.loads(c.execute("SELECT root_json FROM observations WHERE attempt_id=?",
+                                    (attempt,)).fetchone()[0])
+
+
+@pytest.mark.parametrize("ending", ["refused", "quarantined"])
+def test_a_start_that_never_attaches_keeps_nothing_of_unrelated_processes(env, ending):
+    unrelated_process(env)
+    if ending == "refused":
+        env.script(start="refuse", refuse_code="task_not_startable")
+    else:
+        env.script(start="drop")
+    res = env.start()
+    if ending == "quarantined":
+        assert res["result"] == "uncertain"
+        assert "7401|" in json.dumps(root_json(env, res["attempt"])["pending"])  # buffered while in flight
+        env.script(hide_from=len(env.state()["dispatches"]) - 1)  # reconciliation finds no dispatch
+        assert env.collect(res["run"])["result"] == "quarantined"
+    a = env.attempt(res["run"])
+    assert a["phase"] == ("ended" if ending == "refused" else "quarantined"), a["phase"]
+    root = root_json(env, res["attempt"])
+    assert "pending" not in root and "7401" not in json.dumps(root)
+
+
+def test_an_attached_attempt_keeps_only_what_links_to_its_root(env):
+    unrelated_process(env)
+    res = env.start()
+    root = root_json(env, res["attempt"])
+    assert root["roots"] and "pending" not in root and "7401" not in json.dumps(root)
+
+
+def test_collection_between_adoption_and_attachment_sees_an_attached_observation(env, monkeypatch):
+    """Running and the attachment of the terminal handle are one transition: a collect that runs while the
+    adoption is fetching the terminal receipt sees the attempt still unconfirmed, never running and unattached."""
+    env.script(start="drop")
+    res = env.start()
+    assert res["result"] == "uncertain"
+    real = OrcaBackend._receipt_terminal
+    seen = []
+
+    def collect_meanwhile(self, h, reply):
+        seen.append(env.attempt(res["run"])["phase"])
+        seen.append(env.collect(res["run"])["result"])  # a second collect, while the adoption is in flight
+        return real(self, h, reply)
+
+    monkeypatch.setattr(OrcaBackend, "_receipt_terminal", collect_meanwhile)
+    assert env.collect(res["run"]) == {"result": "running"}
+    assert seen == ["uncertain", "locked"], seen  # unconfirmed, and the recovery claim keeps the reader out
+    root = root_json(env, res["attempt"])
+    assert root["dispatch"] and root["terminal"] and root["roots"]
+    with env.store.read() as c:
+        assert sweep.gaps(c, res["attempt"]) == []
+    assert env.attempt(res["run"])["phase"] == "running"
+
+
+def test_a_late_attachment_never_changes_a_closed_observation(env):
+    env.script(start="drop")
+    res = env.start()
+    with env.store.tx() as c:
+        quarantine.put(env.store, c, res["attempt"], "observation_gap", ["concurrent: quarantined meanwhile"], {})
+        before = sweep.version(c, res["attempt"])
+        sweep.attach_in(c, res["attempt"], "ctx_late", "term_late", time.time(), 1.0)
+        assert sweep.version(c, res["attempt"]) == before

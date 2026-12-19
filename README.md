@@ -74,7 +74,8 @@ read or write anywhere that user can, including the attempt folder, the store an
   existing folder is refused, never reused). The Task's brief names that folder and carries the attempt and
   request ids. A retry gets a new Task and a new folder seeded from the newest verified snapshot in the store;
   an earlier attempt's folder is never collected, moved or reused, and an artifact of an attempt that was ever
-  quarantined (settled or not) is never a seed or reused. Folder permissions prevent accidents, not a
+  quarantined (settled or not) is never a seed or reused. Each attempt's publication is recorded on its own, even
+  of bytes already stored, so a clean retry that produces identical output makes it eligible through the retry. Folder permissions prevent accidents, not a
   writer running as the same user.
 - Write-ahead start record. Before `worker-start`, one transaction records the request id (a UUIDv4), the exact
   argv and its SHA-256, the runtime identity (resolved `orca` executable and its SHA-256, and the profile), the
@@ -109,7 +110,10 @@ read or write anywhere that user can, including the attempt folder, the store an
   inode of everything in the folder. Until the reply names the terminal handle, polls keep this user's
   processes that started after the send, each with every parent, process group and session seen and the digest
   (never the value) of its marker; once the handle is known, the root and its descendants among them are
-  linked. The first poll is measured from the recorded send: one more than twice the interval later is a gap,
+  linked; a marker that could not be read yet is read again, and the buffer is kept until the root is linked.
+  Whatever it still holds about unrelated processes is dropped when the attempt is quarantined or ends. The
+  dispatch is adopted (`running`) and its handle attached in one transaction, and nothing is attached to an
+  observation once it is closed. The first poll is measured from the recorded send: one more than twice the interval later is a gap,
   as is an attempt (recorded by an earlier version) that is first observed only when it is adopted. A watcher
   keeps polling while a start reply is lost, so a later reconciliation inherits that coverage.
 - Environments hold credentials. They are read in memory only to extract the marker (`KERN_PROCARGS2` on
@@ -124,9 +128,12 @@ read or write anywhere that user can, including the attempt folder, the store an
   count. Memory mappings count. After `worker_done`, Orca keeps the agent until it releases the terminal on its
   own (about two minutes); until Orca shows it exited, `collect` answers `awaiting_exit`. After a confirmed
   stop, the processes Orca closed get up to 10 seconds to exit before the inventory decides. The validation
-  reports, the output and the attempt's end are committed in one transaction, which checks that the observation
-  has recorded no gap since the clean inventory both before the rows and after them; a gap refuses the whole
-  commit and quarantines the attempt, so no output of it is visible. A poll never records anything on an attempt
+  reports, the output and the attempt's end are committed in one transaction, bound to the clean inventory:
+  just before it, after validation, a fresh complete inventory must be clean, and the transaction checks, before
+  the rows and after them, that the observation has no gap and owns exactly what the clean inventory saw (a
+  process newly seen under a recorded terminal, group or session changes that even without a gap). Anything else
+  refuses the whole commit and quarantines the attempt, so no output of it is visible. An end without output is
+  bound the same way. A poll never records anything on an attempt
   that has ended or is quarantined (it checks in its own transaction).
 - Quarantine. An attempt-owned process still alive, or any handle into the folder, is a **known survivor**.
   Anything unknown is an **observation gap**: no terminal handle, a reused one, or no process carrying its

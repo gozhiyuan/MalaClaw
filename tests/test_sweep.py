@@ -683,3 +683,42 @@ def test_a_full_buffer_is_a_gap_a_later_scan_cannot_answer(store, folder, monkey
     gaps = sweep.poll(store, att, scanner, folder, Clock(BEGAN + 1))
     full = [g for g in gaps if g.startswith("buffer_overflow")]
     assert full and not full[0].startswith(quarantine.RESCAN_RESOLVES)
+
+
+@pytest.mark.parametrize("readable_from", ["before_attach", "after_attach"])
+def test_a_root_marker_read_late_still_links_a_child_the_buffer_saw(store, folder, readable_from):
+    """The agent's environment cannot be read at first (it is still starting). Its child calls setsid and is
+    reparented to init. The buffer keeps the child's parent until the root's marker is read, before or after the
+    handle is attached, and then links the child."""
+    att = prepared(store)
+    scanner = agent_scanner()
+    scanner.markers[AGENT] = sweep.UNREADABLE
+    scanner.procs[4200] = proc(4200, AGENT, tty="", sid=4200, pgid=4200)
+    assert sweep.poll(store, att, scanner, folder, Clock(BEGAN + 1)) == []
+    scanner.procs[4200] = proc(4200, 1, tty="", sid=4200, pgid=4200)  # reparented, its parent unknown now
+    if readable_from == "before_attach":
+        scanner.markers[AGENT] = MarkerRead(True, TERM)
+        sweep.poll(store, att, scanner, folder, Clock(BEGAN + 2))
+    sweep.attach(store, att, "ctx_1", TERM, BEGAN, 5.0)
+    with store.read() as c:
+        rec = sweep.Record.load(c, att)
+    if readable_from == "after_attach":
+        assert not rec.root["roots"] and "pending" in rec.root  # kept: no root yet
+        scanner.markers[AGENT] = MarkerRead(True, TERM)
+    gaps = sweep.poll(store, att, scanner, folder, Clock(BEGAN + 3))
+    with store.read() as c:
+        rec = sweep.Record.load(c, att)
+    assert gaps == [] and rec.root["roots"] == {str(AGENT): START}
+    assert "4200" in rec.tracked and 4200 in rec.root["sids"] and "pending" not in rec.root
+
+
+def test_closing_an_unattached_observation_drops_the_buffer(store, folder):
+    att = prepared(store)
+    scanner = agent_scanner()
+    scanner.procs[4500] = proc(4500, 1, tty="", sid=4500, pgid=4500)
+    sweep.poll(store, att, scanner, folder, Clock(BEGAN + 1))
+    with store.tx() as c:
+        assert "pending" in sweep.Record.load(c, att).root
+        sweep.close_in(c, att)
+        root = sweep.Record.load(c, att).root
+    assert "pending" not in root and "4500" not in str(root)

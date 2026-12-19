@@ -425,11 +425,7 @@ def status(store: Store, home: Home, run_id: str) -> dict:
             diagnostics = json.loads((Path(a["workdir"]) / DIAGNOSTICS).read_text())
             break
     with store.read() as c:
-        arts = [dict(r) for r in c.execute(
-            "SELECT sha256, kind, attempt_id, created_at, attempt_id IN (SELECT attempt_id FROM quarantines) "
-            "AS from_quarantined FROM artifacts WHERE run_id=? ORDER BY created_at", (run_id,))]
-        for r in arts:
-            r["from_quarantined"] = bool(r["from_quarantined"])
+        arts = artifacts.listing(c, run_id)
     extra = {"containment": "unverified"} if any(a["backend"] == "orca" for a in atts) else {}
     return {
         **extra,

@@ -55,6 +55,7 @@ def put(store, c, attempt_id: str, cls: str, reasons: list[str], evidence: dict)
               (attempt_id, a["run_id"], cls, json.dumps(reasons), json.dumps(evidence, sort_keys=True), digest,
                old["created_at"] if old is not None else time.time()))
     store.set_attempt(c, attempt_id, phase=QUARANTINED, reason=f"quarantined_{cls}", outcome=QUARANTINED)
+    sweep.close_in(c, attempt_id)
     r = c.execute("SELECT current_fence FROM runs WHERE id=?", (a["run_id"],)).fetchone()
     if a["fence"] == r["current_fence"]:
         store.set_run(c, a["run_id"], exec_status="blocked", reason="quarantined", next_action=(

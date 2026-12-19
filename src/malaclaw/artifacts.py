@@ -87,25 +87,29 @@ def _make_readonly(root: Path) -> None:
 
 
 def publish(store: Store, home: Home, run_id: str, attempt_id: str | None, src_dir: Path, kind: str,
-            fence: int | None = None, check=None, finalize=None) -> str:
+            fence: int | None = None, check=None, finalize=None, precommit=None) -> str:
     """Stage, then rename into the store and record the row in one transaction, only while the attempt is the
-    run's current, live attempt and is not quarantined. See publish_set for `check` and `finalize`."""
+    run's current, live attempt and is not quarantined. See publish_set for the hooks."""
     return publish_set(store, home, run_id, attempt_id, [(src_dir, kind)], fence=fence, check=check,
-                       finalize=finalize)[0]
+                       finalize=finalize, precommit=precommit)[0]
 
 
 def publish_set(store: Store, home: Home, run_id: str, attempt_id: str | None, items: list[tuple[Path, str]],
-                fence: int | None = None, check=None, finalize=None) -> list[str]:
+                fence: int | None = None, check=None, finalize=None, precommit=None) -> list[str]:
     """Publish several folders as one unit: every row, and the attempt's final disposition, commit in one
-    transaction or none of them do. `check(conn)` runs first in that transaction and refuses by raising
-    StaleFence; `finalize(conn)` runs last, after every row is written, and may refuse the same way. A refused
-    publish records nothing (a folder already renamed into the store stays unreferenced until scan_orphans)."""
+    transaction or none of them do. `precommit()` runs after staging and just before that transaction (for work
+    that cannot hold the write lock, such as a fresh scan) and refuses by raising StaleFence. `check(conn)` runs
+    first in the transaction and `finalize(conn)` last, after every row is written; either may refuse the same
+    way. A refused publish records nothing (a folder already renamed into the store stays unreferenced until
+    scan_orphans)."""
     staged: list[tuple[str, Path, str]] = []
     try:
         for src_dir, kind in items:
             sha, tmp = stage(home, src_dir)
             staged.append((sha, tmp, kind))
             _make_readonly(tmp)
+        if precommit is not None:
+            precommit()
         with store.tx() as c:
             if attempt_id is not None:
                 a = c.execute("SELECT fence, phase FROM attempts WHERE id=?", (attempt_id,)).fetchone()
@@ -126,8 +130,11 @@ def publish_set(store: Store, home: Home, run_id: str, attempt_id: str | None, i
                 except OSError:
                     if not target.exists():
                         raise
-                c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",
-                          (sha, run_id, attempt_id, kind, time.time()))
+                now = time.time()
+                c.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)", (sha, run_id, attempt_id, kind, now))
+                if attempt_id is not None:  # every attempt's publication is recorded, even of identical bytes
+                    c.execute("INSERT OR IGNORE INTO artifact_provenance VALUES(?,?,?,?,?)",
+                              (sha, run_id, kind, attempt_id, now))
                 if kind == "complete":
                     store.set_run(c, run_id, artifact_status="complete")
                 elif kind == "partial":
@@ -157,17 +164,41 @@ def verify(home: Home, sha: str) -> bool:
         return False
 
 
-# An artifact from an attempt that was ever quarantined (settled or not) is never eligible for reuse or as a seed.
-ELIGIBLE = "(attempt_id IS NULL OR attempt_id NOT IN (SELECT attempt_id FROM quarantines))"
+# Eligibility for reuse or as a seed. An `artifacts` row is one stored blob per (sha256, run, kind); every attempt
+# that published it has its own `artifact_provenance` row. A publication by an attempt that was ever quarantined
+# (settled or not) never counts; the blob is eligible when it is an input, or when some publication of it does count
+# (the row's first publisher, for rows recorded before provenance existed, or any provenance row).
+CLEAN = "NOT IN (SELECT attempt_id FROM quarantines)"
+ELIGIBLE = (f"(attempt_id IS NULL OR attempt_id {CLEAN} OR EXISTS (SELECT 1 FROM artifact_provenance p WHERE "
+            "p.sha256=artifacts.sha256 AND p.run_id=artifacts.run_id AND p.kind=artifacts.kind AND "
+            f"p.attempt_id {CLEAN}))")
 
 
 def latest(store: Store, run_id: str, kinds: tuple[str, ...]) -> str | None:
-    """The newest eligible artifact of one of `kinds` for the run (see ELIGIBLE)."""
-    q = f"SELECT sha256 FROM artifacts WHERE run_id=? AND kind IN ({','.join('?' * len(kinds))}) " \
-        f"AND {ELIGIBLE} ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    """The blob of one of `kinds` most recently published for the run by a publication that counts (see
+    ELIGIBLE)."""
+    marks = ",".join("?" * len(kinds))
+    q = ("SELECT sha256 FROM (SELECT sha256, kind, attempt_id, created_at FROM artifacts WHERE run_id=? UNION ALL "
+         "SELECT sha256, kind, attempt_id, created_at FROM artifact_provenance WHERE run_id=?) "
+         f"WHERE kind IN ({marks}) AND (attempt_id IS NULL OR attempt_id {CLEAN}) ORDER BY created_at DESC LIMIT 1")
     with store.read() as c:
-        r = c.execute(q, (run_id, *kinds)).fetchone()
+        r = c.execute(q, (run_id, run_id, *kinds)).fetchone()
     return r["sha256"] if r else None
+
+
+def listing(c, run_id: str) -> list[dict]:
+    """Every stored blob of the run with the attempts that published it and whether it is eligible."""
+    rows = [dict(r) for r in c.execute(
+        f"SELECT sha256, kind, attempt_id, created_at, {ELIGIBLE} AS eligible FROM artifacts WHERE run_id=? "
+        "ORDER BY created_at", (run_id,))]
+    for r in rows:
+        r["eligible"] = bool(r["eligible"])
+        r["from_quarantined"] = not r["eligible"]
+        by = [p["attempt_id"] for p in c.execute(
+            "SELECT attempt_id FROM artifact_provenance WHERE sha256=? AND run_id=? AND kind=? ORDER BY created_at",
+            (r["sha256"], run_id, r["kind"]))]
+        r["published_by"] = ([r["attempt_id"]] if r["attempt_id"] and r["attempt_id"] not in by else []) + by
+    return rows
 
 
 def scan_orphans(store: Store, home: Home) -> dict:

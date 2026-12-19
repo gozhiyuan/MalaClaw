@@ -225,12 +225,16 @@ def _sha(data: str) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+CHANGED = "observation_changed: the observation owns a process its clean inventory did not see"
+
+
 class OrcaBackend:
     id = "orca"
 
     def __init__(self, store: Store, home: Home, cli: OrcaCLI | None = None, scanner: sweep.Scanner | None = None):
         self.store, self.home, self.cli = store, home, cli or OrcaCLI()
         self.scanner = scanner
+        self._bound: dict[str, str] = {}  # attempt -> owned_state at its clean end-of-attempt inventory
 
     def _scanner(self) -> sweep.Scanner:
         if self.scanner is None:
@@ -391,13 +395,15 @@ class OrcaBackend:
                 observed: int | None = None) -> bool:
         """End an attempt; the run follows only if the attempt is still current. With `expect`, only from one of
         those phases (a compare-and-transition in the same transaction). With `observed`, only while the
-        attempt's observation still has that many gaps; a gap recorded since then quarantines it instead."""
+        attempt's observation still has that many gaps and still owns exactly what its clean inventory saw; a gap
+        or a newly owned process recorded since then quarantines it instead."""
         with self.store.tx() as c:
             if observed is not None:
                 a = c.execute("SELECT phase FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
                 gaps = sweep.gaps(c, h.attempt_id)
-                if a["phase"] not in ("ended", QUARANTINED) and len(gaps) != observed:
-                    self._put_quarantine(c, h, GAP, gaps)
+                moved = sweep.owned_state(c, h.attempt_id) != self._bound.get(h.attempt_id)
+                if a["phase"] not in ("ended", QUARANTINED) and (len(gaps) != observed or moved):
+                    self._put_quarantine(c, h, GAP, gaps + ([CHANGED] if moved and not gaps else []))
                     return False
             return self._end_in(c, h, outcome, run_status, dispatched=dispatched, bump_fence=bump_fence,
                                 expect=expect)
@@ -416,6 +422,7 @@ class OrcaBackend:
         self.store.set_attempt(c, h.attempt_id, phase="ended", outcome=outcome, reason=reason,
                                backend_handle=h.to_json(), ended_at=time.time(),
                                dispatch="dispatched" if dispatched else "known_not_dispatched")
+        sweep.close_in(c, h.attempt_id)
         r = c.execute("SELECT current_fence FROM runs WHERE id=?", (h.run_id,)).fetchone()
         if a["fence"] == r["current_fence"]:
             self.store.set_run(c, h.run_id, exec_status=status, reason=reason, next_action=nxt)
@@ -478,21 +485,12 @@ class OrcaBackend:
                 "evidence_sha256": q["evidence_sha256"], "containment": "unverified"}
 
     # -- observation --------------------------------------------------------------------------------
-    def _observe(self, h: Handle, reply_terminal: str | None = None) -> None:
-        """Attach the attempt's launch provenance (its terminal handle) to its observation and poll. An attempt
-        with no observation prepared before its send (recorded by an earlier version) starts one now, late."""
+    def _receipt_terminal(self, h: Handle, reply_terminal: str | None) -> tuple[str | None, str | None]:
+        """The dispatch's terminal handle from its receipts (the start reply, if any, and worker-show --full)."""
         try:
-            terminal, why = _terminal(self.cli.call("worker-show", "--dispatch", h.dispatch_id, "--full"),
-                                      reply_terminal)
+            return _terminal(self.cli.call("worker-show", "--dispatch", h.dispatch_id, "--full"), reply_terminal)
         except OrcaError as e:
-            terminal, why = None, f"worker-show failed: {e}"
-        began = self.store.get_attempt(h.attempt_id)["started_at"] or time.time()
-        prepared = sweep.attach(self.store, h.attempt_id, h.dispatch_id, terminal, began,
-                                self.home.observe_interval(), why)
-        if prepared:
-            sweep.poll(self.store, h.attempt_id, self._scanner(), Path(h.stage))
-        else:
-            self._watch(h)
+            return None, f"worker-show failed: {e}"
 
     def _watch(self, h: Handle) -> None:
         """Take a poll now and start the attempt's watcher."""
@@ -503,12 +501,46 @@ class OrcaBackend:
             pass  # without the watcher the next poll is late, which is recorded as a gap
 
     def _observed(self, h: Handle):
-        """A check for the publish transaction: the observation still has no gap (as at the clean inventory)."""
+        """A check for the publish transaction: the observation still has no gap, and owns exactly what it owned at
+        the clean inventory (no process newly seen under a recorded terminal, group or session)."""
         def check(c) -> None:
             gaps = sweep.gaps(c, h.attempt_id)
             if gaps:
                 raise artifacts.ObservationChanged(f"the observation recorded a gap after the inventory: {gaps[0]}")
+            if sweep.owned_state(c, h.attempt_id) != self._bound.get(h.attempt_id):
+                raise artifacts.ObservationChanged(CHANGED.split(": ", 1)[1])
         return check
+
+    def _precommit(self, h: Handle):
+        """Run after validation, just before the commit: a fresh complete inventory, which must be clean and see
+        the same owned state the bound one saw. Otherwise the attempt is quarantined (with that inventory's own
+        class and reasons when it found something) and the commit is refused."""
+        def recheck() -> None:
+            inv = sweep.inventory(self.store, h.attempt_id, self._scanner(), [Path(h.stage)])
+            if inv.cls is not None:
+                self._quarantine(h, inv.cls, inv.reasons, inv.evidence)
+                raise artifacts.ObservationChanged(f"the inventory before the commit is not clean: {inv.reasons[0]}")
+            with self.store.read() as c:
+                if sweep.owned_state(c, h.attempt_id) != self._bound.get(h.attempt_id):
+                    raise artifacts.ObservationChanged(CHANGED.split(": ", 1)[1])
+        return recheck
+
+    def _end_observed(self, h: Handle, outcome: str, run_status: tuple, result: dict, **kw) -> dict:
+        """End an attempt without publishing, bound to its clean inventory: a fresh one first, then the end, in a
+        transaction that refuses any change since."""
+        try:
+            self._precommit(h)()
+        except artifacts.ObservationChanged as e:
+            return self._changed(h, e)
+        if not self._finish(h, outcome, run_status, observed=0, **kw):
+            return self._settled(h)
+        return result
+
+    def _changed(self, h: Handle, e: Exception) -> dict:
+        """The commit was refused because the observation changed: quarantined already, or now."""
+        if self.store.get_attempt(h.attempt_id)["phase"] == QUARANTINED:
+            return self._settled(h)
+        return self._quarantine(h, GAP, [f"observation_changed: {e}"])
 
     def _inventory(self, h: Handle, grace: float = 0.0) -> dict | None:
         """The end-of-attempt inventory. A quarantine result, or None when no survivor was observed. After None,
@@ -523,6 +555,8 @@ class OrcaBackend:
                 break
             time.sleep(1.0)
         if inv.cls is None:
+            with self.store.read() as c:  # what the attempt owned when the inventory found it clean
+                self._bound[h.attempt_id] = sweep.owned_state(c, h.attempt_id)
             return None
         return self._quarantine(h, inv.cls, inv.reasons, inv.evidence)
 
@@ -606,17 +640,26 @@ class OrcaBackend:
             self._release(attempt_id, token)
 
     def _adopt(self, h: Handle, dispatch: str, token: str | None = None, terminal: str | None = None) -> Handle:
+        """Make the attempt `running` and attach its terminal handle to its observation in one transaction, so no
+        reader ever sees a running attempt whose observation still waits for its handle. An attempt with no
+        observation prepared before its send (recorded by an earlier version) starts one now, late."""
         h.dispatch_id = dispatch
+        handle, why = self._receipt_terminal(h, terminal)
         with self.store.tx() as c:
-            a = c.execute("SELECT phase, fence FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
+            a = c.execute("SELECT phase, fence, started_at FROM attempts WHERE id=?", (h.attempt_id,)).fetchone()
             if a["phase"] not in ("dispatching", "uncertain") or not self._holds(c, h.attempt_id, token):
                 return h
+            prepared = sweep.attach_in(c, h.attempt_id, dispatch, handle, a["started_at"] or time.time(),
+                                       self.home.observe_interval(), why)
             self.store.set_attempt(c, h.attempt_id, phase="running", dispatch="dispatched", reason=None,
                                    backend_handle=h.to_json())
             r = c.execute("SELECT current_fence FROM runs WHERE id=?", (h.run_id,)).fetchone()
             if a["fence"] == r["current_fence"]:
                 self.store.set_run(c, h.run_id, exec_status="running", reason=None, next_action=None)
-        self._observe(h, terminal)
+        if prepared:
+            sweep.poll(self.store, h.attempt_id, self._scanner(), Path(h.stage))
+        else:
+            self._watch(h)
         return h
 
     def _expected_predecessor(self, h: Handle) -> str | None:
@@ -795,26 +838,22 @@ class OrcaBackend:
         try:
             private, _files = self._stage_copy(h, spec)
         except (artifacts.UnsafeArtifact, OSError) as e:
-            if not self._finish(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to publish "
-                                f"({e})."), observed=0):
-                return self._settled(h)
-            return {"result": "unsafe_output"}
+            return self._end_observed(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to "
+                                      f"publish ({e})."), {"result": "unsafe_output"})
         try:
             v = accept(self.store, self.home, run_id, a["id"], a["fence"], Path(h.stage), spec,
                        Contract.load(c["validators"], c["checks"], Path("/")), guard=h.job["guard"],
                        staged=private, binding={"dispatch_id": h.dispatch_id, "request_id": h.request_id},
-                       check=self._observed(h), finalize=self._finalize(h))
+                       check=self._observed(h), finalize=self._finalize(h), precommit=self._precommit(h))
         except artifacts.ObservationChanged as e:
-            return self._quarantine(h, GAP, [f"observation_changed: {e}"])
+            return self._changed(h, e)
         except artifacts.StaleFence as e:
             if self.store.get_attempt(h.attempt_id)["phase"] in ("ended", QUARANTINED):
                 return self._settled(h)
             return {"result": "refused", "why": str(e)}
         except artifacts.UnsafeArtifact as e:
-            if not self._finish(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to publish "
-                                f"({e})."), observed=0):
-                return self._settled(h)
-            return {"result": "unsafe_output"}
+            return self._end_observed(h, "unsafe_output", ("failed", "unsafe_output", f"The output is unsafe to "
+                                      f"publish ({e})."), {"result": "unsafe_output"})
         finally:
             shutil.rmtree(private, ignore_errors=True)
         result = {"result": v.outcome, "problems": v.problems, "sha": v.sha}
@@ -832,8 +871,8 @@ class OrcaBackend:
     def _publish_partial_and_end(self, h: Handle, outcome: str, run_status: tuple, result: dict,
                                  bump_fence: bool = False) -> dict:
         """Publish what the attempt left in out/ (from a staged copy) and end the attempt in one transaction,
-        fenced on the observation staying gap-free. Output that is unsafe, or absent, is not published; the
-        attempt still ends."""
+        bound to the clean inventory (a fresh one runs just before the commit). Output that is unsafe, or absent, is
+        not published; the attempt still ends, bound the same way."""
         fin = self._finalize(h, bump_fence=bump_fence)
         private = None
         try:
@@ -845,20 +884,18 @@ class OrcaBackend:
             if files:
                 a = self.store.get_attempt(h.attempt_id)
                 artifacts.publish(self.store, self.home, h.run_id, h.attempt_id, private / "out", "partial",
-                                  fence=a["fence"], check=self._observed(h),
+                                  fence=a["fence"], check=self._observed(h), precommit=self._precommit(h),
                                   finalize=lambda c: fin(c, outcome, run_status))
                 return result
         except artifacts.ObservationChanged as e:
-            return self._quarantine(h, GAP, [f"observation_changed: {e}"])
+            return self._changed(h, e)
         except (artifacts.StaleFence, artifacts.UnsafeArtifact, OSError):
             if self.store.get_attempt(h.attempt_id)["phase"] in ("ended", QUARANTINED):
                 return self._settled(h)
         finally:
             if private is not None:
                 shutil.rmtree(private, ignore_errors=True)
-        if not self._finish(h, outcome, run_status, bump_fence=bump_fence, observed=0):
-            return self._settled(h)
-        return result
+        return self._end_observed(h, outcome, run_status, result, bump_fence=bump_fence)
 
     def _stop_and_end(self, h: Handle, outcome: str, run_status: tuple, bump_fence: bool = False) -> dict:
         if self._stop(h) != "stopped":
