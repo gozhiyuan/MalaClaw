@@ -29,6 +29,77 @@ def pinned_validators() -> dict:
             "sha256": dict(re.findall(r"^\s{4}(\S+): ([0-9a-f]{64})$", text, re.M))}
 
 
+MAX_PAGES = 1000
+
+
+def inventory_page(rc: int, data, run: str, seen: set) -> tuple[list[dict], str | None]:
+    """(workers, next cursor) from one `worker-list --run RUN` page, checked as MalaClaw's own inventory checks
+    it: the call succeeded, the page says it covered the explicit Run scope for RUN, every row is an object with
+    a nonempty dispatch and Task id, and the cursor is absent or a new nonempty string. Anything else fails the
+    test, so a failed, partial or wrongly scoped listing can never read as zero dispatches."""
+    res = data.get("result") if isinstance(data, dict) else None
+    if rc != 0 or not isinstance(res, dict):
+        raise AssertionError(f"worker-list failed (exit {rc})")
+    scope = res.get("scope") if isinstance(res.get("scope"), dict) else {}
+    if scope.get("source") != "flag" or scope.get("run") != run:
+        raise AssertionError(f"worker-list covered scope {scope.get('source')!r} and Run {scope.get('run')!r}, "
+                             f"not the explicit Run {run!r}")
+    workers = res.get("workers")
+    if not isinstance(workers, list) or not all(
+            isinstance(w, dict) and all(isinstance(w.get(f), str) and w.get(f) for f in ("dispatchId", "taskId"))
+            for w in workers):
+        raise AssertionError("worker-list returned a page without a usable workers list")
+    cursor = res.get("nextCursor")
+    if cursor is None and isinstance(res.get("page"), dict):
+        cursor = res["page"].get("nextCursor")
+    if cursor is not None and (not isinstance(cursor, str) or not cursor):
+        raise AssertionError(f"worker-list returned an unusable cursor: {cursor!r}")
+    if cursor is not None and (cursor in seen or len(seen) >= MAX_PAGES):
+        raise AssertionError("worker-list paging did not end")
+    if cursor is not None:
+        seen.add(cursor)
+    return workers, cursor
+
+
+def wait_poll(read, after: int, timeout: float, every: float = 0.005) -> dict | None:
+    """The first observation row whose poll count is above `after`: the very row that satisfied the wait, so a
+    poll that lands between two reads can never replace it."""
+    deadline = time.time() + timeout
+    while True:
+        row = read()
+        if row is not None and row["polls"] > after:
+            return row
+        if time.time() > deadline:
+            return None
+        time.sleep(every)
+
+
+def bracket(before: dict, after: dict, start: float, end: float) -> str:
+    """Where an event that ran from `start` to `end` fell relative to the watcher's polls. `before` is poll N
+    (read after it committed) and `after` the first row read with a higher count. "between": `after` is poll
+    N+1 itself, N began before the event and N+1 after it. "inconclusive": poll N+1 was overwritten by a later
+    one before it could be read, so its start time is unknown. "inside": a poll began during the event."""
+    if after["polls"] != before["polls"] + 1:
+        return "inconclusive"
+    if before["last_poll_at"] < start and after["last_poll_at"] > end:
+        return "between"
+    return "inside"
+
+
+def fresh_trials(new, trial, limit: int) -> list[dict]:
+    """Run `trial(new(k), k)` for k = 0, 1, ... until a trial can be judged (its "bracket" is not "inconclusive"),
+    at most `limit` times, and return every trial's result, the first included. `new(k)` gives each trial its
+    own context: for the proofs, a sub-proof with its own MalaClaw home and lease directory. A trial that could
+    not be judged may still have quarantined its attempt, and a quarantined attempt holds its home's only
+    live-attempt slot, so a later trial in the same home would be refused at admission."""
+    results: list[dict] = []
+    for k in range(limit):
+        results.append(trial(new(k), k))
+        if results[-1].get("bracket") != "inconclusive":
+            break
+    return results
+
+
 class Proof:
     def __init__(self, root: Path, tmp: Path, record):
         self.root, self.tmp, self.record = root, tmp, record
@@ -45,6 +116,14 @@ class Proof:
         self.starts: dict[int, str] = {}
         self.tracked: dict[str, int] = {}  # every process a scenario reported, checked again at cleanup
         self.subproofs: list["Proof"] = []  # proofs under their own MalaClaw homes, cleaned up with this one
+
+    def fresh(self, name: str) -> "Proof":
+        """A sub-proof in `tmp/name`, with its own MalaClaw home and lease directory, cleaned up with this one."""
+        d = self.tmp / name
+        d.mkdir()
+        sub = Proof(self.root, d, self.record)
+        self.subproofs.append(sub)
+        return sub
 
     # -- MalaClaw ----------------------------------------------------------------------------------
     def env(self) -> dict:
@@ -176,14 +255,14 @@ class Proof:
         return data
 
     def task_dispatches(self, task: str) -> list[dict]:
-        rows, cursor = [], None
+        """The Task's dispatches, from a complete `worker-list --run` inventory (see `inventory_page`)."""
+        rows, cursor, seen = [], None, set()
         while True:
-            _rc, data, _err = runtime.orca(self.root, "orchestration", "worker-list", "--run", self.meta["run"],
-                                           *(["--cursor", cursor] if cursor else []))
-            res = data.get("result") or {}
-            rows += [w for w in res.get("workers", []) if w.get("taskId") == task]
-            cursor = res.get("nextCursor")
-            if not cursor:
+            rc, data, _err = runtime.orca(self.root, "orchestration", "worker-list", "--run", self.meta["run"],
+                                          *(["--cursor", cursor] if cursor else []))
+            workers, cursor = inventory_page(rc, data, self.meta["run"], seen)
+            rows += [w for w in workers if w["taskId"] == task]
+            if cursor is None:
                 return rows
 
     def orca_calls(self, since: float = 0) -> list[dict]:
